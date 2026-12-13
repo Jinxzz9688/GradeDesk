@@ -1,0 +1,209 @@
+"""Canonical template coordinates and per-student handwriting marks."""
+import copy
+from core.marks import CHECK_VERDICTS, DECIDED, valid_box,padded,variant
+from core.geometry import check_box
+from core.answer_location import ink_row_center,print_candidate
+from core.choices import choice_key
+
+def seed_layout(questions):
+    for q in questions:
+        if not valid_box(q.get('write_box')) and valid_box(q.get('bbox')):q['write_box']=q['bbox'][:]
+        if valid_box(q.get('write_box')):
+            b=q['write_box'];q.setdefault('anchor',[(b[0]+b[2])/2,(b[1]+b[3])/2])
+            if 'ink_row_y' in q:q['ink_row_y']=ink_row_center(q)
+    return questions
+
+def relative_box(b,source,target):
+    if not all(valid_box(x) for x in (b,source,target)):return None
+    if not(source[0]-.015<=b[0]<b[2]<=source[2]+.015 and source[1]-.015<=b[1]<b[3]<=source[3]+.015):return None
+    out=[target[0]+(b[0]-source[0])/(source[2]-source[0])*(target[2]-target[0]),target[1]+(b[1]-source[1])/(source[3]-source[1])*(target[3]-target[1]),target[0]+(b[2]-source[0])/(source[2]-source[0])*(target[2]-target[0]),target[1]+(b[3]-source[1])/(source[3]-source[1])*(target[3]-target[1])]
+    return out if valid_box(out) else None
+
+def choice_mark_box(center,paper,ink=None):
+    # A single glyph is never circled at the size of the recognition window.
+    w,h=paper
+    iw,ih=((ink[2]-ink[0])*w,(ink[3]-ink[1])*h) if valid_box(ink) else (4,4)
+    x,y=(max(.005,min(.995,z)) for z in center)
+    dx=min(max(4,min(9,iw+1.6))/(2*w),x,1-x)
+    dy=min(max(4,min(9,ih+1.5))/(2*h),y,1-y)
+    return [x-dx,y-dy,x+dx,y+dy]
+
+def answer_needs_review(r):
+    if r.get('verdict')=='needs_review':return True
+    if r.get('teacher_verdict') and r.get('reviewed'):return False
+    if r.get('revision_state') in ('replaced','ambiguous') and not valid_box(r.get('final_answer_bbox')):
+        return True
+    return bool(r.get('is_blank') and (r.get('ink_state')=='ink' or
+                                      valid_box(r.get('ink_bbox')) or valid_box(r.get('final_answer_bbox'))))
+
+
+def can_use_safe_mark(r,q):
+    """An established answer can use a template mark despite local position noise."""
+    return (r.get('verdict') in DECIDED and r.get('uncertain') is False
+            and valid_box(q.get('write_box')) and not answer_needs_review(r)
+            and not any(r.get(k) for k in ('manual_mark','teacher_verdict','reviewed','crop_suspect',
+                                           'source_location_conflict','model_request_failed','other_choice_box'))
+            and not any(q.get(k) for k in ('native_multi_review','native_binding_conflict')))
+
+
+def place_safe_mark(r,q,paper):
+    if not can_use_safe_mark(r,q):return False
+    if ((r.get('ink_core_fraction') or 0)<.8 and
+        r.get('ink_review_reason') not in ('ownership','scan_quality')):
+        return False
+
+    core=q['write_box']
+    slot=q.get('choice_slot_box')
+    if not valid_box(slot):slot=core
+    # On a wide answer line, leave room beside the handwriting for the mark.
+    x,y,u,v=slot
+    cx=(x+u)/2 if choice_key(q) or (u-x)*paper[0]<30 else x+.78*(u-x)
+    cy=(y+v)/2
+    if r['verdict'] in CHECK_VERDICTS:
+        size=.94*min(6,(u-x)*paper[0],(v-y)*paper[1]/.72,2*(u-cx)*paper[0])
+        box=check_box((cx,cy),paper,size)
+        r['check_mm']=size
+    else:
+        box=choice_mark_box((cx,cy),paper)
+    box=[max(x,box[0]),max(y,box[1]),min(u,box[2]),min(v,box[3])]
+    if not valid_box(box):return False
+    note='判分已确定，批注采用本题答题框内的默认位置，可在套打预览微调'
+    r.update(mark_box=box,position_pending=False,geometry_review=False,template_mark_fallback=True,
+             geometry_note=note,mapping_note=note)
+    return True
+
+
+def place_mark(r,q,paper):
+    """Input answer_bbox is always canonical; never add scanner translation to print."""
+    final=r.get('final_answer_bbox')
+    b=final if valid_box(final) else r.get('ink_bbox') if 'ink_bbox' in r else r.get('answer_bbox')
+    was_reviewed=r.get('reviewed',False)
+    r['coordinate_space']='template';r['reviewed']=False
+    r.pop('template_mark_fallback',None)
+    r.setdefault('check_style',variant(r['id']))
+    if r.get('revision_state') in ('replaced','ambiguous') and not valid_box(final):
+        r.update(mark_box=None,position_pending=True,geometry_review=True,
+                 geometry_note='请选择这题，再点击改写后保留的答案')
+        return r
+    slot=r.get('slot_box')
+    short=choice_key(q)
+    choice_slot=q.get('choice_slot_box')
+    if short:
+        r['single_choice']=True
+        if valid_box(b) and ((b[2]-b[0])*paper[0]>14 or (b[3]-b[1])*paper[1]>15):
+            # A broad fragment cannot justify a glyph center. Put the orange
+            # candidate in its printed answer location instead of the margin.
+            b=None;r['geometry_review']=True
+            safe=print_candidate({'write_box':choice_slot}) if valid_box(choice_slot) else print_candidate(q)
+            if safe:r['candidate_bbox']=safe;r['candidate_source']='printed_anchor'
+
+    candidate=r.get('candidate_bbox')
+    if not valid_box(b) and not valid_box(candidate) and (r.get('verdict') in DECIDED or r.get('spelling_checked')):
+        candidate=print_candidate({**q,'slot_box':slot if valid_box(slot) else choice_slot})
+        if candidate:r['candidate_source']='printed_anchor'
+    printed_number=next((box for box in (r.get('print_number_bbox'),q.get('number_bbox'),
+                         r.get('template_number_bbox')) if valid_box(box)),None)
+    if r.get('answer_slot') and r.get('is_blank') and valid_box(slot):
+        r['position_pending']=not valid_box(slot)
+        if valid_box(slot):
+            x,y=(slot[0]+slot[2])/2,(slot[1]+slot[3])/2
+            dx,dy=min(.017,(slot[2]-slot[0])*.4),min(.009,(slot[3]-slot[1])*.4)
+            r['mark_box']=[x-dx,y-dy,x+dx,y+dy]
+        r['geometry_note']='此格未作答，只圈本格'
+    elif r.get('is_blank') and valid_box(printed_number) and not r.get('answer_slot'):
+        b=printed_number
+        r['geometry_note']='空白作答位' if 'ink_state' in r else 'AI题号位置（未答）'
+        r['position_pending']=not valid_box(b)
+        if valid_box(b):
+            if 'ink_state' in r:
+                x,y=(b[0]+b[2])/2,(b[1]+b[3])/2
+                dx,dy=min(.015,(b[2]-b[0])*.52),min(.008,(b[3]-b[1])*.52)
+                r['mark_box']=[max(0,x-dx),max(0,y-dy),min(1,x+dx),min(1,y+dy)]
+            elif short:
+                r['mark_box']=choice_mark_box([(b[0]+b[2])/2,(b[1]+b[3])/2],paper,b)
+            else:r['mark_box']=padded(b,.004,.003)
+    else:
+        if not valid_box(b) and valid_box(candidate):
+            b=candidate;r['geometry_review']=True
+        r['position_pending']=not valid_box(b)
+        r['geometry_note']=('改写后保留的答案' if valid_box(final) else
+                            '本地差分墨迹 → 实物纸面' if valid_box(r.get('ink_bbox')) else '该学生书写位置 → 模板打印坐标')
+        if valid_box(b):
+            if r.get('candidate_source') and not valid_box(r.get('ink_bbox')):
+                r['geometry_note']='位置候选，确认后才可打印'
+            if r['verdict'] in CHECK_VERDICTS:
+                # Size follows handwriting height, with a bounded fixed physical aspect.
+                size=max(4,min(7 if short else 10,(b[3]-b[1])*paper[1]/.72));r['check_mm']=size
+                x,y=(b[0]+b[2])/2,(b[1]+b[3])/2
+                if valid_box(slot) and not valid_box(r.get('ink_bbox')):
+                    w,h=paper
+                    size=min(size,(slot[2]-slot[0])*w,(slot[3]-slot[1])*h/.72)*.96
+                    dx,dy=size/w/2,size*.72/h/2
+                    x=min(max(x,slot[0]+dx),slot[2]-dx)
+                    y=min(max(y,slot[1]+dy),slot[3]-dy)
+                    r['check_mm']=size
+                if valid_box(r.get('ink_bbox')):
+                    w,h=paper
+                    size=min(size,2*w*min(x,1-x),2*h*min(y,1-y)/.72)*.99
+                    r['check_mm']=size
+                r['mark_box']=check_box([x,y],paper,size)
+            elif short:
+                r['mark_box']=choice_mark_box([(b[0]+b[2])/2,(b[1]+b[3])/2],paper,b)
+            else:r['mark_box']=padded(b,.004,.003)
+    if valid_box(slot) and not r.get('position_pending') and not valid_box(r.get('ink_bbox')):
+        box=r['mark_box']
+        r['mark_box']=[max(box[0],slot[0]),max(box[1],slot[1]),min(box[2],slot[2]),min(box[3],slot[3])]
+    if r.get('position_pending') or not valid_box(r.get('mark_box')):
+        r.update(mark_box=None,position_pending=True,geometry_review=True,
+                 geometry_note='此题没有可用的印刷锚点，请在卷面点作答位置')
+    if not was_reviewed and (r.get('geometry_review') or r.get('position_pending')) and not valid_box(final):
+        place_safe_mark(r,q,paper)
+    return r
+
+
+def ink_location_needs_review(r,q):
+    """Accept only minor overlap backed by an in-core box and legible text."""
+    state=r.get('ink_state'); ink=r.get('ink_bbox'); core=q.get('write_box')
+    if state=='uncertain' and r.get('ink_review_reason')=='minor_overlap':
+        if (valid_box(ink) and valid_box(core) and not r.get('uncertain') and
+            not r.get('is_blank') and (r.get('transcription') or '').strip() and
+            (r.get('ink_core_fraction') or 0)>=.5):
+            x,y=(ink[0]+ink[2])/2,(ink[1]+ink[3])/2
+            if core[0]<=x<=core[2] and core[1]<=y<=core[3]:return False
+    return state not in ('ink','no_ink') or (state=='no_ink' and not r.get('is_blank'))
+
+def review_issue(r):
+    return bool(answer_needs_review(r) or r.get('position_pending') or r.get('geometry_review'))
+
+def output_issue(r):
+    if (r.get('position_pending') or r.get('geometry_review') or
+            ('mark_box' in r and not valid_box(r['mark_box']))):return '位置待确认'
+    if answer_needs_review(r) or r.get('verdict') not in DECIDED:return '答案待判断'
+    if not r.get('reviewed'):return '已有判分，尚未通过'
+    return None
+
+def calibration_valid(project,bid,side):
+    saved=project.get('calibrations',{}).get(bid,{}).get(str(side))
+    from core.batching import offset_for
+    return bool(saved and saved.get('revision')==project['revision'] and saved.get('paper')==project.get('settings',{}).get('paper',[195,270]) and saved.get('offset')==offset_for(project,bid,side))
+
+def approve_clear(project,bid,require_calibration=True):
+    from core.batching import latest_runs
+    count=0
+    for run in latest_runs(project,bid).values():
+        if run.get('coordinate_space')!='template':continue
+        for r in run['results']:
+            if (not require_calibration or calibration_valid(project,bid,r['page'])) and not review_issue(r) and not r.get('reviewed') and ('mark_box' not in r or valid_box(r['mark_box'])):
+                r['reviewed']=True;count+=1
+    return count
+
+def ensure_template_layout(config,questions,pages,record,progress):
+    """Fill missing template geometry once, without replacing teacher-approved answers."""
+    from core.auto_layout import auto_layout
+    seed_layout(questions)
+    out,report=auto_layout(questions,pages,progress)
+    questions[:]=out
+    if any(q.get('native_binding_conflict') and q.get('layout_source')!='manual' for q in out):
+        raise ValueError('有题框与印刷题号或题组不符。请先在第 2 步校对题框。')
+    progress('本地模板定位完成：'+str(sum(r['local'] for r in report))+'/'+str(len(questions))+'题；其余区域保留候选并提示检查')
+    return questions

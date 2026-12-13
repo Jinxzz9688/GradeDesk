@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+.test-temp/
+*.json
+*.assets/
+*.sqlite3*
+*.db
+*.log
+.env*
+build/
+dist/
+*.zip
+*.pdf
+*.xlsx
+!assets/roster-template.xlsx

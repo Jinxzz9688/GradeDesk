@@ -1,0 +1,162 @@
+"""One output page per request, with shared references and exact-request reuse."""
+import copy
+import re,json
+from core import engine
+from core.curriculum import GRADE_BANDS, TAG_PROMPT, needs_tags, question_metadata
+
+
+def generate_answers(config, prompt, pages, blank_count, record, progress=lambda text: None):
+    questions, notes = [], []
+    for page_no in range(1, blank_count + 1):
+        progress(f'生成答案：第{page_no}/{blank_count}页（其余页保留作参考）')
+        scoped = prompt + f'''
+本次只输出“空白卷第{page_no}页”上的小题。其他试题页和补充资料仅作为跨页上下文，不输出那些页的题目。
+page必须为{page_no}，不能根据图片次序重新编号。若本页只有阅读材料、没有题目，questions返回空数组。
+精简输出以避免截断：只返回notes、questions。每题保留id、group、page、label、type、prompt、answer、rubric、needs_context、context_note、bbox、number_bbox。
+prompt保留完整解题条件和身份识别所需题干，长阅读原文不要逐题重复。rubric只写简短评分要点，每个独立答题格各有唯一id、单独bbox和该格的answer。表格比较级、最高级各自注明列名及原形词；同一行一格一项。
+bbox为答题区；不要再重复输出write_box、mark_x、mark_y。坐标不确定填null。不要输出解题过程、无关提醒或排版空白。
+题目按实际印刷位置逐题识别。紧接答题线的印刷数字也可能没有句点，注意保留该题。允许框重叠，不用统一行距推算。'''
+        scoped+=TAG_PROMPT
+        fields=pages[page_no-1].get('native_fields',[]) if page_no<=len(pages) else []
+        if fields:
+            index=[{'field_id':f['field_id'],'label':f.get('label'),'section':f.get('section'),
+                    'prompt':f.get('prompt'),'column':f.get('column_text'),
+                    'slots':f.get('slot_kinds',[])} for f in fields if f.get('field_id') and f['lines']]
+            if index:
+                scoped+='\n以下是从PDF底层读取的真实答题位索引。根据题干、题号和表格列匹配；对有对应项的小题另返回field_id与整数field_slot（从1开始）。同一编号有多个独立填空时，每空一个ID，field_slot按打印顺序；多行连续作文仍一题，不能拆成独立答案。表格每格一个ID。不要猜测索引或重复使用同一格。有索引的题只填引用，bbox和number_bbox填null，不猜框。没有对应索引的题仍应识别。\n'+json.dumps(index,ensure_ascii=False)
+        raw, rec = engine.call_model(config, scoped, pages)
+        rec['stage'] = f'生成答案 第{page_no}/{blank_count}页'
+        record(rec)
+        obj = engine.parse_json(raw, rec)
+        items = obj.get('questions')
+        if not isinstance(items, list):
+            raise ValueError(f'第{page_no}页未返回questions列表；请查看调用记录')
+        if any(not isinstance(q, dict) or type(q.get('page')) is not int or q['page'] != page_no for q in items):
+            raise ValueError(f'第{page_no}页返回了其他页的题目，已停止合并，请查看调用记录；不会自动重试')
+        if items:
+            obj = engine.validate_questions(obj, blank_count)
+            for q in obj['questions']:
+                q = copy.deepcopy(q)
+                metadata=question_metadata(q)
+                q.pop('curriculum_tags',None);q.pop('knowledge_atoms',None)
+                q.update(metadata)
+                q['id'] = f'P{page_no}:' + q['id']
+                questions.append(q)
+        if obj.get('notes'):
+            notes.append(f"第{page_no}页：{obj['notes']}")
+    return engine.validate_questions({'questions': questions, 'notes': '\n'.join(notes)}, blank_count)
+
+
+_PENDING_RUBRIC=re.compile(r'(?:[，,；;。]\s*)?待(?:教师|老师)?确认[。.!！\s]*$')
+_OPEN_ANSWER=re.compile(r'开放|问答|简答|open.ended|short answer',re.I)
+_TEACHER_RANGE=re.compile(
+    r'(?:只(?:能|可)(?:从|在)|限(?:从|在|于)?)([A-Za-z\s,，、/]+)中(?:选|选择)')
+
+
+def effective_rubric(q):
+    text=q.get('rubric','') or ''
+    if not q.get('confirmed'):return text
+    text=_PENDING_RUBRIC.sub('',text.rstrip()).strip()
+    return open_answer_rubric(q,text)
+
+
+def open_answer_rubric(q,text):
+    if not _OPEN_ANSWER.search(q.get('type','')):return text
+    if '语义合理即判对' in text:return text
+    match=_TEACHER_RANGE.search(text)
+    if not match:return text
+    items=list(dict.fromkeys(v.strip() for v in re.split(r'[,，、/]',match[1]) if v.strip()))
+    if not items or any(not re.fullmatch(r'[A-Za-z]+(?:[ -][A-Za-z]+){0,4}',v) for v in items):
+        return text
+    # Preserve other teacher rules in addition to turning the note into an explicit criterion.
+    return text+'。提及限定范围内任一选项（'+'、'.join(items)+'）且语义合理即判对；' \
+           '写出范围外具体物品判错。参考答案是示例，接受合理简短回答及同义表述。'
+
+
+def confirm_rubric(q):
+    q['confirmed']=True
+    q['rubric']=effective_rubric(q)
+
+
+def needs_answer(q):
+    return not q.get('confirmed') and (q.get('needs_context') or any(
+        not isinstance(q.get(key),str) or not q[key].strip() for key in ('answer','rubric')))
+
+
+def fill_missing_answers(config, pages, questions, record, instructions=''):
+    targets=[{k:q.get(k,'') for k in ('id','page','group','label','type','prompt','context_note')}
+             for q in questions if needs_answer(q)]
+    if not targets:return {}
+    prompt=('只用所附试题和补充资料为指定题目补参考答案。按指定ID返回，不重新识别试卷、不重排题号。'
+            '若资料仍不足，needs_context为true，说明缺少什么，不要编答案。'
+            '若可作答，needs_context为false，给出非空answer和rubric（简明评分规则）。'
+            '只返回JSON对象，结构为 {"items":[{"id":"题目ID","answer":"","rubric":"",'
+            '"needs_context":true,"context_note":"","evidence_pages":[]}]}。evidence_pages仅使用所附图片的页标签。\n教师要求：'+instructions+
+            '\n指定题目：'+json.dumps(targets,ensure_ascii=False))
+    raw,rec=engine.call_model(config,prompt,pages)
+    rec['stage']='仅补选中题的答案'
+    record(rec)
+    items=engine.parse_json(raw,rec).get('items')
+    if not isinstance(items,list):raise ValueError('补答未返回题目列表，现有答案保持原样。')
+    allowed={q['id'] for q in targets};seen=set();updates={}
+    tags={p['tag'] for p in pages if p.get('tag')}
+    for item in items:
+        key=item.get('id') if isinstance(item,dict) else None
+        if not isinstance(key,str) or key not in allowed or key in seen:
+            raise ValueError('补答返回了未选中或重复的题目，现有答案保持原样。')
+        seen.add(key)
+        if item.get('needs_context') is True:
+            note=item.get('context_note')
+            if isinstance(note,str) and note.strip():updates[key]={'needs_context':True,'context_note':note.strip()}
+        elif item.get('needs_context') is False:
+            answer=item.get('answer');rubric=item.get('rubric')
+            if isinstance(answer,str) and answer.strip() and isinstance(rubric,str) and rubric.strip():
+                sources=item.get('evidence_pages')
+                evidence=list(dict.fromkeys(p for p in sources if isinstance(p,str) and p in tags)) if isinstance(sources,list) else []
+                updates[key]=dict(answer=answer.strip(),rubric=rubric.strip(),needs_context=False,
+                                  context_note='',evidence_pages=evidence,confirmed=False)
+    return updates
+
+
+
+def backfill_curriculum(config, questions, record, grade_band):
+    if grade_band not in GRADE_BANDS:
+        raise ValueError('请选择英语课标学段。')
+    targets=[q for q in questions if needs_tags(q)]
+    known={a['atom_key']:a['label'] for q in questions for a in question_metadata(q).get('knowledge_atoms',[])}
+    updates={}
+    for offset in range(0,len(targets),16):
+        group=targets[offset:offset+16]
+        prior={q['id']:q for q in group}
+        inputs=[{k:q.get(k,'') for k in ('id','group','type','prompt','answer','rubric')} for q in group]
+        prompt=TAG_PROMPT+f'本批采用 {grade_band}。只输出 {{"items":[{{"id":"原ID","curriculum_tags":{{}},"knowledge_atoms":[]}}]}}。'
+        prompt+='已用过的考点：'+json.dumps(dict(list(known.items())[-100:]),ensure_ascii=False)
+        prompt+='\n仅为下列小题补标签：'+json.dumps(inputs,ensure_ascii=False)
+        raw,rec=engine.call_model(config,prompt,[])
+        rec['stage']='补课标知识点';record(rec)
+        items=engine.parse_json(raw,rec).get('items')
+        if not isinstance(items,list):
+            raise ValueError('模型未返回课标标签列表。')
+        seen=set()
+        for item in items:
+            key=item.get('id') if isinstance(item,dict) else None
+            if not isinstance(key,str) or key not in prior or key in seen:
+                raise ValueError('模型返回了重复或未选中题号，现有题目保持原样。')
+            seen.add(key)
+            existing=question_metadata(prior[key])
+            new=question_metadata(item)
+            patch={}
+            if tags:=new.get('curriculum_tags'):
+                patch['curriculum_tags']={**tags,'grade_band':grade_band,**existing.get('curriculum_tags',{})}
+            if 'knowledge_atoms' in new and 'knowledge_atoms' not in existing:
+                patch['knowledge_atoms']=new['knowledge_atoms']
+                known.update((a['atom_key'],a['label']) for a in patch['knowledge_atoms'])
+            if patch:
+                updates[key]=patch
+    return updates
+
+
+def apply_curriculum_updates(questions, updates):
+    for q in questions:
+        if q['id'] in updates:
+            q.update(question_metadata(updates[q['id']]))

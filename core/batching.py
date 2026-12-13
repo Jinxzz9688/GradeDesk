@@ -1,0 +1,116 @@
+import copy, uuid, time
+from core.geometry import check_box, map_point, map_box
+from core.marks import CHECK_VERDICTS, valid_box, padded, variant
+from core.layout import output_issue
+
+def pairing_columns(fronts, backs, reverse=False):
+    """Display paper order, including the backs that have yet to be scanned."""
+    total=max(len(fronts),len(backs))
+    front=list(fronts)+[None]*(total-len(fronts))
+    back=list(backs)+[None]*(total-len(backs))
+    return front, back[::-1] if reverse else back
+
+
+def append_scan_pages(slots, pages):
+    """Fill vacated slots in feed order without shifting scanned pages."""
+    fresh=iter(pages)
+    slots[:]=[next(fresh,None) if page is None else page for page in slots]
+    slots.extend(fresh)
+
+
+def edit_pairing_page(pending, side, row, *, target=None, replacement=None):
+    front,back=pairing_columns(pending['fronts'],pending['backs'],pending['reverse'])
+    column=front if side=='fronts' else back
+    if column[row] is None:return
+    if target is None:column[row]=replacement
+    else:column[row],column[target]=column[target],column[row]
+    pending[side]=column[::-1] if side=='backs' and pending['reverse'] else column
+
+
+def pair_pages(fronts, backs, reverse=False):
+    if not any(page is not None for page in fronts):raise ValueError('请先扫描正面')
+    duplex=backs is not None
+    front,back=pairing_columns(fronts,backs or [],reverse)
+    rows=[(f,b) for f,b in zip(front,back) if f is not None or b is not None]
+    if duplex and any(f is None or b is None for f,b in rows):
+        raise ValueError('有纸张缺少正面或背面。请拖动配对，或补扫缺少的页面。')
+    return [{'id':uuid.uuid4().hex,'name':f'{i:03d}','pages':[f,b] if duplex else [f],
+             'mapping':[1,2] if duplex else [1]} for i,(f,b) in enumerate(rows,1)]
+
+def reanchor(results, questions, registrations, paper):
+    """Stable check anchor from one confirmed template; wrong circles from local handwriting."""
+    byid={q['id']:q for q in questions}
+    for r in results:
+        q=byid[r['id']];reg=registrations[str(r['page'])];roi=q['write_box']
+        r['registration']=copy.deepcopy(reg);r['template_anchor']=q['anchor'][:];r['check_mm']=8
+        if r.get('is_blank'):
+            b=q.get('number_bbox');r['position_pending']=not valid_box(b)
+            if valid_box(b):r['mark_box']=map_box(padded(b,.004,.003),reg)
+        elif r['verdict'] in CHECK_VERDICTS:
+            r['mark_box']=check_box(map_point(q['anchor'],reg),paper,8);r['position_pending']=False
+        else:
+            b=r.get('answer_bbox')
+            # Require returned writing bounds to lie in the teacher-approved writing area.
+            good=valid_box(b) and roi[0]-.01<=b[0]<b[2]<=roi[2]+.01 and roi[1]-.01<=b[1]<b[3]<=roi[3]+.01
+            r['position_pending']=not good
+            if good:r['mark_box']=map_box(padded(b,.004,.003),reg)
+        r.setdefault('mark_box',[.45,.45,.55,.55]);r['check_style']=variant(r['id']);r['reviewed']=False
+        r['geometry_note']='模板统一落点' if r['verdict'] in CHECK_VERDICTS else ('书写范围待手动确认' if r['position_pending'] else '学生书写范围')
+    return results
+
+def latest_runs(project, batch_id):
+    out={}
+    for run in project['runs']:
+        if run.get('comparison_only'):continue
+        s=project['submissions'][run['submission']]
+        if s.get('batch_id')==batch_id and not s.get('excluded') and run['revision']==project['revision']:out[run['submission']]=run
+    return out
+
+def offset_for(project, batch_id, page):
+    settings=project.setdefault('settings',{})
+    global_xy=settings.get('printer_offset',[0,0])
+    local=settings.get('batch_offsets',{}).get(batch_id,{}).get(str(page),[0,0])
+    return [float(global_xy[i])+float(local[i]) for i in (0,1)]
+
+def print_plan(project,batch_id,side,reverse=False,require_calibration=True):
+    from core.print_reframe import print_frames,validate_frame,projection_for,page_key
+    frames=print_frames(project,batch_id,side)
+    blank=project.get('blank',[])
+    template_key=page_key(blank[side-1]) if frames and 1<=side<=len(blank) else None
+    batch=[i for i,s in enumerate(project['submissions']) if s.get('batch_id')==batch_id]
+    numbers={i:n for n,i in enumerate(batch,1)}
+    indices=[i for i in batch if not project['submissions'][i].get('excluded')]
+    runs=latest_runs(project,batch_id)
+    if not indices:raise ValueError('该批次没有提交')
+    plans=[]
+    for i in indices:
+        s=project['submissions'][i];run=runs.get(i)
+        if not run:raise ValueError(s['name']+'尚未完成批改')
+        if side not in s['mapping']:raise ValueError('该批次缺少所选面')
+        rows=[r for r in run['results'] if r['page']==side]
+        if not rows:raise ValueError(f"{s['name']}第{side}面没有批改结果")
+        pending=[f"{r.get('label',r.get('id','该题'))}（{why}）" for r in rows if (why:=output_issue(r))]
+        if pending:
+            raise ValueError(f"{s['name']} 第{side}面："+'、'.join(pending[:4])+
+                             (f" 等{len(pending)}题" if len(pending)>4 else ''))
+        from core.layout import calibration_valid
+        projection=None
+        if run.get('coordinate_space')=='template':
+            frame=frames.get(s.get('id'))
+            if side<=len(project.get('blank',[])):
+                from core.print_geometry import check_print_frame
+                template=project['blank'][side-1];paper=project.get('settings',{}).get('paper',[195,270])
+                if not frame:check_print_frame(run,template,side,paper)
+                else:
+                    if run.get('registrations',{}).get(str(side),{}).get('mode')=='ai_local' or str(side) not in run.get('review_pages',{}):
+                        raise ValueError(s['name']+'的旧批注没有可换算的模板坐标。')
+                    validate_frame(frame,template_key,paper)
+                    old=run.get('registrations',{}).get(str(side),{}).get('print_frame')
+                    projection=projection_for(frame,old)
+            elif frame:raise ValueError('缺少对应试题模板，无法使用套印基准。')
+            if require_calibration and i==indices[-1] and not calibration_valid(project,batch_id,side):raise ValueError(f'第{side}面全部题通过后，还需确认首份打印位置。请在第4步选首份，再从「更多工具」确认首份此面打印位置。')
+        else:
+            raise ValueError('旧版结果使用扫描坐标，请重新批改此批次以使用固定模板打印')
+        plans.append({'batch_id':batch_id,'paper_id':s.get('id') or i,'submission':i,'student':s['name'],'sheet_no':numbers[i],'page':side,'rows':copy.deepcopy(rows),
+                      'scan':s['pages'][s['mapping'].index(side)],'projection':projection})
+    return list(reversed(plans)) if reverse else plans

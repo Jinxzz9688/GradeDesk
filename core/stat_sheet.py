@@ -1,0 +1,468 @@
+"""Printable worksheet with answer key and project-wide statistics."""
+from core.image_store import pdf_image_bytes
+from dataclasses import dataclass
+from math import isfinite
+from pathlib import Path
+
+import cv2
+import fitz
+import numpy as np
+
+from core.geometry import decode
+from core.marks import valid_box
+from core.print_geometry import prepare_print_pdf
+from core.project_stats import band_name, percentage
+
+MM=72/25.4
+SAFE=6*MM
+INK=(.12,.17,.23)
+MUTED=(.30,.37,.43)
+ANSWER_COLOR='#17458C'
+RATE_COLOR='#B42323'
+SUMMARY_COLOR='#202C3B'
+
+
+@dataclass(frozen=True)
+class ReportOptions:
+    answers: bool = True
+    rates: bool = True
+    summary: bool = True
+    answer_color: str = ANSWER_COLOR
+    rate_color: str = RATE_COLOR
+    corner: str = 'right'
+    summary_color: str = SUMMARY_COLOR
+    attendance: bool = False
+
+    def __post_init__(self):
+        if not (self.answers or self.rates or self.summary or self.attendance):
+            raise ValueError('请至少勾选一项打印内容。')
+        rgb(self.answer_color)
+        rgb(self.rate_color)
+        rgb(self.summary_color)
+        if self.corner not in ('left','right'):
+            raise ValueError('请选择左上角或右上角。')
+
+
+def rgb(value):
+    import re
+    if not re.fullmatch('#[0-9a-fA-F]{6}',value):
+        raise ValueError('颜色应为 #RRGGBB，例如 #17458C。')
+    return tuple(int(value[i:i+2],16)/255 for i in (1,3,5))
+
+
+def saved_rate_color(prefs):
+    color=prefs.get('rate_color',RATE_COLOR)
+    if not prefs.get('rate_color_schema') and color=='#146542':
+        # The previous version saved its default green even if never edited.
+        return RATE_COLOR
+    return color
+
+
+class Canvas:
+    def __init__(self,page,font,image=None,frame=None,footer_height=0):
+        self.page,self.font=page,font
+        self.width,self.height=page.rect.width,page.rect.height
+        self.bounds=fitz.Rect(SAFE,SAFE,self.width-SAFE,self.height-SAFE)
+        self.frame=frame
+        self.reserved=[]
+        self.mask=None
+        self.attendance_band=None
+        if image is not None:
+            gray=cv2.cvtColor(decode(image),cv2.COLOR_RGB2GRAY)
+            # Flag faint strokes and dark lines, without considering pale scan shading ink.
+            blur=cv2.GaussianBlur(gray,(0,0),4).astype(np.int16)
+            self.ink=((gray<190)|((gray<239)&(blur-gray.astype(np.int16)>20))).astype(np.uint8)
+            self.mask=cv2.dilate(self.ink,np.ones((3,3),np.uint8))
+            self.integral=cv2.integral(self.mask)
+            if footer_height:
+                band=fitz.Rect(self.bounds.x0,self.bounds.y1-footer_height,self.bounds.x1,self.bounds.y1)
+                bottom_limit=band.y0-16
+                footer_clearance=fitz.Rect(band.x0,bottom_limit,band.x1,band.y1)
+                if not self.open(footer_clearance):
+                    # Leave independent room for the page footer and attendance.
+                    scale=(bottom_limit-frame.y0)/frame.height
+                    x=frame.x0+(frame.width-frame.width*scale)/2
+                    self.frame=fitz.Rect(x,frame.y0,x+frame.width*scale,bottom_limit)
+                self.attendance_band=band
+                self.reserved.append(footer_clearance)
+            page.insert_image(self.frame,stream=pdf_image_bytes(image),keep_proportion=False)
+        self.writers={}
+
+    def rect(self,box):
+        f=self.frame
+        return fitz.Rect(f.x0+box[0]*f.width,f.y0+box[1]*f.height,
+                         f.x0+box[2]*f.width,f.y0+box[3]*f.height)
+
+    def open(self,r,avoid=()):
+        if not self.bounds.contains(r) or any(r.intersects(t) for t in (*self.reserved,*avoid)):
+            return False
+        if self.mask is None:return True
+        overlap=self.frame & r
+        if overlap.is_empty:return True
+        h,w=self.mask.shape
+        f=self.frame
+        x0,y0=int((overlap.x0-f.x0)*w/f.width),int((overlap.y0-f.y0)*h/f.height)
+        x1,y1=min(w,int(np.ceil((overlap.x1-f.x0)*w/f.width))),min(h,int(np.ceil((overlap.y1-f.y0)*h/f.height)))
+        k=self.integral
+        return k[y1,x1]-k[y0,x1]-k[y1,x0]+k[y0,x0]==0
+
+    def text(self,x,y,s,size,color=INK):
+        if color not in self.writers:self.writers[color]=fitz.TextWriter(self.page.rect)
+        self.writers[color].append((x,y),s,font=self.font,fontsize=size)
+
+    def finish(self):
+        for color,writer in self.writers.items():writer.write_text(self.page,color=color)
+
+    def place_rate(self,text,anchor,color,*,avoid=(),margin=False,same_row=False):
+        if not anchor:return False
+        limit=self.bounds.width
+        for size in (9,8):
+            w=self.font.text_length(text,size)+4
+            h=size+1.6
+            if w>limit:continue
+            y=(anchor.y0+anchor.y1-h)/2
+            trials=[(anchor.x1+3,y),(anchor.x1-w-1,y),(anchor.x0-w-3,y)]
+            if not same_row:
+                trials.extend(((anchor.x1-w,anchor.y0-h-1),(anchor.x0+1,anchor.y0-h-1),(anchor.x1-w,anchor.y1+1)))
+            if margin:
+                for shift in (7,12,18,25,33,42):
+                    trials.extend(((anchor.x1+shift,y),(anchor.x0-w-shift,y)))
+            for x,y in trials:
+                x=max(self.bounds.x0,min(self.bounds.x1-w,x))
+                r=fitz.Rect(x,y,x+w,y+h)
+                if self.open(r,avoid):
+                    self.text(x+2,y+size*.82,text,size,color)
+                    self.reserved.append(r)
+                    return True
+        return False
+
+
+def wrap(text,font,size,width):
+    if width<=0:return []
+    text=' '.join(text.split())
+    if not text:return []
+    lines=[];line=''
+    for word in text.split(' '):
+        add=(line+' '+word).lstrip()
+        if font.text_length(add,size)<=width:
+            line=add;continue
+        if line:lines.append(line)
+        line=''
+        for char in word:
+            if font.text_length(line+char,size)>width:
+                if not line:return []
+                lines.append(line);line=''
+            line+=char
+    if line:lines.append(line)
+    return lines
+
+
+def paper_size(source,template,fallback):
+    for size in (source.get('pdf_mm'),template.get('pdf_mm'),fallback):
+        if isinstance(size,(list,tuple)) and len(size)==2 and all(isinstance(v,(float,int)) and isfinite(v) and v>=50 for v in size):
+            # Recover the exact original PDF box when that raster was made
+            # from a PDF page. On scans use the stored physical paper size.
+            return tuple(size)
+    raise ValueError('无法识别空白卷纸张尺寸，请先设置图片原稿的纸型。')
+
+
+def summary_box(corner,bounds,row=0):
+    width=min(250,(bounds.width-12)/2)
+    x=bounds.x0 if corner=='left' else bounds.x1-width
+    top=bounds.y0+row*68
+    return fitz.Rect(x,top,x+width,top+63)
+
+
+def summary_card(c,r,stats,color):
+    title=stats.get('name','全部批次')
+    title='全卷汇总' if title=='全部批次' else title+'汇总'
+    while c.font.text_length(title,10)>r.width-12:title=title[:-2]+'…'
+    c.text(r.x0+3,r.y0+9,title,10,color)
+    n=len(stats['items'])
+    avg='—' if stats['average'] is None else f'{stats["average"]:.2f}/{n}'
+    c.text(r.x0+3,r.y0+20,f'平均正确率 {percentage(stats["mean_rate"])}    平均分 {avg}',9,color)
+    c.text(r.x0+3,r.y0+30,f'整卷已审核 {stats["complete"]}/{stats["papers"]} 人    分段人数（半对计 ½ 分）',8,color)
+    for i,(key,count) in enumerate(stats['bands']):
+        c.text(r.x0+3+(i%4)*(r.width-12)/4,r.y0+41+(i//4)*9,
+               f'{band_name(key)}: {count}',8,color)
+    c.reserved.append(r)
+
+
+def base_image(template):
+    if template.get('report_teacher_sheet'):
+        clean=template.get('clean_reference')
+        if clean:return clean
+        raise ValueError('此项目以教师填答卷作模板。请先在本窗口选择同一套空白试题作底图。')
+    # The student-reference path already warped the blank PDF onto the
+    # template. It does not contain pixels from a student's filled sheet.
+    return template.get('clean_reference') or template
+
+
+def anchor(c,q,keys):
+    return next((c.rect(q[k]) for k in keys if valid_box(q.get(k))),None)
+
+
+def printed_line(c,box):
+    """Find the printed rule inside the saved answer slot, not a nearby gap."""
+    height,width=c.ink.shape
+    sx,sy=width/c.width,height/c.height
+    x0=max(0,round((box.x0-2)*sx));x1=min(width,round((box.x1+2)*sx))
+    y0=max(0,round((box.y0-2)*sy));y1=min(height,round((box.y1+3)*sy))
+    region=c.ink[y0:y1,x0:x1]
+    if min(region.shape)<3 or region.shape[1]<17:return None
+    # An underline may be slightly tilted in a scan. Bridge small gaps
+    # horizontally and support a few rows of tilt without promoting text.
+    merged=cv2.morphologyEx(region,cv2.MORPH_CLOSE,np.ones((1,5),np.uint8))
+    span=max(13,round(region.shape[1]*.19))
+    strokes=cv2.morphologyEx(merged,cv2.MORPH_OPEN,np.ones((1,span),np.uint8))
+    candidates=[]
+    for shape in cv2.findContours(cv2.dilate(strokes,np.ones((3,1),np.uint8)),cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x,y,w,h=cv2.boundingRect(shape)
+        if w<max(13,.58*box.width*sx) or h>max(6,.090*w):continue
+        if x<=1 and x+w>=region.shape[1]-1:continue  # bordering a table across the entire search
+        baseline=(y0+y+h/2)/sy
+        candidates.append((w-.30*abs(baseline-box.y1)*sx,baseline))
+    return max(candidates)[1] if candidates else None
+
+
+def place_answer(c,text,box,q,color,avoid=()):
+    if not box:return False
+    slot=box & c.bounds
+    if slot.is_empty:return False
+    is_choice=valid_box(q.get('choice_slot_box')) or (slot.width<60 and len(text.strip())==1
+                                                       and text.strip().isalnum())
+    wrap_answer=not (q.get('answer_slot') or is_choice) and slot.width>=72 and len(text.split())>1
+    rule=printed_line(c,box) if not (q.get('answer_slot') or is_choice) else None
+    # The first line must start in the answer slot. Further lines may use
+    # the same horizontal lane only, and stop at the next occupied region.
+    x1,x2=slot.x0+2,slot.x1-2
+    below=min((b.y0 for b in avoid if b.y0>=box.y1-2 and b.x0<x2 and b.x1>x1),default=c.bounds.y1)
+    for size in (10,9,8,7.5):
+        if wrap_answer:
+            lines=wrap(text,c.font,size,x2-x1)
+            if not lines or len(lines)>8:continue
+        else:
+            lines=[' '.join(text.split())]
+            if c.font.text_length(lines[0],size)>x2-x1:continue
+        if rule is not None:
+            bases=[rule-2.5,rule-3.5,rule-4.5,rule-5.5]
+        else:
+            center=(slot.y0+slot.y1)/2+size*.25
+            bases=[center,center+2,center-2,center+4,slot.y1-2.5,slot.y0+size*.78]
+        for base in bases:
+            if not box.y0+1<=base<=box.y1+1:continue
+            placed=[]
+            for n,line in enumerate(lines):
+                y=base if n==0 else max(base+size+2.7,(rule or box.y1)+size*.80+3)+(n-1)*(size+2.7)
+                w=c.font.text_length(line,size)
+                if wrap_answer or not (is_choice or q.get('answer_slot')):
+                    xs=[x1,x1+1,x1+2,x1+3]
+                else:
+                    mid=(x1+x2-w)/2
+                    xs=[mid+i for i in (0,-2,2,-4,4,-6,6)]
+                for x in xs:
+                    if x<x1 or x+w>x2+.01:continue
+                    r=fitz.Rect(x-.5,y-size*.80,x+w+.5,y+size*.20)
+                    if n and (r.y1>below or not c.open(fitz.Rect(x1-.5,r.y0,x2+.5,r.y1),avoid)):
+                        continue
+                    if c.open(r,avoid):
+                        placed.append((x,y,line,r));break
+                else:break
+            if len(placed)==len(lines):
+                for x,y,line,r in placed:
+                    c.text(x,y,line,size,color);c.reserved.append(r)
+                return True
+    return False
+
+
+def mapped_question(q,registration):
+    if not registration:return q
+    from core.print_geometry import physical_box
+    return {**q,**{key:physical_box(q.get(key),registration)
+                   for key in ('choice_slot_box','write_box','bbox','number_bbox','prompt_bbox')}}
+
+
+def item_name(q):
+    group,label=q.get('group',''),q.get('label',q['id'])
+    label=group if group.endswith(' '+label) else (group+' · ' if group else '')+label
+    slot=q.get('slot_name','')
+    return label+(' · '+slot if slot else '')
+
+
+def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
+    if not templates:raise ValueError('当前项目没有试题底图。')
+    answer_color,rate_color,summary_color=rgb(opts.answer_color),rgb(opts.rate_color),rgb(opts.summary_color)
+    fonts=fitz.Font('china-s')
+    overflow=[];total_inline=0;sizes=[];extra={}
+    summaries={opts.corner:[stats]} if summaries is None else summaries
+    with fitz.open() as pdf:
+        for side,template in enumerate(templates,1):
+            source,registration=overrides[side-1] if overrides else (base_image(template),None)
+            original=paper_size(source,template,paper);sizes.append(original)
+            w,h=(v*MM for v in original)
+            page=pdf.new_page(width=w,height=h)
+            attendance=stats.get('attendance') if side==1 else None
+            lines=attendance_lines(attendance,fonts,w-2*SAFE-4) if attendance else []
+            footer_height=6+sum(size+3 for _,size,_ in lines) if lines else 0
+            if footer_height>h*.48:
+                raise ValueError('未交名单无法在纸张正面底部清晰排完，请按班级分别导出讲评卷。')
+            c=Canvas(page,fonts,source,page.rect,footer_height)
+            if opts.summary and side==1:
+                max_rows=max(1,int(h*.26)//68)
+                for corner in ('left','right'):
+                    groups=summaries.get(corner,[])
+                    for row,group in enumerate(groups[:max_rows]):
+                        summary_card(c,summary_box(corner,c.bounds,row),group,summary_color)
+                    extra[corner]=groups[max_rows:]
+            samples=[{**i,'question':mapped_question(i['question'],registration)}
+                     for i in stats['items'] if i['question']['page']==side]
+            slots={i['ordinal']:anchor(c,i['question'],('choice_slot_box','write_box','bbox')) for i in samples}
+            left={}
+            for i in samples:
+                q=i['question']; key=i['ordinal']; box=slots[key]
+                eligible=q.get('confirmed') and not q.get('needs_context') and (q.get('answer') or '').strip()
+                solution=q['answer'] if eligible else '未确认'
+                if opts.answers:
+                    exclude=[b for k,b in slots.items() if k!=key and b and not (box and box.intersects(b))]
+                    if eligible and place_answer(c,solution,box,q,answer_color,exclude):
+                        total_inline+=1
+                    else:left.setdefault(key,{})['answer']=solution
+            for i in samples:
+                q=i['question']; key=i['ordinal']; box=slots[key]
+                rate=percentage(i['rate']) if i['rate'] is not None else '待统计'
+                if opts.rates:
+                    exclude=[b for k,b in slots.items() if k!=key and b and not (box and box.intersects(b))]
+                    label=rate+('*' if i['pending'] and i['rate'] is not None else '')
+                    if c.place_rate(label,box,rate_color,avoid=exclude,same_row=True) or (not q.get('answer_slot') and
+                            c.place_rate(label,anchor(c,q,('number_bbox','prompt_bbox')) or box,rate_color,
+                                         avoid=exclude,margin=True,same_row=True)) or c.place_rate(label,box,rate_color,avoid=exclude):
+                        total_inline+=1
+                    else:left.setdefault(key,{})['rate']=rate
+            overflow.extend((i,left[i['ordinal']]) for i in samples if i['ordinal'] in left)
+            footer=f'第 {side}/{len(templates)} 页'
+            if opts.rates and (stats.get('name','全部批次')!='全部批次' or (opts.summary and any(
+                    group.get('name','全部批次')!='全部批次' for groups in summaries.values() for group in groups))):
+                label=stats.get('name','全部批次')
+                while fonts.text_length(label,8)>120:label=label[:-2]+'…'
+                footer+='    逐题正确率：'+label
+            if opts.rates and stats['pending']:footer+='    * 部分已审核；正确率以该题已审核人数为分母'
+            if left:footer+='    部分题目见末尾附表'
+            footer_y=c.attendance_band.y0-4 if c.attendance_band else c.bounds.y1
+            footer_box=fitz.Rect(SAFE,footer_y-8,SAFE+fonts.text_length(footer,8)+1,footer_y)
+            if c.attendance_band or c.open(footer_box):c.text(SAFE,footer_y-1,footer,8,MUTED)
+            if lines:render_attendance(c,lines)
+            c.finish()
+        if overflow:
+            render_appendix(pdf,fonts,sizes[0],overflow,answer_color,rate_color)
+        if any(extra.values()):
+            w,h=(v*MM for v in sizes[0])
+            count=max(map(len,extra.values()))
+            rows=max(1,int(h-2*SAFE-26)//68)
+            for first in range(0,count,rows):
+                c=Canvas(pdf.new_page(width=w,height=h),fonts)
+                c.text(SAFE,SAFE+13,'其他批次汇总',13,summary_color)
+                bounds=fitz.Rect(SAFE,SAFE+24,w-SAFE,h-SAFE)
+                for corner,groups in extra.items():
+                    for row,group in enumerate(groups[first:first+rows]):
+                        summary_card(c,summary_box(corner,bounds,row),group,summary_color)
+                c.finish()
+        same=all(max(abs(a-b) for a,b in zip(sizes[0],size))<.05 for size in sizes)
+        if same:prepare_print_pdf(pdf,sizes[0])
+        else:pdf.xref_set_key(pdf.pdf_catalog(),'ViewerPreferences','<< /PrintScaling /None >>')
+        # Use MuPDF's built-in subsetter, which does not require fontTools.
+        # If optional compaction fails, leave the full font embedded.
+        try:
+            pdf.subset_fonts()
+        except (fitz.mupdf.FzErrorBase, RuntimeError, ValueError):
+            pass
+        return pdf.tobytes(deflate=True,garbage=3),dict(pages=len(pdf),appendix=len(overflow),inline=total_inline,
+                                                         paper=sizes[0] if same else None)
+
+
+def attendance_lines(attendance,font,width):
+    def names(students):
+        return '、'.join(f"{s['number']} {s['name']}" if s.get('number') else s['name'] for s in students)
+
+    lines=[]
+    def add(text,size,color):
+        lines.extend((line,size,color) for line in wrap(text,font,size,width))
+    for group in attendance['classes']:
+        name=group['name']
+        if group.get('roster_unavailable'):
+            add(f'{name} · 本机缺少花名册，未交情况无法确认。',8,MUTED)
+            continue
+        absent=group['absent'];unknown=group['unconfirmed']
+        add(f"{name} · 确认未交（{len(absent)} 人）  "+(names(absent) if absent else '无'),8.5,INK)
+        if unknown:
+            add(f"提交状态待确认（{len(unknown)} 人）  "+names(unknown),8,MUTED)
+    return lines
+
+
+def render_attendance(canvas,lines):
+    band=canvas.attendance_band
+    y=band.y0+4
+    canvas.page.draw_line((band.x0,y-2),(band.x1,y-2),color=(.78,.82,.85),width=.45)
+    for text,size,color in lines:
+        canvas.text(band.x0+2,y+size,text,size,color)
+        y+=size+3
+
+
+def render_appendix(pdf,font,paper,items,answer_color,rate_color):
+    w,h=[v*MM for v in paper]
+    def new(continued):
+        c=Canvas(pdf.new_page(width=w,height=h),font)
+        c.text(SAFE,SAFE+17,'答案与正确率附表' + ('（续）' if continued else ''),15)
+        c.text(SAFE,SAFE+34,'卷面空间不足的项目列在这里，按原卷页码和题号查阅。',9,MUTED)
+        return c,SAFE+47
+    c,y=new(False)
+    for i,missing in items:
+        q=i['question']
+        width=c.bounds.width-14
+        heading=f'第 {q["page"]} 页 · '+item_name(q)
+        lines=[(line,INK,9) for line in wrap(heading,font,9,width)]
+        if 'answer' in missing:
+            lines.extend((line,answer_color,10) for line in wrap('标准答案：'+missing['answer'],font,10,width))
+        if 'rate' in missing:
+            lines.append((f'正确率：{missing["rate"]}    已审核 {i["reviewed"]} 人，待完成 {i["pending"]} 人',rate_color,10))
+        if y+len(lines)*13+10>h-SAFE and y>SAFE+47:
+            c.finish();c,y=new(True)
+        for line,color,size in lines:
+            if y+16>h-SAFE:
+                c.finish();c,y=new(True)
+                c.text(SAFE+7,y+9,heading+'（续）',9);y+=15
+            c.text(SAFE+7,y+11,line,size,color);y+=13
+        c.page.draw_line((SAFE,y+3),(w-SAFE,y+3),color=(.83,.86,.89),width=.45)
+        y+=10
+    c.finish()
+
+
+def blank_overrides(templates,path):
+    """Use a separate blank PDF for the report without touching saved results."""
+    from core.engine import load_pages
+    from core.pdf_reference import fit_reference
+    from core.scan_alignment import check_coverage
+    pages=load_pages(str(path))
+    if Path(path).suffix.lower()!='.pdf' and len(pages)==1:
+        from PIL import Image
+        with Image.open(path) as image:
+            dpi=image.info.get('dpi')
+            if isinstance(dpi,(list,tuple)) and len(dpi)==2 and all(isinstance(v,(float,int)) and 72<=v<=1200 for v in dpi):
+                mm=tuple(px*25.4/d for px,d in zip(image.size,dpi))
+                if all(100<=v<=500 for v in mm):pages[0]['pdf_mm']=mm
+    if len(pages)!=len(templates):raise ValueError('所选空白稿页数与当前试题不一致。')
+    result=[]
+    for n,(template,blank) in enumerate(zip(templates,pages),1):
+        try:
+            _,reg,_=fit_reference(template,blank)
+            check_coverage(template,template,reg,[])
+            result.append((blank,reg))
+        except (ValueError,cv2.error) as exc:
+            raise ValueError(f'第 {n} 页未与本项目试题对齐，请选择同版空白稿。') from exc
+    return result
+
+
+def write_report(path,templates,stats,paper,opts,blank_path=None,summaries=None):
+    overrides=blank_overrides(templates,blank_path) if blank_path else None
+    output,details=report_pdf(templates,stats,paper,opts,overrides,summaries)
+    Path(path).write_bytes(output)
+    return details

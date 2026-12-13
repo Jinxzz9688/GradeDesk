@@ -1,0 +1,59 @@
+import hashlib, math
+
+DECIDED=('correct','partial','incorrect')
+CHECK_VERDICTS=('correct','partial')
+SCORES={'correct':1.0,'partial':0.5,'incorrect':0.0}
+
+def score(row):
+    return 0.0 if row.get('is_blank') else SCORES.get(row.get('verdict'),0.0)
+# Smooth, reusable vector pen strokes; deterministic variant stays fixed across preview/export.
+STYLES={
+ '轻快勾':[(.05,.49),(.17,.63),(.28,.81),(.36,.71),(.52,.45),(.73,.20),(.96,.04)],
+ '长尾勾':[(.02,.57),(.13,.67),(.23,.83),(.31,.74),(.46,.48),(.70,.20),(1,.01)],
+ '圆润勾':[(.03,.40),(.13,.61),(.24,.78),(.32,.79),(.42,.66),(.65,.35),(.96,.08)],
+ '短促勾':[(.06,.34),(.19,.49),(.31,.69),(.39,.68),(.55,.45),(.74,.23),(.94,.06)]}
+def variant(key):return list(STYLES)[int(hashlib.sha256(key.encode()).hexdigest()[:8],16)%len(STYLES)]
+def curve(points):
+ # Catmull-Rom interpolation, shared by canvas and PDF output.
+ out=[];p=[points[0]]+points+[points[-1]]
+ for i in range(1,len(p)-2):
+  a,b,c,d=p[i-1:i+3]
+  for j in range(12):
+   t=j/12
+   out.append(tuple(.5*((2*b[k])+(-a[k]+c[k])*t+(2*a[k]-5*b[k]+4*c[k]-d[k])*t*t+(-a[k]+3*b[k]-3*c[k]+d[k])*t*t*t) for k in [0,1]))
+ return out+[points[-1]]
+def check_points(style,box):
+ x0,y0,x1,y1=box
+ return [(x0+x*(x1-x0),y0+y*(y1-y0)) for x,y in curve(STYLES.get(style,STYLES['轻快勾']))]
+def partial_slash_points(style,box):
+ x0,y0,x1,y1=box
+ shift=.045 if style=='圆润勾' else 0
+ stroke=curve([(.46,.22+shift),(.62,.34+shift),(.78,.48+shift)])
+ return [(x0+x*(x1-x0),y0+y*(y1-y0)) for x,y in stroke]
+
+def valid_box(b):return isinstance(b,list) and len(b)==4 and all(isinstance(x,(int,float)) and math.isfinite(x) and 0<=x<=1 for x in b) and b[0]<b[2] and b[1]<b[3]
+
+def model_normalized_box(box):
+    """Accept normalized model coordinates and the common 0–1000 integer scale."""
+    if valid_box(box):return box
+    if (isinstance(box,list) and len(box)==4 and all(type(v) in (int,float) and 0<=v<=1000 for v in box)
+        and max(box)>1):
+        scaled=[v/1000 for v in box]
+        if valid_box(scaled):return scaled
+    return None
+
+def padded(b,px=.008,py=.005):return [max(.003,b[0]-px),max(.003,b[1]-py),min(.997,b[2]+px),min(.997,b[3]+py)]
+def init_mark(r,q=None,reset=False):
+ r.setdefault('check_style',variant(r['id']))
+ if 'mark_box' in r and not reset:return
+ blank=r.get('is_blank',False)
+ b=r.get('number_bbox') if blank else r.get('answer_bbox')
+ r['position_pending']=not valid_box(b)
+ if r['position_pending']:
+  r['mark_box']=[.48,.48,.52,.52];r['geometry_note']='缺少学生卷坐标，请选择此题后点击真实作答位置'
+ elif r['verdict'] in CHECK_VERDICTS:
+  x=(b[0]+b[2])/2;y=(b[1]+b[3])/2
+  r['mark_box']=[max(.003,x-.02),max(.003,y-.013),min(.997,x+.02),min(.997,y+.013)]
+  r['geometry_note']='红勾位于学生最终作答范围中心'
+ else:r['mark_box']=padded(b);r['geometry_note']='学生卷识别范围'
+ r['mark_target']='题号' if blank else '作答'

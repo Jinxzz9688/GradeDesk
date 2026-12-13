@@ -1,0 +1,102 @@
+"""Local recent projects and workflow status independent of Tk."""
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+
+STEPS = ('导入试题', '核对答案', '扫卷批改', '核对疑点', '打印与讲评')
+NOT_STARTED, WORKING, DONE = '未开始', '进行中', '已完成'
+RECENT_LIMIT = 5
+
+
+def _recent_path(value):
+    if not isinstance(value,str) or not value or '\0' in value:
+        return None
+    try:return Path(value).resolve()
+    except (OSError, RuntimeError, ValueError):return None
+
+
+def project_name(path):
+    name=Path(path).name
+    for suffix in ('.gradedesk.json','.json'):
+        if name.lower().endswith(suffix):
+            return name[:-len(suffix)]
+    return name
+
+
+def read_recent_projects(path):
+    try:rows=json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):return []
+    if not isinstance(rows,list):return []
+    result=[]
+    seen=set()
+    for row in rows:
+        if not isinstance(row,dict) or (project:=_recent_path(row.get('path'))) is None:
+            continue
+        key=os.path.normcase(str(project))
+        if key in seen:continue
+        seen.add(key)
+        saved=row.get('saved_at','')
+        if not isinstance(saved,str):saved=''
+        try:
+            saved=datetime.fromtimestamp(project.stat().st_mtime).isoformat(timespec='minutes',sep=' ')
+        except (OSError,ValueError,OverflowError):
+            pass
+        result.append(dict(path=str(project),name=project_name(project),saved_at=saved))
+        if len(result)==RECENT_LIMIT:break
+    return result
+
+
+def remember_project(index, path):
+    from core.project_store import write_json_atomic
+    project=_recent_path(os.fspath(path))
+    if project is None:return
+    rows=read_recent_projects(index)
+    key=os.path.normcase(str(project))
+    newest=dict(path=str(project),saved_at=datetime.fromtimestamp(project.stat().st_mtime).isoformat(timespec='minutes',sep=' '))
+    write_json_atomic(index,[newest,*[r for r in rows if os.path.normcase(r['path'])!=key]][:RECENT_LIMIT])
+
+
+def working_class_index(classes, preferred_id):
+    """Use the saved class, or the only active class on first use. Zero means no class."""
+    if preferred_id is None and len(classes)==1:
+        return 1
+    return next((i for i,row in enumerate(classes,1) if row['id']==preferred_id),0)
+
+
+def new_assignment_path(folder, project):
+    from core.project_store import project_id
+    blank=next(iter(project.get('blank',())),{})
+    source=str(blank.get('name','')).split(' / ',1)[0].strip()
+    title=re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', Path(source).stem).strip(' .')[:50] or '作业'
+    timestamp=datetime.now().strftime('%Y-%m-%d %H%M')
+    identifier=project_id(project)
+    return Path(folder)/f'{timestamp} {title} [{identifier[:12]}].gradedesk.json'
+
+
+def compute_step_states(project):
+    """Count only current official work and unfinished review issues."""
+    from core.layout import output_issue, review_issue
+    questions=project.get('questions',())
+    scans=project.get('submissions',())
+    active={i:s for i,s in enumerate(scans) if not s.get('excluded')}
+    revision=project.get('revision',0)
+    runs={run['submission']:run for run in project.get('runs',())
+          if not run.get('comparison_only') and run.get('revision')==revision and run.get('submission') in active}
+    results=[r for run in runs.values() for r in run.get('results',())]
+    pending=sum(bool(review_issue(row)) for row in results)
+    ready_answers=bool(questions) and all(q.get('confirmed') for q in questions)
+    grading_done=bool(active) and len(runs)==len(active) and all(run.get('results') for run in runs.values())
+    review_done=grading_done and all(not output_issue(row) for row in results)
+    active_faces={(s.get('batch_id'),side) for s in active.values() if s.get('batch_id') for side in s.get('mapping',())}
+    finished={(job.get('batch_id'),job.get('side')) for job in project.get('print_jobs',())
+              if job.get('revision')==revision and job.get('status')=='教师确认完成'}
+    states=(
+        DONE if project.get('blank') else WORKING if project.get('context') else NOT_STARTED,
+        DONE if ready_answers else WORKING if questions else NOT_STARTED,
+        DONE if grading_done else WORKING if active or project.get('pending_scan') else NOT_STARTED,
+        DONE if review_done else WORKING if results else NOT_STARTED,
+        DONE if review_done and active_faces and active_faces<=finished else WORKING if review_done else NOT_STARTED,
+    )
+    return {'states':states,'pending_review':pending}
