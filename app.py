@@ -534,13 +534,19 @@ class App(Workflow):
   for text,value in [('单面作业',False),('双面作业 · 自动双面进纸',True)]:
    ttk.Radiobutton(body,text=text,variable=duplex,value=value).pack(anchor='w')
   from core.equipment import can_scan
-  paper=tk.StringVar(dialog,value='A4' if self.paper_size()==[210,297] else '16K · 195×270 mm');ttk.Combobox(body,textvariable=paper,values=['A4','16K · 195×270 mm'],state='readonly').pack(anchor='w',pady=8)
+  from core.equipment import PAPERS,paper_label,paper_mm
+  paper=tk.StringVar(dialog,value=paper_label(self.paper_size()))
+  ttk.Label(body,text='纸型或自定义宽×高（毫米）').pack(anchor='w')
+  ttk.Combobox(body,textvariable=paper,values=list(PAPERS)).pack(anchor='w',pady=8)
   def start(scan):
-   two=duplex.get();size=[210,297] if paper.get()=='A4' else [195,270]
+   two=duplex.get()
+   try:size=paper_mm(paper.get())
+   except ValueError as exc:messagebox.showerror('纸型',str(exc),parent=dialog);return
    dialog.destroy()
    self.import_teacher_stack(scan=scan,duplex=two,stack_paper=size,guided=True)
   if can_scan(self.equipment):ttk.Button(body,text='开始整叠扫描',style='Primary.TButton',command=lambda:start(True)).pack(fill='x',pady=4)
   if 'phone' in self.equipment['items']:
+   ttk.Button(body,text='手机扫码上传',command=lambda:start('mobile')).pack(fill='x')
    ttk.Button(body,text='导入手机照片 · 教师卷在前',command=lambda:start('photos')).pack(fill='x',pady=4)
   ttk.Button(body,text='导入整叠 PDF',command=lambda:start(False)).pack(fill='x')
   dialog.grab_set()
@@ -573,6 +579,16 @@ class App(Workflow):
    self.status.set(f'已导入教师答案卷和 {len(rows)} 张学生卷。请先提取教师答案。')
    if guided:
     self.analyze()
+  if scan=='mobile':
+   from core.mobile import receive
+   from core.equipment import read_photos
+   def uploaded(files,folder):
+    def job():
+     try:return read_photos(files,stack_paper)
+     finally:folder.cleanup()
+    self.worker(job,done)
+   receive(self,duplex,uploaded)
+   return
   if scan=='photos':
    files=filedialog.askopenfilenames(parent=self.root,title='按文件名排序，教师卷请排在最前',filetypes=[('照片','*.jpg *.jpeg *.png')])
    if not files:return
@@ -580,7 +596,7 @@ class App(Workflow):
    files=photo_order(files)
    teachers='、'.join(Path(f).name for f in files[:2 if duplex else 1])
    if messagebox.askyesno('核对顺序',f'共 {len(files)} 面，按文件名排序。教师卷为 {teachers}，继续导入？'):
-    self.worker(lambda:read_photos(files),done)
+    self.worker(lambda:read_photos(files,stack_paper),done)
    return
   if scan and guided:
    settings=self.device_settings()
@@ -958,7 +974,7 @@ class App(Workflow):
   win=tk.Toplevel(self.root);win.title('纸张与补偿');win.transient(self.root)
   opts=ttk.Frame(win,padding=16);opts.pack(fill='both',expand=True)
   ttk.Label(opts,text='纸张尺寸（mm）').grid(row=0,column=0,sticky='w',pady=4)
-  ttk.Combobox(opts,textvariable=self.paper,values=['195,270','210,297'],state='readonly',width=12).grid(row=0,column=1,sticky='ew',padx=(12,0))
+  ttk.Combobox(opts,textvariable=self.paper,values=['195,270','210,297','297,420','148,210','176,250'],state='readonly',width=12).grid(row=0,column=1,sticky='ew',padx=(12,0))
   for row,(label,var) in enumerate([('横向补偿（mm）',self.dx),('纵向补偿（mm）',self.dy)],1):
    ttk.Label(opts,text=label).grid(row=row,column=0,sticky='w',pady=4)
    ttk.Entry(opts,textvariable=var,width=12).grid(row=row,column=1,sticky='ew',padx=(12,0))

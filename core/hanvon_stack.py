@@ -24,19 +24,20 @@ def split_stack(pages, duplex):
     return pages[:faces], pair_pages(students[::faces], students[1::2] if duplex else None)
 
 
-def scan_stack(executable, directory, paper, duplex, progress):
+def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PROFILE):
     if not Path(executable).is_file():
         raise ValueError('找不到 NAPS2.Console.exe，请在扫描设备设置中选择已安装的 NAPS2。')
     folder = Path(directory)
-    args = [str(executable), '--noprofile', '--driver', 'twain', '--device', TWAIN_DEVICE,
+    driver,device=('twain',TWAIN_DEVICE) if profile==HANVON_PROFILE else profile.split(':',1)
+    args = [str(executable), '--noprofile', '--driver', driver, '--device', device,
             '--source', 'duplex' if duplex else 'feeder', '--dpi', '300', '--bitdepth', 'color',
             '--pagesize', f'{paper[0]:g}x{paper[1]:g}mm', '-o', str(folder / 'page-$(nnnn).png')]
-    progress('汉王正在连续进纸 · 300 DPI 彩色')
+    progress('扫描仪正在连续进纸 · 300 DPI 彩色')
     result = subprocess.run(args, capture_output=True, timeout=1200,
                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if result.returncode:
         detail = (result.stderr or result.stdout).decode(errors='replace').strip()
-        raise ValueError('汉王扫描未完成，请检查纸道、USB 连接并关闭占用扫描仪的文本王。' + detail[-450:])
+        raise ValueError('扫描未完成，请检查纸道、USB 连接并关闭占用扫描仪的文本王。' + detail[-450:])
     files = sorted(folder.glob('page-*.png'))
     if not files or [p.stem for p in files] != [f'page-{i:04d}' for i in range(1,len(files)+1)]:
         raise ValueError('驱动返回的扫描页为空或编号不连续，请核对纸张。')

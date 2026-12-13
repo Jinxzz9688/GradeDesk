@@ -137,8 +137,9 @@ class Workflow:
         progress=progress or (lambda msg:self.events.put(('progress',msg)))
         with tempfile.TemporaryDirectory(prefix='gradedesk_scan_') as directory:
             from core.hanvon_stack import HANVON_PROFILE,scan_stack
-            if settings.get('scanner_profile')==HANVON_PROFILE:
-                return scan_stack(settings['scanner_exe'],directory,paper,duplex,progress)
+            profile=settings.get('scanner_profile','')
+            if profile==HANVON_PROFILE or profile.startswith(('twain:','wia:')):
+                return scan_stack(settings['scanner_exe'],directory,paper,duplex,progress,profile)
             out=Path(directory)/'scan.pdf'
             progress('扫描仪正在工作，等待驱动返回')
             if duplex:
@@ -1063,6 +1064,7 @@ class Workflow:
         ttk.Label(f,text='套印设置选「实际大小 100%」和单面。首次套印先试印一张。',style='Muted.TLabel').pack(anchor='w',pady=(8,14))
         report=ttk.Frame(f,padding=14,style='Card.TFrame');report.pack(fill='x')
         ttk.Label(report,text='成绩与逐题统计',style='CardTitle.TLabel').pack(side='left')
+        ttk.Button(report,text='导出带原卷的批改 PDF',command=self.export_graded).pack(side='right')
         stats,_=action_menu(report,'导出统计',[
             ('本批次逐题统计 CSV',self.export_stats),('全项目成绩与逐题统计',self.export_project_stats)])
         stats.pack(side='right')
@@ -1186,6 +1188,16 @@ class Workflow:
 
     def _face_plan(self,bid,side,require_calibration=True):
         return print_plan(self.project,bid,side,self._reverse_face(side),require_calibration)
+
+    def export_graded(self):
+        if self.locked():return
+        from core.digital import export
+        try:bid=self.selected_batch()
+        except ValueError as exc:messagebox.showinfo('选择批次',str(exc));return
+        path=filedialog.asksaveasfilename(defaultextension='.pdf',filetypes=[('PDF','*.pdf')])
+        if path:
+            paper=self.paper_size()
+            self.worker(lambda:export(self.project,bid,paper,path),lambda _:messagebox.showinfo('已导出',path))
 
     def export_batch(self,side):
         if self.locked():return

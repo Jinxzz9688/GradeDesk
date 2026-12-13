@@ -4,7 +4,22 @@ from pathlib import Path
 
 OPTIONS = [('phone','手机'), ('computer','电脑'), ('mfp','打印扫描一体机'),
            ('scanner','独立扫描仪'), ('printer','独立彩印机')]
-PAPERS = {'A4 · 210 × 297 mm':[210,297], '16K · 195 × 270 mm':[195,270]}
+PAPERS = {'A4 · 210 × 297 mm':[210,297], '16K · 195 × 270 mm':[195,270],
+          'A3 · 297 × 420 mm':[297,420], 'A5 · 148 × 210 mm':[148,210], 'B5 · 176 × 250 mm':[176,250]}
+
+
+def paper_mm(value):
+    for label,size in PAPERS.items():
+        if value in (label,label.split()[0]):return size[:]
+    parts=re.split('[,，xX×]',value)
+    if len(parts)!=2 or not all(s.strip().isdigit() and 70<=int(s)<=600 for s in parts):
+        raise ValueError('请选择纸型或输入宽×高，例如 190×260，单位毫米，范围 70–600。')
+    return list(map(int,parts))
+
+
+def paper_label(size):
+    return next((label for label,dims in PAPERS.items() if dims==size),'×'.join(f'{n:g}' for n in size))
+
 
 
 def preferences(local):
@@ -14,7 +29,9 @@ def preferences(local):
     if 'printer_name' in local.devices:items.append('printer')
     if saved:items=[key for key,_ in OPTIONS if key in saved['items']]
     size=(saved or {}).get('paper')
-    return dict(items=items,paper=size if size in PAPERS.values() else [210,297])
+    try:size=paper_mm('×'.join(map(str,size)))
+    except (ValueError,TypeError):size=[210,297]
+    return dict(items=items,paper=size)
 
 
 def can_scan(config):
@@ -31,7 +48,7 @@ def photo_order(files):
     return sorted(files,key=key)
 
 
-def read_photos(files):
+def read_photos(files,paper=None):
     from PIL import Image,ImageOps
     from core.geometry import encode
     import numpy as np
@@ -41,7 +58,9 @@ def read_photos(files):
             if image.width*image.height>64_000_000:raise ValueError(f'第 {i} 张照片过大，请降低分辨率。')
             image.thumbnail((3600,3600))
             rgb=ImageOps.exif_transpose(image).convert('RGB')
-            pages.append(encode(np.asarray(rgb),f'照片 {i}'))
+            from core.mobile import correct_photo
+            pixels=correct_photo(np.asarray(rgb),paper) if paper else np.asarray(rgb)
+            pages.append(encode(pixels,f'照片 {i}'))
     return pages
 
 
@@ -70,10 +89,12 @@ def show(app):
     for key,label in OPTIONS:
         values[key]=tk.BooleanVar(dialog,value=key in app.equipment['items'])
         ttk.Checkbutton(body,text=label,variable=values[key]).pack(anchor='w',pady=3)
-    ttk.Label(body,text='新作业常用纸型').pack(anchor='w',pady=(12,4))
-    paper=ttk.Combobox(body,values=list(PAPERS),state='readonly',width=32)
-    paper.current(list(PAPERS.values()).index(app.equipment['paper']))
+    ttk.Label(body,text='常用纸型或自定义宽×高（毫米）').pack(anchor='w',pady=(12,4))
+    paper=ttk.Combobox(body,values=list(PAPERS),width=32)
+    paper.set(paper_label(app.equipment['paper']))
     paper.pack(fill='x')
+    from core.discovery import picker
+    save_devices=picker(app,body)
     hint=tk.StringVar(dialog)
     def preview(*_):
         config=dict(items=[k for k,v in values.items() if v.get()])
@@ -87,9 +108,11 @@ def show(app):
     ttk.Label(body,textvariable=hint,wraplength=350,style='Muted.TLabel').pack(anchor='w',pady=12)
     def save():
         items=[k for k,v in values.items() if v.get()]
-        size=PAPERS[paper.get()]
-        try:app.local_preferences.save_equipment(items,size)
-        except OSError as exc:
+        try:
+            size=paper_mm(paper.get())
+            save_devices()
+            app.local_preferences.save_equipment(items,size)
+        except (OSError,ValueError) as exc:
             messagebox.showerror('无法保存设备',str(exc),parent=dialog)
             return
         app.equipment=dict(items=items,paper=size[:])
