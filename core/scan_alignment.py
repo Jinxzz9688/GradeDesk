@@ -9,8 +9,8 @@ from core.reference_pair import STUDENT_REFERENCE
 
 
 def check_coverage(template, aligned, reg, questions):
-    reference=decode(template)
-    if decode(aligned).shape!=reference.shape:
+    reference=template if isinstance(template,np.ndarray) else decode(template)
+    if (aligned if isinstance(aligned,np.ndarray) else decode(aligned)).shape!=reference.shape:
         raise ValueError('对齐图尺寸与空白模板不一致')
     coverage=_supported(reference,reg)>0
     if coverage.all():return
@@ -103,7 +103,8 @@ def register_print_tiles(template, scan):
 def prepare_submission(templates,submission,questions,progress=lambda _:None):
     from core.pdf_reference import fit_reference,register_clean
     from core.alignment_refinement import refine_alignment
-    from core.geometry import register
+    from core.local_alignment import refine_print_near_answers
+    from core.geometry import register,encode
     mapping=submission['mapping']
     pages=submission['pages']
     if not mapping or len(mapping)!=len(pages) or len(set(mapping))!=len(mapping) or any(not 1<=p<=len(templates) for p in mapping):
@@ -116,20 +117,21 @@ def prepare_submission(templates,submission,questions,progress=lambda _:None):
         description='学生原卷纸面' if template.get('reference_kind')==STUDENT_REFERENCE else '空白模板'
         progress(f'第{side}面：对齐并裁到{description}')
         relevant=[q for q in questions if q['page']==side]
+        arrays=decode(basis),decode(scan)
+        coverage_basis=arrays[0] if template.get('teacher_layout') or basis is template else template
         def feed_align(basis,scan):
-            arrays=decode(basis),decode(scan)
             a,b=arrays
             h,w=a.shape[:2];sh,sw=b.shape[:2]
             reasons=[]
             def approved_candidate(reg):
-                aligned,checked=refine_alignment(basis,scan,reg,relevant,arrays=arrays)
-                check_coverage(basis if template.get('teacher_layout') else template,aligned,checked,relevant)
+                aligned,checked=refine_alignment(basis,scan,reg,relevant,arrays=arrays,raw=True)
+                check_coverage(coverage_basis,aligned,checked,relevant)
                 return aligned,checked
             # Same paper dimensions give a second rough seed when a distorted
             # band happens to dominate the global feature fit.
             seeds=[]
             try:
-                _,reg,_=fit_reference(basis,scan,provisional=True)
+                _,reg,_=fit_reference(basis,scan,provisional=True,arrays=arrays)
                 seeds.append(reg)
             except (ValueError,cv2.error) as exc:reasons.append(str(exc))
             if abs(sw/w-1)<.035 and abs(sh/h-1)<.035:
@@ -138,7 +140,7 @@ def prepare_submission(templates,submission,questions,progress=lambda _:None):
                 try:return approved_candidate(reg)
                 except (ValueError,cv2.error) as exc:reasons.append(str(exc))
             try:
-                _,reg,_=fit_reference(basis,scan,provisional=True,rotation=180)
+                _,reg,_=fit_reference(basis,scan,provisional=True,rotation=180,arrays=arrays)
                 return approved_candidate(reg)
             except (ValueError,cv2.error) as exc:reasons.append(str(exc))
             raise ValueError(next((r for r in reasons if '超出扫描范围' in r),
@@ -146,12 +148,21 @@ def prepare_submission(templates,submission,questions,progress=lambda _:None):
         faults=[]
         for method in (register_clean,register,register_print_tiles,feed_align):
             try:
-                aligned,reg=method(basis,scan)
+                aligned,reg=method(basis,scan,arrays=arrays) if method is register_clean else method(basis,scan)
                 if method in (register_clean,register) and reg.get('heldout_p95_px',reg.get('residual_px',0))>2.5 and relevant:
                     # When broad feature evidence shows a borderline fit, try
                     # to substantiate/localize the offset with printed tiles.
-                    aligned,reg=refine_alignment(basis,scan,reg,relevant)
-                check_coverage(basis if template.get('teacher_layout') else template,aligned,reg,relevant)
+                    aligned,reg=refine_alignment(basis,scan,reg,relevant,arrays=arrays,raw=True)
+                check_coverage(coverage_basis,aligned,reg,relevant)
+                improved,candidate=refine_print_near_answers(basis,scan,aligned,reg,relevant,arrays=arrays)
+                if candidate is not reg:
+                    try:
+                        check_coverage(coverage_basis,improved,candidate,relevant)
+                    except ValueError:
+                        pass  # Keep the previously verified transform.
+                    else:
+                        aligned,reg=improved,candidate
+                if isinstance(aligned,np.ndarray):aligned=encode(aligned)
                 reg['mode']=reg.get('mode','registered')
                 reg['accepted']=True
                 reg['alignment_checked']=True

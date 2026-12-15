@@ -42,6 +42,14 @@ def can_print(config):
     return bool({'printer','mfp'}.intersection(config['items']))
 
 
+def input_actions(config):
+    actions=[]
+    if can_scan(config):actions.append(('开始整叠扫描',True))
+    if 'phone' in config['items']:actions.append(('手机扫码上传','mobile'))
+    actions.extend([('导入整叠 PDF',False),('导入电脑中的照片或图片','photos')])
+    return actions
+
+
 def photo_order(files):
     def key(path):
         return [int(s) if s.isdigit() else s.casefold() for s in re.split(r'([0-9]+)',Path(path).name)]
@@ -67,9 +75,17 @@ def read_photos(files,paper=None):
 def update_actions(app):
     if not hasattr(app,'equipment'):return
     config=app.equipment
-    label='整叠扫描 · 教师卷在上' if can_scan(config) else (
-        '导入照片或整叠 PDF' if 'phone' in config['items'] else '导入整叠 PDF')
+    label='整叠扫描或导入' if can_scan(config) else (
+        '手机上传或导入文件' if 'phone' in config['items'] else '导入 PDF 或图片')
     app.stack_button.configure(text=label)
+    if hasattr(app,'output_hint'):
+        app.output_hint.configure(text='套印请选择实际大小 100% 和单面。首次套印先试印一张。'
+            if can_print(config) else '不用连接打印机。点击「导出带原卷的批改 PDF」即可查看电子批改卷。')
+        app.digital_export.configure(style='TButton' if can_print(config) else 'Primary.TButton')
+    for check in getattr(app,'feed_options',[]):
+        if can_print(config):
+            if not check.winfo_manager():check.pack(anchor='w',pady=(8,0))
+        else:check.pack_forget()
     for _,_,button,pdf in getattr(app,'print_faces',{}).values():
         if can_print(config):
             if not button.winfo_manager():button.pack(side='left',before=pdf,padx=(0,6))
@@ -82,35 +98,39 @@ def show(app):
     dialog=tk.Toplevel(app.root)
     dialog.title('设备与纸张')
     dialog.transient(app.root)
-    body=ttk.Frame(dialog,padding=22)
+    body=ttk.Frame(dialog,padding=14)
     body.pack(fill='both',expand=True)
-    ttk.Label(body,text='你有哪些设备？可多选',style='Title.TLabel').pack(anchor='w',pady=(0,8))
+    ttk.Label(body,text='选择已有设备，可随时修改',style='Title.TLabel').pack(anchor='w')
+    ttk.Label(body,text='在 Windows 电脑上运行。已有 PDF 或图片就能试用。',style='Muted.TLabel').pack(anchor='w',pady=4)
     values={}
-    for key,label in OPTIONS:
+    grid=ttk.Frame(body)
+    grid.pack(fill='x')
+    for i,(key,label) in enumerate(OPTIONS):
         values[key]=tk.BooleanVar(dialog,value=key in app.equipment['items'])
-        ttk.Checkbutton(body,text=label,variable=values[key]).pack(anchor='w',pady=3)
+        ttk.Checkbutton(grid,text=label,variable=values[key]).grid(row=i//2,column=i%2,sticky='w',pady=3,padx=(0,20))
     ttk.Label(body,text='常用纸型或自定义宽×高（毫米）').pack(anchor='w',pady=(12,4))
     paper=ttk.Combobox(body,values=list(PAPERS),width=32)
     paper.set(paper_label(app.equipment['paper']))
     paper.pack(fill='x')
     from core.discovery import picker
-    save_devices=picker(app,body)
+    save_devices=picker(app,body,values)
     hint=tk.StringVar(dialog)
     def preview(*_):
         config=dict(items=[k for k,v in values.items() if v.get()])
-        modes=['PDF 导入']
-        if 'phone' in config['items']:modes.append('手机照片导入')
+        modes=['PDF / 图片导入']
+        if 'phone' in config['items']:modes.append('手机扫码')
         if can_scan(config):modes.append('整叠扫描')
-        modes.append('原卷套印' if can_print(config) else 'PDF 导出')
+        if can_print(config):modes.append('原卷套印')
+        modes.append('PDF 导出')
         hint.set(' · '.join(modes))
     for v in values.values():v.trace_add('write',preview)
     preview()
     ttk.Label(body,textvariable=hint,wraplength=350,style='Muted.TLabel').pack(anchor='w',pady=12)
     def save():
-        items=[k for k,v in values.items() if v.get()]
         try:
             size=paper_mm(paper.get())
-            save_devices()
+            notices=save_devices()
+            items=[k for k,v in values.items() if v.get()]
             app.local_preferences.save_equipment(items,size)
         except (OSError,ValueError) as exc:
             messagebox.showerror('无法保存设备',str(exc),parent=dialog)
@@ -119,6 +139,11 @@ def show(app):
         if not app.path and not app.project['blank'] and not app.project['submissions']:
             app.paper.set(','.join(map(str,size)))
         update_actions(app)
+        if hasattr(app,'update_print_status'):app.update_print_status()
+        if notices:messagebox.showinfo('偏好已保存，设备尚未直连','\n'.join(notices),parent=dialog)
         dialog.destroy()
-    ttk.Button(body,text='保存并使用',command=save,style='Primary.TButton').pack(fill='x')
+    from core.device_help import show as help_devices
+    buttons=ttk.Frame(body);buttons.pack(fill='x')
+    ttk.Button(buttons,text='设备连不上？',command=lambda:help_devices(dialog)).pack(side='left')
+    ttk.Button(buttons,text='保存并使用',command=save,style='Primary.TButton').pack(side='right')
     dialog.grab_set()

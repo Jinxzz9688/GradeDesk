@@ -111,7 +111,7 @@ class Workflow:
         TemplateEditor(self)
     def device_setup(self,owner=None):
         parent=owner or self.root
-        w=tk.Toplevel(parent);w.title('扫描设备设置');w.geometry('730x300');s=self.device_settings()
+        w=tk.Toplevel(parent);w.title('扫描设备设置');w.minsize(730,330);s=self.device_settings()
         if owner:
             owner.grab_release();w.transient(owner);w.grab_set()
         def close():
@@ -120,23 +120,50 @@ class Workflow:
         w.protocol('WM_DELETE_WINDOW',close)
         exe=tk.StringVar(value=s.get('scanner_exe',r'C:\Program Files\NAPS2\NAPS2.Console.exe'));profile=tk.StringVar(value=s.get('scanner_profile','GradeDesk'))
         from core.hanvon_stack import HANVON_PROFILE
-        ttk.Label(w,text='汉王 HW-3125 可直接使用自动输稿器。其他扫描仪请填写 NAPS2 配置名称，并保留空白页。',wraplength=690).pack(pady=12)
+        from core.hanvon_webscan import PROFILE,probe
+        ttk.Label(w,text='在「设备与纸张」检测扫描仪，或在下方填写 NAPS2 配置名。无法直连时可用厂商软件扫描后导入 PDF 或图片。',wraplength=690).pack(pady=12)
         ttk.Entry(w,textvariable=exe,width=90).pack();ttk.Button(w,text='选择 NAPS2.Console.exe',command=lambda:exe.set(filedialog.askopenfilename(parent=w,filetypes=[('程序','*.exe')]) or exe.get())).pack()
-        ttk.Label(w,text='扫描设备或已有的 NAPS2 配置名称').pack();ttk.Combobox(w,textvariable=profile,values=[HANVON_PROFILE,'GradeDesk'],width=45).pack()
+        ttk.Label(w,text='扫描设备或已有的 NAPS2 配置名称').pack();ttk.Combobox(w,textvariable=profile,values=[HANVON_PROFILE,PROFILE,'GradeDesk'],width=45).pack()
+        def check_service():
+            import queue
+            result=queue.Queue()
+            def check():
+                try:result.put('已连接服务，驱动列表包含 '+probe()+'。尚未试扫。')
+                except Exception as exc:result.put(str(exc))
+            def poll():
+                if result.empty():w.after(100,poll);return
+                check_button.configure(state='normal')
+                messagebox.showinfo('汉王 WebScan',result.get(),parent=w)
+            check_button.configure(state='disabled')
+            threading.Thread(target=check,daemon=True).start()
+            poll()
+        check_button=ttk.Button(w,text='检测汉王 WebScan（不进纸）',command=check_service)
+        def show_probe(*_):
+            if profile.get()==PROFILE:
+                if not check_button.winfo_manager():check_button.pack(before=save_button,pady=6)
+            else:check_button.pack_forget()
         def save():
             executable,config=exe.get().strip(),profile.get().strip()
-            if not Path(executable).is_file() or not config:
+            if config==PROFILE:
+                from core.hanvon_stack import DEFAULT_CONSOLE
+                executable=executable or DEFAULT_CONSOLE
+            elif not Path(executable).is_file() or not config:
                 messagebox.showerror('扫描设备配置','请选择有效的 NAPS2.Console.exe，并填写扫描配置名称。',parent=w)
                 return
             try:self.local_preferences.save_devices(dict(scanner_exe=executable,scanner_profile=config))
             except OSError as exc:messagebox.showerror('无法保存到本机',str(exc),parent=w);return
             self.status.set('已保存本机扫描连接，新项目将沿用。');close()
-        ttk.Button(w,text='保存到本机',command=save).pack(pady=15)
+        save_button=ttk.Button(w,text='保存到本机',command=save)
+        save_button.pack(pady=15)
+        profile.trace_add('write',show_probe);show_probe()
     def scan_pages(self,settings,paper,progress=None,*,duplex=False):
         """Read directly from the configured NAPS2 device into app memory."""
         progress=progress or (lambda msg:self.events.put(('progress',msg)))
         with tempfile.TemporaryDirectory(prefix='gradedesk_scan_') as directory:
             from core.hanvon_stack import HANVON_PROFILE,scan_stack
+            from core.hanvon_webscan import PROFILE,scan_web
+            if settings.get('scanner_profile')==PROFILE:
+                return scan_web(directory,paper,duplex,progress)
             profile=settings.get('scanner_profile','')
             if profile==HANVON_PROFILE or profile.startswith(('twain:','wia:')):
                 return scan_stack(settings['scanner_exe'],directory,paper,duplex,progress,profile)
@@ -196,7 +223,7 @@ class Workflow:
         ttk.Label(f,text='扫描或导入学生卷，选中一张纸，即可批改它所在的整批。',style='Muted.TLabel').pack(anchor='w',pady=(4,0))
         mode_cards(f,self)
         bar=ttk.Frame(f);bar.pack(fill='x',pady=(0,10))
-        ttk.Button(bar,text='新建扫描批次',command=self.batch_wizard).pack(side='left')
+        ttk.Button(bar,text='新建作业批次',command=self.batch_wizard).pack(side='left')
         ttk.Button(bar,text='重批待复核 / 异常 / 旧版项',style='Primary.TButton',command=self.run_batch).pack(side='left',padx=6)
         ttk.Button(bar,text='全部重批选中批次',command=self.confirm_full_regrade).pack(side='left',padx=(0,6))
         ttk.Button(bar,text='停止后续作业',command=lambda:setattr(self,'cancel_batch',True)).pack(side='left')
@@ -494,9 +521,11 @@ class Workflow:
         n=len(self.project['blank'])
         if n not in (1,2):messagebox.showinfo('模板页数','本批次向导支持一张单面或双面练习，请准备1或2页模板。旧多页项目可用兼容单份入口。');return
         w=tk.Toplevel(self.root);self.batch_scan_window=w
-        w.title('GradeDesk · 扫描与配对');w.geometry('1000x650')
+        w.title('GradeDesk · 导入与配对');w.geometry('1000x650')
         duplex=n==2
-        pending=self.project.setdefault('pending_scan',{'fronts':[],'backs':[],'reverse':True})
+        from core.equipment import can_scan
+        scanning=can_scan(self.equipment)
+        pending=self.project.setdefault('pending_scan',{'fronts':[],'backs':[],'reverse':scanning})
         pending.setdefault('reverse',True)
         w.scan_context=(self.project,pending,n)
         same=tk.BooleanVar(value=not pending['reverse'])
@@ -520,11 +549,14 @@ class Workflow:
         roster_online=tk.BooleanVar(value=self.settings().get('roster_online',True))
         ttk.Checkbutton(setup,text='导入后自动配对',variable=auto_roster).pack(side='left',padx=(8,0))
         ttk.Checkbutton(setup,text='联网识别卷头',variable=roster_online).pack(side='left',padx=(4,0))
-        if duplex:
+        if duplex and scanning:
             ttk.Label(body,text='先扫完正面，再直接翻转整叠扫描背面。无需手动调整纸张顺序。',
                       font=(theme.FAMILY,10,'bold'),wraplength=930).pack(anchor='w',pady=(8,2))
             ttk.Label(body,text='默认把第一张扫到的背面配给最后一张正面。只有背面按正面顺序送纸时才勾选下方选项。',
                       wraplength=930).pack(anchor='w',pady=(0,8))
+        elif duplex:
+            ttk.Label(body,text='先导入所有正面，再导入所有背面。前后两组按相同顺序排列时，请勾选「背面顺序与正面相同」。',
+                      wraplength=930).pack(anchor='w',pady=8)
         buttons=ttk.Frame(body);buttons.pack(fill='x')
         table=ttk.Frame(body);table.pack(fill='both',expand=True,pady=(6,4))
         listing=ttk.Treeview(table,columns=['id','f','b'],displaycolumns=['id','f','b'] if duplex else ['id','f'],
@@ -594,12 +626,11 @@ class Workflow:
 
         for label,side,sc in [('扫描正面','fronts',True),('导入正面','fronts',False),
                               ('扫描背面','backs',True),('导入背面','backs',False)]:
-            from core.equipment import can_scan
-            if sc and not can_scan(self.equipment):continue
+            if sc and not scanning:continue
             if duplex or side=='fronts':
                 ttk.Button(buttons,text=label,command=lambda s=side,c=sc:add(s,c)).pack(side='left',padx=(0,5))
         if duplex:
-            ttk.Checkbutton(buttons,text='背面扫描顺序与正面相同',variable=same,command=set_order).pack(side='left',padx=10)
+            ttk.Checkbutton(buttons,text='背面顺序与正面相同',variable=same,command=set_order).pack(side='left',padx=10)
         ttk.Label(edit,text='拖动页面到同列其他行。有页面时互换，空位则移入。').pack(side='right')
 
         def selected_row():
@@ -1027,7 +1058,7 @@ class Workflow:
         f=ttk.Frame(self.tabs,padding=(22,16));self.tabs.add(f,text='5 打印与讲评')
         ttk.Label(f,text='打印与讲评',style='Title.TLabel').pack(anchor='w')
         top=ttk.Frame(f);top.pack(fill='x',pady=(10,6))
-        ttk.Label(top,text='扫描批次').pack(side='left')
+        ttk.Label(top,text='作业批次').pack(side='left')
         self.print_batch_var=tk.StringVar()
         self.print_batch_box=ttk.Combobox(top,textvariable=self.print_batch_var,state='readonly',width=42)
         self.print_batch_box.pack(side='left',padx=6)
@@ -1046,6 +1077,7 @@ class Workflow:
         self.front_reverse=tk.BooleanVar(value=False);self.back_reverse=tk.BooleanVar(value=False)
         faces=ttk.Frame(f);faces.pack(fill='x')
         self.print_faces={}
+        self.feed_options=[]
         for side,title,var in [(1,'正面',self.front_reverse),(2,'背面 · 翻纸后再印',self.back_reverse)]:
             faces.columnconfigure(side-1,weight=1)
             card=ttk.Frame(faces,padding=14,style='Card.TFrame')
@@ -1059,12 +1091,16 @@ class Workflow:
                 ('查看批注',lambda x=side:self.preview_batch(x)),
                 ('导出批注与放纸清单',lambda x=side:self.export_batch(x))])
             pdf.pack(side='left')
-            ttk.Checkbutton(card,text='倒序进纸（末号先入）',variable=var,command=self.save_print_order).pack(anchor='w',pady=(8,0))
+            order=ttk.Checkbutton(card,text='倒序进纸（末号先入）',variable=var,command=self.save_print_order)
+            order.pack(anchor='w',pady=(8,0))
+            self.feed_options.append(order)
             self.print_faces[side]=(card,face_status,direct,pdf)
-        ttk.Label(f,text='套印设置选「实际大小 100%」和单面。首次套印先试印一张。',style='Muted.TLabel').pack(anchor='w',pady=(8,14))
+        self.output_hint=ttk.Label(f,style='Muted.TLabel')
+        self.output_hint.pack(anchor='w',pady=(8,14))
         report=ttk.Frame(f,padding=14,style='Card.TFrame');report.pack(fill='x')
         ttk.Label(report,text='成绩与逐题统计',style='CardTitle.TLabel').pack(side='left')
-        ttk.Button(report,text='导出带原卷的批改 PDF',command=self.export_graded).pack(side='right')
+        self.digital_export=ttk.Button(report,text='导出带原卷的批改 PDF',command=self.export_graded)
+        self.digital_export.pack(side='right')
         stats,_=action_menu(report,'导出统计',[
             ('本批次逐题统计 CSV',self.export_stats),('全项目成绩与逐题统计',self.export_project_stats)])
         stats.pack(side='right')
@@ -1090,7 +1126,7 @@ class Workflow:
             idx=self.print_batch_box.current()
             if 0<=idx<len(batches):return batches[idx]['id']
         sel=self.stree.selection()
-        if not sel:raise ValueError('请先选择批次（或在右上角新建扫描批次）')
+        if not sel:raise ValueError('请先选择批次，或在第 3 步新建作业批次。')
         bid=self.project['submissions'][int(sel[0])].get('batch_id')
         if not bid:raise ValueError('请使用新批次向导')
         return bid
@@ -1106,7 +1142,7 @@ class Workflow:
         self.print_next.pack_forget()
         self.print_status_label.configure(style='Warning.TLabel' if pending or missing else 'Muted.TLabel')
         if not active:
-            self.print_summary.set('第 3 步导入并批改作业后，即可在这里打印。' if not bid else '当前批次没有有效作业。')
+            self.print_summary.set('第 3 步导入并批改作业后，即可在这里导出。' if not bid else '当前批次没有有效作业。')
         else:
             text=f'{len(active)} 份作业 · {len(runs)} 份已批改 · {len(pending)} 题待复核'
             if not (missing or pending):text+=' · 可准备输出'
@@ -1127,7 +1163,8 @@ class Workflow:
             note=f'{remaining} 题待复核' if remaining else (f'{missing} 份尚未批改' if missing else '')
             if ready:
                 order='末号 → 首号' if self._reverse_face(side) else '首号 → 末号'
-                note='进纸顺序 '+order
+                from core.equipment import can_print
+                note='进纸顺序 '+order if can_print(getattr(self,'equipment',{'items':[]})) else '可导出批注'
             label.configure(text=note or '批改完成后可输出')
             direct.configure(state='normal' if ready else 'disabled',
                              style='Primary.TButton' if ready and side==1 and not pending else 'TButton')
@@ -1241,6 +1278,10 @@ class Workflow:
         for label in ['↑ '+face+'朝上','↓ '+face+'朝下']:
             ttk.Radiobutton(directions,text=label,variable=direction,value=label).pack(side='left',padx=(0,12))
         instructions=['关闭驱动中的「逆序打印」。']
+        swapped=[str(item['sheet_no']) for item in plan if any(
+            pg.get('duplex_swapped') for pg in self.project['submissions'][item['submission']]['pages'])]
+        if swapped:
+            instructions.append('第 '+'、'.join(swapped)+' 份扫描时正背面放反，电子页序已纠正。请把这些原纸翻至与整叠同向。')
         if removed:instructions.append('请先取出这些原纸：'+'、'.join(removed))
         if any(item.get('projection') is not None for item in plan):
             instructions.append('有另印原卷，建议每种纸先试印第一张。')
@@ -1271,8 +1312,12 @@ class Workflow:
             bid=self.selected_batch();plan=self._face_plan(bid,side,require_calibration=False)
             s=self.device_settings()
             if not Path(s.get('print_exe','')).is_file() or not s.get('printer_name','').strip():
-                messagebox.showinfo('检查本机打印连接','请选择可用的 SumatraPDF 和 Windows 打印机。本机所有项目共用这项设置。')
-                self.printer_setup();return
+                if messagebox.askyesno('检查本机打印连接','要配置 SumatraPDF 和 Windows 打印机吗？选择「否」可查看导出 PDF 和排查驱动的方法。'):
+                    self.printer_setup()
+                else:
+                    from core.device_help import show
+                    show(self.root)
+                return
             paper=self.paper_size()
             needs_first=not print_position_confirmed(s['printer_name'],paper)
             removed=[x['name'] for x in self.project['submissions'] if x.get('batch_id')==bid and x.get('excluded')]
@@ -1314,7 +1359,12 @@ class Workflow:
                     if reused:self.root.after_idle(lambda:self.status.set('已复用已导出的批注 PDF，直接打印'))
                 def failed():
                     job['status']='发送状态未知，先检查队列';self.checkpoint()
-                self.worker(lambda:print_pdf(executable,printer,path,paper),done,failed)
+                def send():
+                    try:return print_pdf(executable,printer,path,paper)
+                    except Exception as exc:
+                        raise ValueError('请先检查打印队列，勿重复发送。可改用「批注 PDF」导出后打印。'
+                                         '排查方法见「设置与高级维护 → 设备连接帮助与 AI 适配」。\n'+str(exc)) from exc
+                self.worker(send,done,failed)
                 self.task_phase='已复用已导出的批注 PDF，直接打印' if reused else '正在发送至打印机'
             self.worker(lambda:print_artifact(plan,side,paper,xy,folder,correction),ready)
             self.task_phase='正在准备该面的批注 PDF'
@@ -1451,7 +1501,7 @@ class Workflow:
         body=ttk.Frame(w,padding=16);body.pack(fill='both',expand=True)
         s=self.settings()
         ttk.Label(body,text=('两张纸分别手写 1、2，按 1→2 进纸。看手写 1 的那张是否印出 A，别按出纸叠放顺序判断。'
-                            '\n如果手写 1 印出了 B：打开 Windows 打印设置 → EPSON → 打印首选项 → 主窗口 → 取消「逆序打印」。'
+                            '\n如果手写 1 印出了 B，请在当前打印机的打印首选项中取消「逆序打印」。'
                             '\n从 PDF 阅读器打印时，也检查阅读器有没有勾选逆序。'),justify='left',wraplength=690).pack(anchor='w')
         row=ttk.Frame(body);row.pack(fill='x',pady=8)
         def check_current():

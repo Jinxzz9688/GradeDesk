@@ -23,7 +23,8 @@ def colour_ink(image):
 def handwritten_boxes(mask):
     h,w=mask.shape
     # Connect letters horizontally, with at most one extra pixel on either row edge.
-    spread=cv2.dilate(mask.astype(np.uint8),np.ones((3,23),np.uint8))
+    radius=max(11,min(24,round(w*.010)))
+    spread=cv2.dilate(mask.astype(np.uint8),np.ones((3,2*radius+1),np.uint8))
     _,labels,stats,_=cv2.connectedComponentsWithStats(spread)
     boxes=[]
     for label,(x,y,dw,dh,_) in enumerate(stats[1:],1):
@@ -40,13 +41,42 @@ def synthesize_virtual_blank(aligned_pages):
     if len(aligned_pages)<MIN_SAMPLES:raise ValueError('黑笔答案卷至少需要 5 张已对齐的学生卷')
     shape=aligned_pages[0].shape
     if any(im.shape!=shape for im in aligned_pages):raise ValueError('学生卷与参考图像的对齐尺寸不同')
-    stack=[]
+    gains=[]
     for im in aligned_pages:
         # A white margin occupies a large area. A percentile resists dark scans
         # and keeps black printed pixels dark.
         light=max(1,float(np.percentile(cv2.cvtColor(im,cv2.COLOR_RGB2GRAY),95)))
-        stack.append(np.minimum(255,np.rint(im.astype(np.float32)*255/light)).astype(np.uint8))
-    return np.percentile(np.stack(stack),85,axis=0).round().astype(np.uint8)
+        gains.append(255/light)
+    # Avoid a stack of full-size float images when scanning at 300 DPI.
+    out=np.empty(shape,dtype=np.uint8)
+    for y in range(0,shape[0],96):
+        stack=[np.minimum(255,np.rint(im[y:y+96].astype(np.float32)*gain)).astype(np.uint8)
+               for im,gain in zip(aligned_pages,gains)]
+        out[y:y+96]=np.percentile(np.stack(stack),85,axis=0).round().astype(np.uint8)
+    return out
+
+
+def repair_printed_lines(cleared, affected, samples):
+    """Restore only broken printed ruling under colour, never copy student text."""
+    if len(samples)<MIN_SAMPLES:return cleared
+    h,w=cleared.shape[:2]
+    length=max(17,round(w*.018))
+    line=np.ones((1,length),np.uint8)
+    votes=np.zeros((h,w),np.uint8)
+    for im in samples[:7]:
+        gray=cv2.cvtColor(im,cv2.COLOR_RGB2GRAY)
+        lines=cv2.morphologyEx((gray<185).astype(np.uint8),cv2.MORPH_OPEN,line)
+        votes+=cv2.dilate(lines,np.ones((3,1),np.uint8))
+    gray=cv2.cvtColor(cleared,cv2.COLOR_RGB2GRAY)
+    dark=(gray<185).astype(np.uint8)
+    # Require visible teacher ruling on both sides of every repaired gap.
+    horizontal=cv2.morphologyEx(dark,cv2.MORPH_OPEN,np.ones((1,max(5,length//3)),np.uint8))
+    gap=cv2.morphologyEx(horizontal,cv2.MORPH_CLOSE,np.ones((1,length*2+1),np.uint8),
+                         borderType=cv2.BORDER_CONSTANT,borderValue=0)
+    heal=(gap>0)&(affected>0)&(votes>=min(7,len(samples))-1)&(dark==0)
+    repaired=cleared.copy()
+    repaired[heal]=cv2.erode(gray,np.ones((1,length*2+1),np.uint8))[heal,None]
+    return repaired
 
 
 def black_ink(teacher,blank):
@@ -85,6 +115,7 @@ def prepare_page(page,samples=()):
         background=cv2.GaussianBlur(nearby,(5,5),0)
         cleared=image.copy()
         cleared[affected!=0]=background[affected!=0,None]
+        cleared=repair_printed_lines(cleared,affected,samples)
         mode='colour'
     elif len(samples)>=MIN_SAMPLES:
         cleared=synthesize_virtual_blank(samples)
@@ -232,6 +263,21 @@ def bind_page(qs,clean,mask):
             q.pop(key,None)
         if short:q['choice_slot_box']=bound[:]
 
+    from core.printed_choices import numbered_slot
+    from core.choices import single_letter
+    for q in qs:
+        # Layout is established before the teacher confirms the grading rubric.
+        if q.get('layout_source') or q.get('layout_confirmed'):continue
+        if not (choice_question(q) or single_letter(q.get('answer'))):continue
+        located=numbered_slot(q,rows,boxes,gray,lines)
+        if not located:continue
+        bound,number,p=located
+        q.update(write_box=bound,bbox=bound[:],choice_slot_box=bound[:],number_bbox=number,
+                 prompt_bbox=p[:],layout_source=SOURCE,layout_confirmed=False,
+                 anchor=[(bound[0]+bound[2])/2,centre(bound)],ink_row_y=centre(bound))
+        for key in ('read_region','auto_layout_note','native_binding_conflict','native_multi_review','pdf_layout_note'):
+            q.pop(key,None)
+
     # Take the midpoint between independently matched rows in the same
     # lane. The neighboring row must never be part of the core writing slot.
     slots=[(q,q['write_box'][:]) for q in qs if q.get('layout_source')==SOURCE]
@@ -269,20 +315,25 @@ def build_layout(questions,pages,samples,progress):
 
 
 def aligned_samples(project,batch_id=None):
-    """Gather at most seven distinct, independently aligned student pages per side."""
+    """Gather five distinct, independently aligned student pages per side."""
     from core.scan_alignment import prepare_submission
     pages=project['blank']
-    needed={side for side,p in enumerate(pages,1) if p.get('teacher_layout') not in ('colour','consensus')
-            and len(handwritten_boxes(colour_ink(decode(p))))<2}
+    needed={side for side,p in enumerate(pages,1)
+            if not (p.get('teacher_layout') in ('colour','consensus') and p.get('clean_reference'))}
     result={side:[] for side in needed}
     if not needed:return result
     subs=project.get('submissions',[])
+    if len(subs)<MIN_SAMPLES:return result
+    seen={side:set() for side in needed}
+    from core.image_store import image_base64_hash
     saved={r['submission']:r for r in project.get('runs',[]) if not r.get('comparison_only')
            and r.get('coordinate_space')=='template'}
     shapes={side:decode(pages[side-1]).shape for side in needed}
     for index,sub in enumerate(subs):
+        if not needed:break
         if sub.get('excluded') or (batch_id and sub.get('batch_id')!=batch_id):continue
         sides=needed.intersection(sub.get('mapping',()))
+        sides={s for s in sides if image_base64_hash(sub['pages'][sub['mapping'].index(s)]) not in seen[s]}
         if not sides:continue
         run=saved.get(index,{})
         cache=run.get('review_pages',{})
@@ -292,8 +343,10 @@ def aligned_samples(project,batch_id=None):
             except (ValueError,cv2.error):continue
         for side in sides:
             im=decode(cache[str(side)])
-            if im.shape==shapes[side]:result[side].append(im)
-        needed={side for side in needed if len(result[side])<7}
+            if im.shape==shapes[side]:
+                result[side].append(im)
+                seen[side].add(image_base64_hash(sub['pages'][sub['mapping'].index(side)]))
+        needed={side for side in needed if len(result[side])<MIN_SAMPLES}
         if not needed:break
     return result
 

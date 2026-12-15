@@ -53,7 +53,7 @@ def detect(exe):
     return scanners,printers
 
 
-def picker(app,parent):
+def picker(app,parent,values):
     from tkinter import ttk
     devices=app.local_preferences.devices
     exe=devices.get('scanner_exe',DEFAULT_CONSOLE)
@@ -65,32 +65,48 @@ def picker(app,parent):
         if result.empty():
             parent.after(200,poll)
             return
+        for old in box.winfo_children():
+            if old is not button:old.destroy()
+        choices.clear()
         for label,items in zip(('扫描仪','打印机'),result.get()):
             if not items:continue
             combo=ttk.Combobox(box,state='readonly',width=45,values=[label+' · 沿用设置']+[f'{n} · {note}' for n,note in items])
             combo.current(0)
             combo.pack(pady=2)
+            def choose(event,kind='scanner' if label=='扫描仪' else 'printer'):
+                if event.widget.current()>0 and not values['mfp'].get():values[kind].set(True)
+            combo.bind('<<ComboboxSelected>>',choose)
             choices.append((label,combo,items))
-        button.configure(text='已检测设备，请选择' if choices else '未检测到设备，可在高级设置手动连接')
+        button.configure(state='normal',text='重新检测本机设备' if choices else '未发现设备，点此重试或直接使用文件')
+    def discover():
+        try:result.put(detect(exe))
+        except Exception:result.put(([],[]))
     def start():
         button.configure(text='正在检测…',state='disabled')
-        threading.Thread(target=lambda:result.put(detect(exe)),daemon=True).start()
+        threading.Thread(target=discover,daemon=True).start()
         poll()
     button=ttk.Button(box,text='检测并选择本机设备',command=start)
     button.pack()
     def save():
         import os
         selected={}
+        notices=[]
         for label,combo,items in choices:
             if combo.current()<1:continue
+            if not (values['mfp'].get() or values['scanner' if label=='扫描仪' else 'printer'].get()):continue
             name=items[combo.current()-1][0]
             if label=='扫描仪':
-                if not Path(exe).is_file():raise ValueError('请先安装 NAPS2，再选择扫描仪。')
+                if not Path(exe).is_file():
+                    notices.append('需要 NAPS2 才能直连扫描仪。可先用厂商软件扫描，再导入 PDF 或图片。')
+                    continue
                 selected.update(scanner_profile=name,scanner_exe=exe)
             else:
                 paths=[Path(devices.get('print_exe',''))]+[Path(os.environ.get(k,''))/'SumatraPDF/SumatraPDF.exe' for k in ('LOCALAPPDATA','ProgramFiles')]
                 path=next((p for p in paths if p.is_file()),None)
-                if not path:raise ValueError('请在高级设置中先连接 SumatraPDF。')
+                if not path:
+                    notices.append('需要 SumatraPDF 才能直接打印。可先导出批注 PDF，用阅读器按实际大小打印。')
+                    continue
                 selected.update(printer_name=name,print_exe=str(path))
         if selected:app.local_preferences.save_devices(selected)
+        return notices
     return save

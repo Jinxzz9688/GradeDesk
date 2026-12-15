@@ -16,6 +16,7 @@ from core.image_store import ImageAssetError, image_pil
 from core.project_store import clear_draft,has_content,load_project,new_project,project_id,write_project,clear_review_edits,clear_merged_review_edits,review_file_signature
 from core.grading_ui import action_menu
 from core import theme
+from core.device_help import show as device_help
 from core.app_shell import AppShell
 from core.app_state import new_assignment_path, working_class_index
 from core.local_preferences import LocalPreferences, apply_models, capture_models
@@ -25,7 +26,7 @@ from core.grading_modes import MODE_LABELS, MODE_HELP, FLASH_URL, RELAY_URL, OFF
 ROOT=Path(__file__).resolve().parent
 class App(Workflow):
  def __init__(self,root):
-  self.root=root;root.title('纸羽 · GradeDesk')
+  self.root=root;root.title('纸羽 · GradeDesk 2.0 Alpha 3')
   dpi=root.winfo_fpixels('1i')
   width=min(theme.dpi_pixels(1380,dpi),root.winfo_screenwidth()-36)
   height=min(theme.dpi_pixels(900,dpi),root.winfo_screenheight()-82)
@@ -95,6 +96,7 @@ class App(Workflow):
    ('模型对照、调用记录与诊断…',self.show_comparison),
    ('测试当前批改方式…',lambda:self.test_model_pair(guided=True)),('测试手动模型组合…',self.test_model_pair),
    ('设备与纸张…',self.equipment_dialog),('扫描设备与 NAPS2…',self.device_setup),('打印连接…',self.printer_setup),
+   ('设备连接帮助与 AI 适配…',lambda:device_help(self.root)),
    ('题框维护…',self.template_editor),('套印位置维护…',self.print_reframe_dialog),
    ('可选卷面遮罩…',self.privacy_settings),('使用说明',self.help)]
  def model_is_configured(self):
@@ -324,7 +326,7 @@ class App(Workflow):
  def worker(self,fn,done,failed=None,*,on_error=None,answer_task=False):
   if self.locked():return
   self.task_started=time.monotonic();self.task_phase='正在准备任务';self.busy=True;self.answer_task=answer_task
-  self.progress_bar.pack(anchor='e');self.progress_bar.start(15);self.heartbeat();self.status.set('正在生成答案，可以同时扫描学生卷。' if answer_task else '处理中，请勿关闭窗口。')
+  self.progress_bar.pack(anchor='e');self.progress_bar.start(15);self.heartbeat();self.status.set('正在生成答案，可以同时导入学生卷。' if answer_task else '处理中，请勿关闭窗口。')
   def run():
    try:self.events.put(('done',done,fn()))
    except Exception as e:self.events.put(('error',str(e),failed,on_error))
@@ -530,11 +532,13 @@ class App(Workflow):
   body=ttk.Frame(dialog,padding=18);body.pack()
   ttk.Label(body,text='第一张教师卷，其余为同一份练习的学生卷。').pack(anchor='w')
   ttk.Label(body,text='双面时按正、背顺序读取，请保留空白背面。').pack(anchor='w',pady=(0,10))
+  if self.project.get('workspace_class_id') and self.settings().get('roster_auto',True) and self.settings().get('roster_online',True):
+   ttk.Label(body,text='当前班级启用了联网卷头识别。首次试用建议回首页选择「不选班级」。',
+             wraplength=350,style='Warning.TLabel').pack(anchor='w',pady=(0,6))
   duplex=tk.BooleanVar(dialog,value=False)
-  for text,value in [('单面作业',False),('双面作业 · 自动双面进纸',True)]:
+  for text,value in [('单面作业',False),('双面作业 · 每张按正面、背面排列',True)]:
    ttk.Radiobutton(body,text=text,variable=duplex,value=value).pack(anchor='w')
-  from core.equipment import can_scan
-  from core.equipment import PAPERS,paper_label,paper_mm
+  from core.equipment import PAPERS,paper_label,paper_mm,input_actions
   paper=tk.StringVar(dialog,value=paper_label(self.paper_size()))
   ttk.Label(body,text='纸型或自定义宽×高（毫米）').pack(anchor='w')
   ttk.Combobox(body,textvariable=paper,values=list(PAPERS)).pack(anchor='w',pady=8)
@@ -544,11 +548,9 @@ class App(Workflow):
    except ValueError as exc:messagebox.showerror('纸型',str(exc),parent=dialog);return
    dialog.destroy()
    self.import_teacher_stack(scan=scan,duplex=two,stack_paper=size,guided=True)
-  if can_scan(self.equipment):ttk.Button(body,text='开始整叠扫描',style='Primary.TButton',command=lambda:start(True)).pack(fill='x',pady=4)
-  if 'phone' in self.equipment['items']:
-   ttk.Button(body,text='手机扫码上传',command=lambda:start('mobile')).pack(fill='x')
-   ttk.Button(body,text='导入手机照片 · 教师卷在前',command=lambda:start('photos')).pack(fill='x',pady=4)
-  ttk.Button(body,text='导入整叠 PDF',command=lambda:start(False)).pack(fill='x')
+  for i,(title,source) in enumerate(input_actions(self.equipment)):
+   ttk.Button(body,text=title,style='TButton' if i else 'Primary.TButton',command=lambda kind=source:start(kind)).pack(fill='x',pady=3)
+  ttk.Button(body,text='设备连不上？查看替代办法',command=lambda:device_help(dialog)).pack(fill='x',pady=(6,0))
   dialog.grab_set()
 
  def import_teacher_stack(self,*,scan=False,duplex=False,stack_paper=None,guided=False):
@@ -556,9 +558,16 @@ class App(Workflow):
   if self.project['blank'] or self.project['submissions']:
    messagebox.showinfo('先开始新作业','已有试题或学生卷。请回「作业首页」开始新作业。');return
   from core.hanvon_stack import split_stack,read_stack_pdf
+  from core.duplex_order import check_stack_order
+  def checked(stack):
+   if not duplex:return stack
+   return check_stack_order(stack,lambda msg:self.events.put(('progress',msg)))
   import uuid
   def done(pages):
    teachers,rows=split_stack(pages,duplex)
+   for row in rows:
+    if row['pages'][0].get('duplex_swapped'):
+     row['name']+='（已纠正正反面）'
    if stack_paper:
     if not scan and any(p.get('pdf_mm') and max(abs(a-b) for a,b in zip(p['pdf_mm'],stack_paper))>4 for p in pages):
      raise ValueError('PDF 页面尺寸与所选纸型不符，请核对原纸和导出尺寸。')
@@ -584,7 +593,7 @@ class App(Workflow):
    from core.equipment import read_photos
    def uploaded(files,folder):
     def job():
-     try:return read_photos(files,stack_paper)
+     try:return checked(read_photos(files,stack_paper))
      finally:folder.cleanup()
     self.worker(job,done)
    receive(self,duplex,uploaded)
@@ -596,17 +605,21 @@ class App(Workflow):
    files=photo_order(files)
    teachers='、'.join(Path(f).name for f in files[:2 if duplex else 1])
    if messagebox.askyesno('核对顺序',f'共 {len(files)} 面，按文件名排序。教师卷为 {teachers}，继续导入？'):
-    self.worker(lambda:read_photos(files,stack_paper),done)
+    self.worker(lambda:checked(read_photos(files,stack_paper)),done)
    return
   if scan and guided:
    settings=self.device_settings()
-   if not settings.get('scanner_profile') or not Path(settings.get('scanner_exe','')).is_file():
-    self.device_setup();return
-   self.worker(lambda:self.scan_pages(settings,stack_paper,duplex=duplex),done)
+   from core.hanvon_webscan import PROFILE
+   if settings.get('scanner_profile')!=PROFILE and (not settings.get('scanner_profile') or not Path(settings.get('scanner_exe','')).is_file()):
+    if messagebox.askyesno('还没有连接扫描仪','要设置直连吗？选择「否」可返回导入厂商扫描的 PDF 或图片。'):
+     self.device_setup()
+    else:self.teacher_stack_dialog()
+    return
+   self.worker(lambda:checked(self.scan_pages(settings,stack_paper,duplex=duplex)),done,on_error=lambda err:device_help(self.root,err))
    return
   if scan:self.acquire(done,True);return
   path=filedialog.askopenfilename(parent=self.root,filetypes=[('整叠 PDF','*.pdf')])
-  if path:self.worker(lambda:read_stack_pdf(path,duplex,lambda msg:self.events.put(('progress',msg))),done)
+  if path:self.worker(lambda:checked(read_stack_pdf(path,duplex,lambda msg:self.events.put(('progress',msg)))),done)
 
  def import_files(self,kind,physical=False,teacher_reference=False):
   if self.locked():return

@@ -37,7 +37,7 @@ def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PRO
                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if result.returncode:
         detail = (result.stderr or result.stdout).decode(errors='replace').strip()
-        raise ValueError('扫描未完成，请检查纸道、USB 连接并关闭占用扫描仪的文本王。' + detail[-450:])
+        raise ValueError('扫描未完成，请检查纸道和设备连接，关闭占用扫描仪的软件。也可以用厂商软件扫描后导入 PDF 或图片。' + detail[-450:])
     files = sorted(folder.glob('page-*.png'))
     if not files or [p.stem for p in files] != [f'page-{i:04d}' for i in range(1,len(files)+1)]:
         raise ValueError('驱动返回的扫描页为空或编号不连续，请核对纸张。')
@@ -57,6 +57,7 @@ def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PRO
 def read_stack_pdf(path, duplex, progress):
     """Read scan PDFs from disk pagewise. Only the teacher may supply printed-field hints."""
     from core.pdf_reference import extract_fields
+    from core.engine import page_raster
     with fitz.open(path) as doc:
         if doc.needs_pass or not 1 <= len(doc) <= 200:
             raise ValueError('请使用未加密、最多 200 面的整叠 PDF。')
@@ -65,8 +66,7 @@ def read_stack_pdf(path, duplex, progress):
             progress(f'读取整叠 PDF {index+1}/{len(doc)}')
             size = page.rect
             # Limit malformed/oversize PDF pages before allocating a raster.
-            scale = min(300/72, 3600/max(size.width,size.height))
-            pix = page.get_pixmap(matrix=fitz.Matrix(scale,scale), colorspace=fitz.csRGB, alpha=False)
+            pix = page_raster(page, scan=True)
             item = dict(name=f'整叠扫描第 {index+1} 面', image=base64.b64encode(pix.tobytes('png')).decode(),
                         pdf_mm=[size.width*25.4/72,size.height*25.4/72])
             if index < (2 if duplex else 1) and not page.rotation and page.get_text().strip():

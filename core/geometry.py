@@ -9,12 +9,13 @@ def decode(page):
     return np.array(cached_rgb(page))
 
 def encode(a, name='已对齐页面'):
-    f=io.BytesIO(); Image.fromarray(a).save(f,format='PNG')
+    f=io.BytesIO(); Image.fromarray(a).save(f,format='PNG',compress_level=2)
     return {'name':name,'image':base64.b64encode(f.getvalue()).decode(),'pdf_mm':None}
 
 def print_gray(im):
     """Suppress coloured annotation when measuring printed features."""
-    mask=(im.max(2).astype(np.int16)-im.min(2)>45)
+    r,g,b=cv2.split(im)
+    mask=cv2.subtract(cv2.max(cv2.max(r,g),b),cv2.min(cv2.min(r,g),b))>45
     gray=cv2.cvtColor(im,cv2.COLOR_RGB2GRAY)
     gray[mask]=255
     return gray
@@ -23,22 +24,32 @@ def print_gray(im):
 def warp_registered(image,reg,size,*,flags=cv2.INTER_LINEAR,border=0):
     """Sample the original scan once into template coordinates."""
     matrix=np.asarray(reg.get('homography') or reg['matrix'],np.float64)
-    if not reg.get('feed_bands'):
+    if not reg.get('feed_bands') and not reg.get('print_offset_grid'):
         if matrix.shape==(3,3):
             return cv2.warpPerspective(image,matrix,size,flags=flags|cv2.WARP_INVERSE_MAP,borderValue=border)
         return cv2.warpAffine(image,matrix,size,flags=flags|cv2.WARP_INVERSE_MAP,borderValue=border)
     from core.alignment_refinement import band_offsets
     w,h=size
-    y,x=np.mgrid[:h,:w].astype(np.float32)
-    knots,coefficients=reg['feed_bands']
-    dx,dy=band_offsets(knots,coefficients,x,y,w,h)
-    x=x+dx;y=y+dy
-    sx=matrix[0,0]*x+matrix[0,1]*y+matrix[0,2]
-    sy=matrix[1,0]*x+matrix[1,1]*y+matrix[1,2]
-    if matrix.shape==(3,3):
-        den=matrix[2,0]*x+matrix[2,1]*y+matrix[2,2]
-        sx/=den;sy/=den
-    return cv2.remap(image,sx.astype(np.float32),sy.astype(np.float32),flags,borderValue=border)
+    # Bound peak memory for concurrent full-resolution colour scans.
+    out=np.empty((h,w)+image.shape[2:],dtype=image.dtype)
+    grid=np.asarray(reg.get('print_offset_grid',[]),np.float32)
+    for top in range(0,h,128):
+        bottom=min(top+128,h)
+        x,y=np.meshgrid(np.arange(w,dtype=np.float32),np.arange(top,bottom,dtype=np.float32))
+        if grid.size:
+            offsets=cv2.remap(grid,x*((grid.shape[1]-1)/w),y*((grid.shape[0]-1)/h),
+                              cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE)
+            x+=offsets[:,:,0];y+=offsets[:,:,1]
+        if reg.get('feed_bands'):
+            dx,dy=band_offsets(*reg['feed_bands'],x,y,w,h)
+            x=x+dx;y=y+dy
+        sx=matrix[0,0]*x+matrix[0,1]*y+matrix[0,2]
+        sy=matrix[1,0]*x+matrix[1,1]*y+matrix[1,2]
+        if matrix.shape==(3,3):
+            den=matrix[2,0]*x+matrix[2,1]*y+matrix[2,2]
+            sx/=den;sy/=den
+        out[top:bottom]=cv2.remap(image,sx.astype(np.float32),sy.astype(np.float32),flags,borderValue=border)
+    return out
 
 
 def register(template, scan):

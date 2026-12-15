@@ -148,14 +148,15 @@ def attach_reference(project,pdfpath,progress=lambda s:None):
     if not count:raise ValueError('PDF中没有可唯一匹配的题干和答题横线，未替换区域；扫描PDF需使用其他定位流程')
     return {'questions':expand_native_read_regions(out),'clean_reference':refs,'reference_report':report,'mapped_count':count}
 
-def register_clean(reference,scan):
-    a,b=decode(reference),decode(scan)
+def register_clean(reference,scan,*,arrays=None):
+    a,b=arrays if arrays is not None else (decode(reference),decode(scan))
     M,reg,_=fit_reference(reference,scan,render=False,arrays=(a,b));h,w=a.shape[:2]
     if 'homography' in reg:
         Hinv=np.linalg.inv(np.array(reg['homography'],dtype=np.float64))
         out=cv2.warpPerspective(b,Hinv,(w,h),borderValue=(255,255,255));reg.update(mode='clean_homography',accepted=True)
     else:
         out=cv2.warpAffine(b,cv2.invertAffineTransform(M),(w,h),borderValue=(255,255,255));reg.update(mode='clean_affine',accepted=True)
+    if arrays is not None:return out,reg
     return encode(out,'按空白印刷特征对齐的学生页'),reg
 
 def apply_native_pages(questions,pages):

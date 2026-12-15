@@ -76,7 +76,7 @@ def validate_tiles(points,shifts,held,questions,w,h):
                 heldout_p95_px=float(np.percentile(error[test],95)),verified_questions=checked)
 
 
-def refine_alignment(template,scan,reg,questions,*,arrays=None):
+def refine_alignment(template,scan,reg,questions,*,arrays=None,raw=False):
     """Fit on training tiles and accept only with independent, distributed print."""
     a,b=arrays if arrays is not None else (decode(template),decode(scan))
     h,w=a.shape[:2]
@@ -86,7 +86,7 @@ def refine_alignment(template,scan,reg,questions,*,arrays=None):
     points,shifts,held=print_matches(source,target)
     report=validate_tiles(points,shifts,held,questions,w,h)
     if report:
-        return encode(coarse),{**reg,**report}
+        return (coarse if raw else encode(coarse)),{**reg,**report}
     if len(points)<24 or (~held).sum()<18:raise ValueError('可独立验证的试题印刷匹配不足')
     knots,fit=fit_bands(points[~held],shifts[~held],w,h)
     # Reject local folds, excessive feed changes and edge extrapolation.
@@ -104,4 +104,4 @@ def refine_alignment(template,scan,reg,questions,*,arrays=None):
     result={**reg,**report,'feed_bands':[knots.tolist(),fit.tolist()],'mode':'printed_feed_bands',
             'global_tile_p95_px':float(np.percentile(np.linalg.norm(shifts,axis=1),95))}
     aligned=warp_registered(b,result,(w,h),border=(255,255,255))
-    return encode(aligned),result
+    return (aligned if raw else encode(aligned)),result

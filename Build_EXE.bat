@@ -6,7 +6,7 @@ if not exist ".venv\Scripts\python.exe" (
  pause
  exit /b 1
 )
-".venv\Scripts\python.exe" -m pip install pyinstaller==6.16.0 pypinyin==0.55.0 customtkinter==5.2.2
+".venv\Scripts\python.exe" -m pip install pyinstaller==6.16.0 pypinyin==0.55.0 customtkinter==5.2.2 websockets==15.0.1
 if errorlevel 1 goto fail
 ".venv\Scripts\python.exe" -c "import openpyxl"
 if errorlevel 1 goto fail

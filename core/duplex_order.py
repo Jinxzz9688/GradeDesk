@@ -1,0 +1,43 @@
+"""Check duplex pairs against the teacher's two different printed faces."""
+import cv2
+import numpy as np
+
+from core.image_store import image_bytes
+
+
+def _features(page):
+    gray=cv2.imdecode(np.frombuffer(image_bytes(page),np.uint8),cv2.IMREAD_GRAYSCALE)
+    if gray is None:raise ValueError('无法读取扫描页，请检查进纸。')
+    preview=cv2.resize(gray,(690,950),interpolation=cv2.INTER_AREA)
+    points,desc=cv2.ORB_create(nfeatures=2200).detectAndCompute(preview,None)
+    return np.float32([pt.pt for pt in points]),desc
+
+
+def _support(src,dst):
+    if any(d is None or len(d)<24 for _,d in (src,dst)):return 0
+    matches=cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(src[1],dst[1],k=2)
+    pairs=[m for m,n in matches if m.distance<.72*n.distance]
+    if len(pairs)<24:return 0
+    a=np.array([src[0][m.queryIdx] for m in pairs])
+    b=np.array([dst[0][m.trainIdx] for m in pairs])
+    matrix,inliers=cv2.estimateAffinePartial2D(a,b,ransacReprojThreshold=3)
+    if matrix is None or not .90<np.linalg.norm(matrix[:,0])<1.1:return 0
+    supported=a[inliers.ravel()>0]
+    if len(supported)<24 or len(supported)<.50*len(a):return 0
+    if min(np.ptp(supported,axis=0)/[690,950])<.32:return 0
+    return len(supported)
+
+
+def check_stack_order(pages,progress):
+    """No global reshuffling; only swap when BOTH opposite matches are unique."""
+    if len(pages)<4 or len(pages)%2:return pages
+    templates=[_features(p) for p in pages[:2]]
+    out=pages[:]
+    for index in range(2,len(pages),2):
+        progress(f'核验双面页序 · {index//2}/{len(pages)//2-1}')
+        a=_features(pages[index])
+        if _support(templates[0],a) or not _support(templates[1],a):continue
+        b=_features(pages[index+1])
+        if _support(templates[1],b) or not _support(templates[0],b):continue
+        out[index:index+2]=[dict(p,duplex_swapped=True) for p in (pages[index+1],pages[index])]
+    return out

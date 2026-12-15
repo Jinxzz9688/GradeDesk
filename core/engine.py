@@ -123,11 +123,21 @@ def validate_items(obj,ids,grading=False):
    x.update(transcription=str(x.get('transcription','')),uncertain=True,note='模型转录格式异常，请人工检查')
  return its
 
+def page_raster(pg, *, scan=False):
+ # Scanned worksheets may also contain an invisible searchable text layer.
+ # Keep existing vector-only layout behaviour and bound oversized rasters.
+ rect=pg.rect
+ if not scan:
+  scan=any(fitz.Rect(im['bbox']).get_area()>=rect.get_area()*.50
+           for im in pg.get_image_info())
+ scale=min(300/72 if scan else 2,3600/max(rect.width,rect.height))
+ return pg.get_pixmap(matrix=fitz.Matrix(scale,scale),colorspace=fitz.csRGB,alpha=False)
+
 def pdf_pages(data,name):
  doc=fitz.open(stream=data,filetype='pdf'); result=[]
  if len(doc)>200:raise ValueError('每个PDF最多200页，请拆分文件')
  for n,pg in enumerate(doc):
-  pix=pg.get_pixmap(matrix=fitz.Matrix(2,2),alpha=False)
+  pix=page_raster(pg)
   from core.pdf_reference import extract_fields
   fields=extract_fields(pg)
   result.append({'native_fields':fields,'native_size':[pg.rect.width,pg.rect.height],'image':base64.b64encode(pix.tobytes('png')).decode(),'name':f'{name} / {n+1}','pdf_mm':[pg.rect.width*25.4/72,pg.rect.height*25.4/72]})
@@ -139,7 +149,7 @@ def load_pages(path):
  if path.lower().endswith('.pdf'):return pdf_pages(data,path.split('/')[-1].split('\\')[-1])
  im=Image.open(io.BytesIO(data));im.load()
  if im.width*im.height>40_000_000:raise ValueError('图片过大')
- im=im.convert('RGB');im.thumbnail((2200,3000));o=io.BytesIO();im.save(o,format='PNG')
+ im=im.convert('RGB');im.thumbnail((3600,3600));o=io.BytesIO();im.save(o,format='PNG')
  return [{'image':base64.b64encode(o.getvalue()).decode(),'name':path.split('/')[-1].split('\\')[-1],'pdf_mm':None}]
 
 def probe_key(config):

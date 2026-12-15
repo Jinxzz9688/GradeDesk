@@ -37,5 +37,10 @@ if errorlevel 1 (
   ".venv\Scripts\python.exe" -m pip install pypinyin==0.55.0
   if errorlevel 1 echo Full pinyin comparison is unavailable. Exact-name and roster-number matching are still available.
 )
+".venv\Scripts\python.exe" -c "import websockets.sync.client" 2>nul
+if errorlevel 1 (
+  ".venv\Scripts\python.exe" -m pip install websockets==15.0.1
+  if errorlevel 1 echo Optional Hanvon WebScan is unavailable. NAPS2 scanning still works.
+)
 ".venv\Scripts\python.exe" app.py
 if errorlevel 1 pause
