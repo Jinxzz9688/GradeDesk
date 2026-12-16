@@ -17,5 +17,21 @@ jobs:
           PYTHONUTF8: '1'
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: python -m unittest discover -s tests
+        run: |
+          @'
+          import gc, unittest
+
+          # Collect Tk cycles on the main thread before the next module starts workers.
+          class MainThreadSuite(unittest.TestSuite):
+              def run(self, result, debug=False):
+                  try:
+                      return super().run(result, debug)
+                  finally:
+                      gc.collect()
+
+          modules = unittest.defaultTestLoader.discover("tests")
+          suite = unittest.TestSuite(MainThreadSuite([module]) for module in modules)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          raise SystemExit(not result.wasSuccessful() or not result.testsRun)
+          '@ | python -
 
