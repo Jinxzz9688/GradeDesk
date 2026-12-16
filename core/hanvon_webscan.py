@@ -150,6 +150,8 @@ def _device(ws,cancel=None):
     deadline=time.monotonic()+15
     while True:
         key,value=_message(ws,deadline,cancel)
+        if key=='log' and '完成上次扫描' in value:
+            raise ValueError('汉王 WebScanner 仍在等待上次扫描结束。确认滚轮已停止后使用「修复汉王连接」，或用实体键扫描后导入 PDF。')
         if key=='devices':
             if TWAIN_DEVICE not in [s.strip() for s in value.split('&&')]:
                 raise ValueError('WebScan 未列出 HW-3100 系列驱动，请确认设备、驱动及 USB 连接。')
@@ -157,7 +159,7 @@ def _device(ws,cancel=None):
 
 
 def repair_listener():
-    """Restart only the installed local instance with no open TCP endpoints."""
+    """Restart only the installed local instance with no active TCP clients."""
     import subprocess
     code=r"""
     $ErrorActionPreference='Stop'
@@ -170,7 +172,7 @@ def repair_listener():
     if ($targets.Count -eq 1) {
         $p=$targets[0]
         $connections=@(Get-NetTCPConnection | Where-Object { $_.OwningProcess -eq $p.Id })
-        if ($connections.Count) { exit 3 }
+        if (@($connections | Where-Object { $_.State -notin @('Listen','TimeWait','Closed','Bound') }).Count) { exit 3 }
         Stop-Process -InputObject $p
         if (!$p.WaitForExit(4000)) { exit 4 }
     }

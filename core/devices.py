@@ -14,10 +14,11 @@ def scan(executable,profile,output,paper,*,duplex=False,cancel=None):
     if result.returncode or not Path(output).exists():raise ValueError('扫描未完成，检查设备/纸张/NAPS2配置。'+(result.stderr or result.stdout)[-800:])
     return str(output)
 
-def print_pdf(executable,printer,pdf,paper):
+def print_pdf(executable,printer,pdf,paper,mode='simplex'):
+    if mode not in ('simplex','duplexlong','duplexshort'):raise ValueError('打印方式无效')
     if os.name!='nt':raise ValueError('自动打印桥接只支持Windows')
     if not Path(executable).is_file() or not printer.strip():raise ValueError('请先设置SumatraPDF.exe路径和Windows打印机名称')
     sheet='A4' if tuple(paper)==(210,297) else f'{paper[0]:g}mm x {paper[1]:g}mm'
-    settings=f'noscale,simplex,color,disable-auto-rotation,paper={sheet}'
+    settings=f'noscale,{mode},color,disable-auto-rotation,paper={sheet}'
     result=subprocess.run([str(executable),'-print-to',printer,'-print-settings',settings,str(pdf)],capture_output=True,timeout=180,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     if result.returncode:raise ValueError('打印桥接返回错误；先查看打印队列，避免重复打印')

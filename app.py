@@ -26,7 +26,7 @@ from core.grading_modes import MODE_LABELS, MODE_HELP, FLASH_URL, RELAY_URL, OFF
 ROOT=Path(__file__).resolve().parent
 class App(Workflow):
  def __init__(self,root):
-  self.root=root;root.title('纸羽 · GradeDesk 2.0 Beta 1')
+  self.root=root;root.title('纸羽 · GradeDesk 2.0 Beta 6')
   dpi=root.winfo_fpixels('1i')
   width=min(theme.dpi_pixels(1380,dpi),root.winfo_screenwidth()-36)
   height=min(theme.dpi_pixels(900,dpi),root.winfo_screenheight()-82)

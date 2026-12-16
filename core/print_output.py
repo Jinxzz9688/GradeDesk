@@ -173,7 +173,7 @@ def write_face_pdf(plan,side,paper,offset,folder,calibration=None,*,progress=Non
 
 def write_print_probe(paper,folder):
     """Two plain sheets separate feed order from output-tray stack order."""
-    from core.print_calibration import TOP,BOTTOM_INSET
+    from core.print_calibration import inset
     mm=72/25.4
     w,h=paper
     folder.mkdir(parents=True,exist_ok=True)
@@ -181,12 +181,12 @@ def write_print_probe(paper,folder):
     with fitz.open() as doc:
         for label in ('A','B'):
             pg=doc.new_page(width=w*mm,height=h*mm)
-            for y in (TOP,h-BOTTOM_INSET):
+            for y in (inset(h),h-inset(h)):
                 x=w/2
                 pg.draw_line(fitz.Point((x-5)*mm,y*mm),fitz.Point((x+5)*mm,y*mm),width=.4*mm)
                 pg.draw_line(fitz.Point(x*mm,(y-5)*mm),fitz.Point(x*mm,(y+5)*mm),width=.4*mm)
-                pg.insert_text(fitz.Point((x+9)*mm,(y+1)*mm),f'{label}  x={x:g} mm, y={y:g} mm',fontsize=11)
-            pg.insert_text(fitz.Point(20*mm,20*mm),f'GradeDesk print test: {label}',fontsize=17)
+                pg.insert_text(fitz.Point((x+9)*mm,(y+1)*mm),f'{label}  x={x:g} mm, y={y:g} mm',fontsize=min(11,w/16))
+            pg.insert_text(fitz.Point(w*.10*mm,inset(h)*.5*mm),f'GradeDesk print test: {label}',fontsize=min(17,w/6))
         prepare_print_pdf(doc,paper)
         doc.save(path)
     return path

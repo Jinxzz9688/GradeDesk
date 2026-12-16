@@ -125,6 +125,8 @@ class AppShell:
         page=self.welcome
         page.columnconfigure((0,1),weight=1,uniform='cards')
         ttk.Label(page,text='作业首页',style='Title.TLabel').grid(row=0,column=0,columnspan=2,sticky='w',pady=(2,8))
+        from core.paper_ui import calibrate
+        ttk.Button(page,text='首次使用请校准纸张  →',style='Primary.TButton',command=lambda:calibrate(self.app)).grid(row=0,column=1,sticky='e')
         class_bar=ttk.Frame(page)
         class_bar.grid(row=1,column=0,columnspan=2,sticky='ew',pady=(0,16))
         ttk.Label(class_bar,text='常用班级').pack(side='left',padx=(0,8))

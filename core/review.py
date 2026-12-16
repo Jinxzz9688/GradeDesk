@@ -4,7 +4,7 @@ import math
 import tkinter as tk
 from tkinter import ttk, messagebox
 from PIL import Image, ImageTk
-from core import theme
+from core import theme, number_adjust
 from core.marks import *
 from core.geometry import check_box
 from core.image_store import cached_rgb
@@ -99,6 +99,7 @@ class ReviewPane(ttk.Frame):
         self.undo_button.pack(side='left',padx=(0,4))
         from core.grading_ui import action_menu
         tools,menu=action_menu(actions,'更多工具',[
+            ('调整题号与错题批注…',lambda:number_adjust.show(self)),
             ('批改符号…',app.mark_settings),
             ('抽查本批改写与 T/F…',self.spot_check),
             ('查看原始扫描图',lambda:app.page_picker(self.sub()['pages']) if self.run else None),
@@ -373,7 +374,7 @@ class ReviewPane(ttk.Frame):
     def load(self, run,*,draw=True):
         if run is not self.run:
             self.drag=None
-            self.page_index = 0
+            self.page_index = number_adjust.retained_face(self.app.project,self.run,run,self.page_index)
             self.selected = None
             self.adjusted_position = None
         self.run = run
@@ -821,6 +822,7 @@ class ReviewPane(ttk.Frame):
         if not location_pending:self.advance_if_needed(advance)
 
     def _apply_verdict(self,r,verdict,text,is_blank,adjusted=False):
+        was_blank=bool(r.get('is_blank'))
         r['is_blank']=is_blank
         old_verdict = r['verdict']
         r['verdict'] = verdict
@@ -829,7 +831,16 @@ class ReviewPane(ttk.Frame):
         r['transcription'] = text
         r['teacher_verdict'] = True
         r['reason'] = '教师已核对原卷并确认判分'
-        if is_blank and (r.get('position_pending') or not valid_box(r.get('mark_box'))):
+        if was_blank and not is_blank and not adjusted:
+            # A number circle is not evidence for where an answer was written.
+            answer=next((b for b in (r.get('final_answer_bbox'),r.get('ink_bbox'),r.get('answer_bbox'))
+                         if valid_box(b) and b!=r.get('print_number_bbox') and b!=r.get('number_bbox')),None)
+            if answer:
+                r['mark_box']=padded(answer,.004,.003)
+                r['position_pending']=False
+            else:
+                r['position_pending']=True
+        if is_blank and (not r.get('manual_mark') or r.get('position_pending') or not valid_box(r.get('mark_box'))):
             project=getattr(self.app,'project',None) or {}
             q=next((item for item in project.get('questions',()) if item.get('id')==r.get('id')),{})
             anchor=next((box for box in (r.get('print_number_bbox'),q.get('number_bbox'),q.get('write_box')) if valid_box(box)),None)
@@ -843,7 +854,7 @@ class ReviewPane(ttk.Frame):
         # Preserve dragged center when converting between ✓ and ○
         b = r.get('mark_box')
         short=r.get('single_choice') or self._is_choice(r)
-        if valid_box(b) and (old_verdict in CHECK_VERDICTS)!=(verdict in CHECK_VERDICTS) and not r.get('position_pending'):
+        if not is_blank and valid_box(b) and (old_verdict in CHECK_VERDICTS)!=(verdict in CHECK_VERDICTS) and not r.get('position_pending'):
             cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
             if verdict in CHECK_VERDICTS:
                 mm = r.get('check_mm') or max(5, min(10, (b[3] - b[1]) * self.app.paper_size()[1]))

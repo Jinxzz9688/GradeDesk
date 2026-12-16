@@ -25,7 +25,7 @@
  <use href="#tick" x="221" y="126"/><use href="#tick" x="221" y="222"/>
  <path d="M142 178c-40-19-122 20-58 31 91 13 95-38 27-34" stroke="#ea5048" fill="none" stroke-width="3.2" stroke-linecap="round"/>
  <text x="26" y="289" font-size="13" font-weight="bold">II. Choose the best answer.</text>
- <text x="27" y="327" font-size="15">4. (　　 )　 A. ramp　 B. wheel</text><text x="61" y="326" font-family="Segoe Print,cursive" font-size="21" fill="#345786" font-style="italic">B</text><use href="#tick" x="230" y="311"/>
+ <text x="27" y="327" font-size="15">4. (　　 )　 A. ramp　 B. wheel</text><text x="61" y="326" font-family="Segoe Print,cursive" font-size="21" fill="#345786" font-style="italic">B</text><use href="#tick" x="243" y="309"/>
  <path d="M26 353H283" stroke="#dae1df"/>
  </g>
  <path d="M256 25l25 5-7 11 1 11-9-4-12 5 3-13-7-8 10-1 6-10 5 9" fill="none" stroke="#efad45" stroke-width="2.5" stroke-linejoin="round"/>

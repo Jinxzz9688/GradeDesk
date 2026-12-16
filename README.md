@@ -2,17 +2,19 @@
 
 老师写好一份答案，把同版学生作业拍照、扫描或导入电脑。纸羽按题批改，集中展示疑点，老师确认后可以导出带批注的电子作业，也可以把红勾和红圈印回学生的原纸上。
 
-[按设备查看搭建教程](https://edyeen.github.io/GradeDesk/) · [微信咨询](#安装与定制) · [反馈问题](https://github.com/edyeen/GradeDesk/issues/new/choose) · [数据与安全](SECURITY.md)
+[按设备查看搭建教程](https://edyeen.github.io/GradeDesk/) · [反馈问题](https://github.com/edyeen/GradeDesk/issues/new/choose) · [数据与安全](SECURITY.md)
 
 | 电脑核对 | 红笔批注特写 | 原卷出纸 |
 | --- | --- | --- |
-| ![屏幕上的批注](docs/review.jpg) | ![红勾和错题圈](docs/print.jpg) | ![打印机出纸](docs/output.jpg) |
+| ![屏幕上的批注](docs/whole.png) | ![红勾和错题圈](docs/marks.png) | ![三步套印对照](docs/overlay.png) |
 
-实拍来自早期版本。**① 导入试卷 → ② 核对答案与题框 → ③ 选模式批改、配名单 → ④ 快刷疑点 → ⑤ 打印与讲评**
+[疑点快刷](docs/quick.png) · [全班讲评卷](docs/report.png)
+
+**① 导入试卷 → ② 核对答案与题框 → ③ 选模式批改、配名单 → ④ 快刷疑点 → ⑤ 打印与讲评**
 
 ## 教师下载与使用（Windows 64 位）
 
-**完整解压，双击运行，无需安装 Python。** [下载 Windows Beta 1 ZIP](https://github.com/edyeen/GradeDesk/releases/download/v2.0.0-beta.1/GradeDesk-2.0.0-beta.1-Windows-x64.zip) · [全部版本与更新说明](https://github.com/edyeen/GradeDesk/releases) · [教师操作指南](先读这里.md)
+**完整解压，双击运行，无需安装 Python。** [下载 Windows Beta 6 ZIP](https://github.com/edyeen/GradeDesk/releases/download/v2.0.0-beta.6/GradeDesk-2.0.0-beta.6-Windows-x64.zip) · [全部版本与更新说明](https://github.com/edyeen/GradeDesk/releases) · [教师操作指南](先读这里.md)
 
 GitHub 的「Code → Download ZIP」和「Source code」提供开发源码。普通使用请下载文件名带 Windows-x64 的压缩包。升级前请先保存项目，备份项目文件和同名的 `.assets` 文件夹。新版解压到新目录。
 
@@ -47,6 +49,13 @@ GitHub 的「Code → Download ZIP」和「Source code」提供开发源码。�
 - **下一步**优先完善整班批改前的单份试批预览、改写笔迹核验、按需复读提速和设备校准引导。长期希望与各科老师共建评分规则、匿名错例和原创题库。
 
 
+## Beta 6 更新
+
+- 首页可选 A4、16K、A3、A5、B5 或自定义纸型（宽高各 70–600 毫米）。按实际大小打印五点校准纸，扫描或导入回读，按设备、纸型及正背面保存补偿。
+- 可先试印一张、按原纸编号选印，或在双面打印机上选择长边、短边翻页。新增汉王扫描连接修复入口。
+- 第 4 步切换试卷保留当前面，可调整题号位置。错题优先圈学生作答，未作答时圈题号。
+- 请先备份项目和同名 .assets 目录。自定义尺寸仍需驱动和设备支持。
+
 ## Beta 1 更新
 
 - 连续编号、括号和长横线定位改进。没有空白卷时，可用多份同版扫描件合成底图。
@@ -65,19 +74,6 @@ GitHub 的「Code → Download ZIP」和「Source code」提供开发源码。�
 | 爱普生 L5298 | 早期实拍用机。扫描和打印分别测试，先校准套印。 |
 | 汉王 HW-3125 | 双面进纸。保留空白背面。WebScan 仍在试用，遇到停顿可先用厂商软件生成普通 PDF。 |
 | 奔图 ST313W | 单面彩印。双面作业分两次打印，先核对翻面方向和首张编号。 |
-
-## 安装与定制
-
-| 方式 | 适合谁 | 费用 |
-| --- | --- | --- |
-| 自助安装 | Windows 解压使用，自备模型 Key | 软件免费，模型和耗材另计 |
-| 远程协助 | 安装、扫描驱动适配、套印校准和首批试用 | 先确认设备与服务范围，再报价 |
-| 学校或教研组 | 特殊题型、名单对接、部署和许可咨询 | 按需求评估 |
-| 托管额度和设备套装 | 希望减少配置的老师 | 需求收集中，尚未开售 |
-
-<img src="docs/contact.png" width="175" alt="微信咨询二维码">
-
-微信扫码请备注「纸羽」和设备型号。无需发送学生原卷、账号、密码或 API Key。
 
 ## 参与试用
 

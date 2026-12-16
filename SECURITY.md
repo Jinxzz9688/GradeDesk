@@ -6,4 +6,4 @@
 
 只从本仓库 Releases 下载。解压前用 PowerShell 的 Get-FileHash 核对发布页 SHA-256。遇到 SmartScreen 警告请暂停，核对来源并咨询学校管理员，不要关闭系统保护。
 
-发现数据泄露或安全问题请通过[微信私下联系](https://edyeen.github.io/GradeDesk/#feedback)，先提供版本和脱敏复现步骤。请勿在公开 Issues 上传原卷、配置文件、密钥或漏洞细节。
+发现数据泄露或安全问题请仅在 Issues 提交不含细节的安全联系请求。请勿在公开 Issues 上传原卷、配置文件、密钥或漏洞细节。

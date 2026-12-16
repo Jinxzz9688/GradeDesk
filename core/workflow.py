@@ -15,7 +15,7 @@ from core.devices import scan,print_pdf
 from core.print_output import (write_face_pdf,default_print_dir,write_print_probe,
                                build_print_signature,remember_print_pdf,print_artifact,
                                print_position_confirmed,remember_print_position)
-from core.print_calibration import TOP,BOTTOM_INSET,output_calibration,saved_calibration
+from core.print_calibration import inset,output_calibration,saved_calibration
 from core.spending import SpendingStop,request_stopped
 from core.layout import seed_layout,approve_clear,calibration_valid,output_issue,review_issue
 from core.grading_ui import action_menu, maintenance_menu
@@ -126,7 +126,7 @@ class Workflow:
         ttk.Label(w,text='扫描设备或已有的 NAPS2 配置名称').pack();ttk.Combobox(w,textvariable=profile,values=[HANVON_PROFILE,PROFILE,DRIVER_UI,'GradeDesk'],width=45).pack()
         def check_service(repair=False):
             from core.hanvon_webscan import repair_listener
-            if repair and not messagebox.askokcancel('修复汉王连接','请确认已停止进纸，且其他程序没有在使用扫描仪。将尝试重启失去连接的汉王后台，不会进纸。',parent=w):return
+            if repair and not messagebox.askokcancel('修复汉王连接','请确认已停止进纸，且其他程序没有在使用扫描仪。将重启没有活动连接的汉王后台，不会进纸。',parent=w):return
             import queue
             result=queue.Queue()
             def check():
@@ -1230,6 +1230,8 @@ class Workflow:
         self.print_batch_box=ttk.Combobox(top,textvariable=self.print_batch_var,state='readonly',width=42)
         self.print_batch_box.pack(side='left',padx=6)
         self.print_batch_box.bind('<<ComboboxSelected>>',lambda e:self.update_print_status())
+        from core.paper_ui import calibrate
+        ttk.Button(top,text='自动校准纸张',command=lambda:calibrate(self)).pack(side='right')
         more,_=action_menu(top,'打印校准与高级导出',[
             ('打印测试纸 / 套印校准',self.print_calibration_dialog),
             ('用学生原卷重新对齐套印',self.print_reframe_dialog),
@@ -1253,7 +1255,7 @@ class Workflow:
             ttk.Label(card,text=title,style='CardTitle.TLabel').pack(anchor='w')
             face_status=ttk.Label(card,style='Mode.TLabel');face_status.pack(anchor='w',pady=(3,8))
             buttons=ttk.Frame(card,style='Card.TFrame',borderwidth=0);buttons.pack(fill='x')
-            direct=ttk.Button(buttons,text='直接打印',command=lambda x=side:self.direct_print(x))
+            direct=ttk.Button(buttons,text='打印设置 / 试印',command=lambda x=side:self.direct_print(x))
             direct.pack(side='left',padx=(0,6))
             pdf,_=action_menu(buttons,'批注 PDF',[
                 ('查看批注',lambda x=side:self.preview_batch(x)),
@@ -1486,10 +1488,24 @@ class Workflow:
         dialog=tk.Toplevel(self.root);dialog.title('打印前确认');dialog.transient(self.root)
         body=ttk.Frame(dialog,padding=20);body.pack(fill='both',expand=True)
         face='正面' if side==1 else '背面'
-        ttk.Label(body,text=f'打印{face} · {len(plan)} 张',style='Title.TLabel').pack(anchor='w')
+        ttk.Label(body,text=f'从{face}开始 · 批次共 {len(plan)} 张',style='Title.TLabel').pack(anchor='w')
         paper_name={(195,270):'16K ',(210,297):'A4 '}.get(tuple(paper),'')
-        ttk.Label(body,text=f'{printer}   |   {paper_name}{paper[0]:g} × {paper[1]:g} mm   |   实际大小 100%   |   单面',
+        ttk.Label(body,text=f'{printer}   |   {paper_name}{paper[0]:g} × {paper[1]:g} mm   |   实际大小 100%',
                   style='Muted.TLabel',wraplength=490).pack(anchor='w',pady=(5,12))
+        from core.paper_setup import select_sheets
+        selection=tk.StringVar(value=str(min(p['sheet_no'] for p in plan)) if needs_first else '')
+        mode=tk.StringVar(value='单面')
+        modes={'单面':'simplex'}
+        if side==1 and all(2 in self.project['submissions'][p['submission']]['mapping'] for p in plan):
+            modes.update({'自动双面 · 长边翻转':'duplexlong','自动双面 · 短边翻转':'duplexshort'})
+        options=ttk.Frame(body);options.pack(fill='x')
+        ttk.Combobox(options,textvariable=mode,values=list(modes),state='readonly',width=23).pack(side='left')
+        ttk.Button(options,text='仅试印第一张',command=lambda:selection.set(str(min(p['sheet_no'] for p in plan)))).pack(side='left',padx=6)
+        ttk.Button(options,text='全部',command=lambda:selection.set('')).pack(side='left')
+        line=ttk.Frame(body);line.pack(fill='x',pady=6)
+        ttk.Label(line,text='原纸编号').pack(side='left')
+        ttk.Entry(line,textvariable=selection,width=18).pack(side='left',padx=6)
+        ttk.Label(line,text='例如 1 或 3,5-8，留空为全部').pack(side='left')
         card=ttk.Frame(body,padding=12,style='Card.TFrame');card.pack(fill='x')
         ttk.Label(card,textvariable=summary,style='CardTitle.TLabel',wraplength=465).pack(anchor='w')
         for label,value in [('首号 → 末号',False),('末号 → 首号',True)]:
@@ -1498,7 +1514,7 @@ class Workflow:
         directions=ttk.Frame(body);directions.pack(fill='x')
         for label in ['↑ '+face+'朝上','↓ '+face+'朝下']:
             ttk.Radiobutton(directions,text=label,variable=direction,value=label).pack(side='left',padx=(0,12))
-        instructions=['关闭驱动中的「逆序打印」。']
+        instructions=['关闭驱动逆序打印和跳过空白页。自动双面仅适用于支持该纸型双面打印的设备。']
         if mark_options(plan[0].get('marks'))['hide_correct']:
             instructions.append('正确题不留痕。请关闭打印机的「跳过空白页」，全对的纸也要依序放入。')
         swapped=[str(item['sheet_no']) for item in plan if any(
@@ -1510,20 +1526,29 @@ class Workflow:
             instructions.append('有另印原卷，建议每种纸先试印第一张。')
         ttk.Label(body,text='\n'.join(instructions),style='Muted.TLabel',wraplength=490).pack(anchor='w',pady=8)
         if needs_first:
-            ttk.Checkbutton(body,text='首次位置确认：已核对首张批注位置',variable=aligned).pack(anchor='w')
+            ttk.Checkbutton(body,text='多张打印前确认首张位置正确（试印一张无需勾选）',variable=aligned).pack(anchor='w')
         bar=ttk.Frame(body);bar.pack(fill='x',pady=(12,0))
         ttk.Button(bar,text='取消',command=dialog.destroy).pack(side='left')
+        ttk.Button(bar,text='打印机首选项',command=self.windows_print_settings).pack(side='left',padx=6)
         def accept():
             nonlocal approval
-            approval=order.get()
+            selected=select_sheets(plan,selection.get())
+            if len(selected)>1 and modes[mode.get()]=='simplex' and not messagebox.askokcancel('核对原纸数量',f'即将打印 {len(selected)} 张原纸。请确认放纸数量与编号。',parent=dialog):return
+            if modes[mode.get()]!='simplex':
+                if not messagebox.askyesno('双面进纸',f'{mode.get()} · {len(selected)} 张。请确认设备支持自动双面，且正反面已放好。',parent=dialog):return
+            approval=(order.get(),selected,modes[mode.get()],aligned.get())
             dialog.destroy()
         send=ttk.Button(bar,text='确认打印',style='Primary.TButton',command=accept);send.pack(side='right')
         def update(*_):
-            first,last=(plan[-1],plan[0]) if order.get()!=reverse else (plan[0],plan[-1])
+            try:chosen=select_sheets(plan,selection.get())
+            except ValueError as e:
+                summary.set(str(e));send.configure(state='disabled');return
+            if order.get()!=reverse:chosen.reverse()
+            first,last=chosen[0],chosen[-1]
             feed='  ·  '+direction.get() if direction.get() else ''
-            summary.set(f"第 1 张放 {first['student']}  ·  最后 1 张 {last['student']}{feed}")
-            send.configure(state='normal' if direction.get() and aligned.get() else 'disabled')
-        for var in (order,direction,aligned):var.trace_add('write',update)
+            summary.set(f"{mode.get()} · 共 {len(chosen)} 张 · 第 1 张放 {first['student']}  ·  最后 1 张 {last['student']}{feed}")
+            send.configure(state='normal' if direction.get() and (aligned.get() or len(chosen)==1) else 'disabled')
+        for var in (order,direction,aligned,selection,mode):var.trace_add('write',update)
         update()
         dialog.bind('<Escape>',lambda e:dialog.destroy());dialog.grab_set();dialog.focus_set()
         self.root.wait_window(dialog)
@@ -1548,19 +1573,26 @@ class Workflow:
             previous_reverse=self._reverse_face(side)
             reverse=self.confirm_print_setup(side,plan,s['printer_name'],paper,removed,needs_first)
             if reverse is None:return
+            mode='simplex';confirmed=True
+            if isinstance(reverse,tuple):reverse,plan,mode,confirmed=reverse
+            both=mode!='simplex'
+            if both:
+                back=self._face_plan(bid,2,require_calibration=False)
+                back_xy=offset_for(self.project,bid,2)
+                back_cal=saved_calibration(s,2,paper)
             if reverse!=previous_reverse:plan.reverse()
             jobs=self.project.get('print_jobs',[])
             order=[item['student'] for item in plan]
-            sent=[j for j in jobs if j['batch_id']==bid and j['side']==side and
+            sent=[j for j in jobs if j['batch_id']==bid and (both or j['side'] in (side,0)) and
                   j['status'] in ('正在发送，勿重复','已发送，待教师确认出纸','发送状态未知，先检查队列','教师确认完成') and
                   j.get('revision')==self.project['revision'] and [a['纸张编号'] for a in j['order']]==order]
             if sent and not messagebox.askyesno('检查是否重复打印','这一面已有同顺序的发送记录。确认已检查队列和原纸，确实要重印？',default='no'):return
             if reverse!=previous_reverse:
                 (self.front_reverse if side==1 else self.back_reverse).set(reverse)
                 self.save_print_order()
-            if needs_first:
+            if needs_first and confirmed:
                 remember_print_position(s['printer_name'],paper)
-            if not calibration_valid(self.project,bid,side):
+            if confirmed and not calibration_valid(self.project,bid,side):
                 self.project.setdefault('calibrations',{}).setdefault(bid,{})[str(side)]={
                     'revision':self.project['revision'],'paper':paper,
                     'offset':offset_for(self.project,bid,side),
@@ -1574,7 +1606,7 @@ class Workflow:
             def ready(output):
                 (path,manifest,sha),reused=output
                 if snapshot!=self.print_snapshot(bid):raise ValueError('审核结果已变化，请重新点击打印')
-                job={'id':uuid.uuid4().hex,'batch_id':bid,'side':side,'path':str(path),'order':manifest,
+                job={'id':uuid.uuid4().hex,'batch_id':bid,'side':0 if both else side,'mode':mode,'path':str(path),'order':manifest,
                      'status':'正在发送，勿重复','revision':self.project['revision'],'sha256':sha,'snapshot':snapshot}
                 self.project.setdefault('print_jobs',[]).append(job);self.last_pdf=str(path);self.checkpoint()
                 def done(_):
@@ -1584,13 +1616,18 @@ class Workflow:
                 def failed():
                     job['status']='发送状态未知，先检查队列';self.checkpoint()
                 def send():
-                    try:return print_pdf(executable,printer,path,paper)
+                    try:return print_pdf(executable,printer,path,paper,mode)
                     except Exception as exc:
                         raise ValueError('请先检查打印队列，勿重复发送。可改用「批注 PDF」导出后打印。'
                                          '排查方法见「设置与高级维护 → 设备连接帮助与 AI 适配」。\n'+str(exc)) from exc
                 self.worker(send,done,failed)
                 self.task_phase='已复用已导出的批注 PDF，直接打印' if reused else '正在发送至打印机'
-            self.worker(lambda:print_artifact(plan,side,paper,xy,folder,correction),ready)
+            def render():
+                if both:
+                    from core.paper_setup import combine
+                    return combine(plan,back,paper,[xy,back_xy],[correction,back_cal],folder,mode)
+                return print_artifact(plan,side,paper,xy,folder,correction)
+            self.worker(render,ready)
             self.task_phase='正在准备该面的批注 PDF'
         except Exception as e:messagebox.showerror('暂不能打印',str(e))
 
@@ -1748,7 +1785,7 @@ class Workflow:
         ttk.Button(row,text='查看测试 PDF',command=lambda:probe(False)).pack(side='left',padx=(0,8))
         ttk.Button(row,text='直接打印两张测试纸',command=lambda:probe(True)).pack(side='left',padx=(0,8))
         ttk.Button(row,text='打开 Windows 打印设置',command=self.windows_print_settings).pack(side='left')
-        ttk.Label(body,text=f'正确的十字中心：距左边 {paper[0]/2:g} mm，距顶边分别 {TOP:g} 和 {paper[1]-BOTTOM_INSET:g} mm。\n填实测偏差（实测减目标）：右、下填正数；左、上填负数。\n例如上十字离顶边 32 mm，上方 Y 填 −3。',justify='left').pack(anchor='w')
+        ttk.Label(body,text=f'正确的十字中心：距左边 {paper[0]/2:g} mm，距顶边分别 {inset(paper[1]):g} 和 {paper[1]-inset(paper[1]):g} mm。\n填实测偏差（实测减目标）：右、下填正数；左、上填负数。\n例如上十字离顶边 {inset(paper[1])-3:g} mm，上方 Y 填 −3。',justify='left').pack(anchor='w')
         selector=ttk.Frame(body);selector.pack(fill='x',pady=6)
         face=tk.StringVar(value='正面')
         select=ttk.Combobox(selector,textvariable=face,values=['正面','背面'],state='readonly',width=8)
@@ -1775,7 +1812,7 @@ class Workflow:
         select.bind('<<ComboboxSelected>>',populate);populate()
         row=ttk.Frame(body);row.pack(fill='x',pady=(4,0))
         ttk.Button(row,text='保存此面校准',command=save).pack(side='left',padx=(0,8))
-        ttk.Button(row,text='清除此面校准',command=lambda:save(True)).pack(side='left')
+        ttk.Button(row,text='清除此面手动校准',command=lambda:save(True)).pack(side='left')
         ttk.Button(row,text='关闭',command=self.close_print_calibration).pack(side='right')
 
     def confirm_print(self):
