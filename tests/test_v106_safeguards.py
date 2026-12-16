@@ -23,7 +23,7 @@ class SafeguardTests(unittest.TestCase):
         tight=focused_window(q,[.18,.38,.58,.49],[q,peer],evidence)
         self.assertLess(tight[2],crop[2])
 
-    def test_score_confirmation_keeps_unresolved_location_and_stays_on_question(self):
+    def test_score_confirmation_confirms_visible_mark_in_one_click_but_blocks_missing_mark(self):
         for pending in (False,True):
             r=dict(id='q',label='1',verdict='correct',transcription='word',
                    geometry_review=pending,mark_box=[.2,.4,.3,.44])
@@ -35,11 +35,18 @@ class SafeguardTests(unittest.TestCase):
             pane.trans.get.return_value='word'
             ReviewPane.quick_verdict(pane,'correct')
             self.assertTrue(r['teacher_verdict'])
-            self.assertEqual(bool(output_issue(r)),pending)
-            self.assertEqual(pane.advance_if_needed.call_count,0 if pending else 1)
-            if pending:
-                ReviewPane.confirm_location(pane)
-                self.assertIsNone(output_issue(r))
+            self.assertIsNone(output_issue(r))
+            self.assertEqual(pane.advance_if_needed.call_count,1)
+        # An unplaced non-blank mark still cannot be approved without a location.
+        unplaced=dict(id='q',label='1',verdict='needs_review',transcription='word',
+                      position_pending=True,geometry_review=True,mark_box=None)
+        pane=SimpleNamespace(selected=unplaced,allowed=lambda:True,blank=Mock(),
+                             trans=Mock(),_is_choice=lambda _:False,select=Mock(),
+                             app=SimpleNamespace(checkpoint=Mock(),status=Mock(),project={'questions':[]}),
+                             advance_if_needed=Mock())
+        self.assertTrue(ReviewPane._apply_verdict(pane,unplaced,'correct','word',False))
+        self.assertTrue(unplaced['geometry_review'])
+        self.assertFalse(unplaced['reviewed'])
 
     def test_teacher_drag_then_score_confirms_the_adjusted_location(self):
         row=dict(id='q',label='1',verdict='correct',geometry_review=True,mark_box=[.2,.4,.3,.44])

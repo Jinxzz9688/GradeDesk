@@ -390,6 +390,20 @@ def reconcile_tie(current,first,second,third,q,*,arbiter_model=None,initial_mode
         return deepcopy(second),'resolved'
     if _open_wrong(q,first,second,third):
         return _wrong_with_position(first,second,third),'resolved'
+    # All three passes independently judged incorrect, and Pass 1 + Pass 3 both agreed blank/cancelled.
+    if (first and second and third.get('verdict')=='incorrect' and third.get('is_blank')
+            and first.get('verdict')=='incorrect' and first.get('is_blank')
+            and second.get('verdict')=='incorrect'
+            and not any(r.get('other_choice_box') or r.get('model_request_failed') for r in (first,second,third))):
+        settled=deepcopy(third)
+        for k in ('position_pending','geometry_review'):settled[k]=False
+        if settled.get('revision_state')=='replaced':settled.pop('revision_state',None)
+        if not valid_box(settled.get('mark_box')):
+            anchor=next((r.get('mark_box') for r in (first,second,current) if valid_box(r.get('mark_box'))),None)
+            if valid_box(anchor):settled['mark_box']=deepcopy(anchor)
+        if valid_box(settled.get('mark_box')):
+            settled['reason']=settled.get('reason') or '三轮均判错（初读与仲裁均确认未作答）'
+            return settled,'resolved'
     if not _ready(third) or not _text(third,q) or third.get('crop_suspect'):
         return current,'uncertain'
     if _wider_correct(first,second,third,q):
@@ -414,8 +428,15 @@ def reconcile_tie(current,first,second,third,q,*,arbiter_model=None,initial_mode
         # Two readings from the same family may corroborate a credit award;
         # an automatic deduction also needs the independent first reader.
         if third['verdict']=='incorrect' and prior is not first:
-            return {**current,'verdict':'needs_review','reviewed':False,
-                    'reason':'复核与精确仲裁均判错，因与初读不同请教师终审。'},'uncertain'
+            first_wrong=(first and not any(first.get(k) for k in ('other_choice_box','model_request_failed'))
+                         and first.get('verdict')=='incorrect'
+                         and (first.get('is_blank') or (
+                              _legible(first) and not final_locations_disagree(first,third)
+                              and (_same_retained_region(first,third) or not _reported_location(first)))))
+            if not first_wrong:
+                return {**current,'verdict':'needs_review','reviewed':False,
+                        'reason':'复核与精确仲裁均判错，因与初读不同请教师终审。'},'uncertain'
+            return {**third,'reason':third['reason']+'（三轮均判错，复核与仲裁读法一致）'},'resolved'
         return {**third,'reason':third['reason']+'（精确复核取得一致读法）'},'resolved'
     return current,'uncertain'
 

@@ -10,10 +10,11 @@ from core.regions import limit_horizontal
 
 
 READ_REVISIONS=(
-    '如发现学生划掉、擦掉或涂掉旧答案，先在同一题的左、右、上、下寻找没有划掉的新答案，'
-    '即使写出了原横线或括号也查找；不要拿邻题作答。只转录未划掉的最终内容。'
+    '如发现学生划掉、擦掉或涂掉旧答案，默认被划掉/涂改的内容不算答案，'
+    '先在同一题的左、右、上、下寻找没有划掉且属于本题的新答案，即使写出了原横线或括号也查找；'
+    '不要把邻题作答算作本题。只转录未划掉的最终内容。'
     '普通答案不用增加字段。发现改写时，返回 revision="replaced"（唯一可辨认的新答案），'
-    '"ambiguous"（两个仍保留或无法区分归属），或 "cancelled"（清楚看到全部划掉、没有新答案）。'
+    '"ambiguous"（两个仍保留或无法区分归属），或 "cancelled"（清楚看到全部划掉、周边也没有新答案）。'
     'replaced 必须另给 final_answer_bbox（只框保留的新手写，不包括旧字、划线、印刷字）'
     '和 crossed_answer_bbox（旧字范围，不能确认可填 null）。'
     '这两个框是坐标规则的例外，均以本题指定小图为0到1坐标；若只给了整页，则以学生整页为准。'
@@ -118,11 +119,60 @@ def _ink_supported(scan,ref,b):
     return int(foreground.sum())>=max(5,round(region.size*.012))
 
 
+def _snap_rewrite_ink(box,old,q,peers,scan,ref,allowed):
+    """Snap a drifted rewrite box onto the nearest uncrossed ink on the same row."""
+    from math import ceil,floor
+    if scan is None or ref is None or scan.shape!=ref.shape or not valid_box(box):return None
+    slot=q.get('choice_slot_box') or q.get('write_box')
+    if not valid_box(slot):return None
+    h,w=scan.shape[:2]
+    sx,sy=(box[0]+box[2])/2,(box[1]+box[3])/2
+    slot_h=slot[3]-slot[1];slot_cy=(slot[1]+slot[3])/2
+    if abs(sy-slot_cy)>max(.024,slot_h*1.1):return None
+    l=max(0,floor(max(allowed[0],box[0]-.14)*w))
+    r=min(w,ceil(min(allowed[2],box[2]+.14)*w))
+    t=max(0,floor(max(0.,min(slot[1],box[1])-max(.015,slot_h*.6))*h))
+    b=min(h,ceil(min(1.,max(slot[3],box[3])+max(.015,slot_h*.6))*h))
+    if r<=l+3 or b<=t+3:return None
+    src=scan[t:b,l:r].min(axis=2)
+    radius=max(2,round(w*.0035))
+    a,c=max(0,l-radius),max(0,t-radius)
+    bg_raw=ref[c:min(h,b+radius),a:min(w,r+radius)].min(axis=2)
+    bg=cv2.erode(bg_raw,np.ones((2*radius+1,2*radius+1),np.uint8))[t-c:b-c,l-a:r-a]
+    mask=((bg.astype(np.int16)-src>36)&(src<205)).astype(np.uint8)
+    k=max(2,round(w*.0022))
+    joined=cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((k,k),np.uint8))|mask
+    _,_,stats,_=cv2.connectedComponentsWithStats(joined,connectivity=8)
+    found=[]
+    for x,y,width,height,count in stats[1:]:
+        if (width<5 or height<max(8,.004*h) or height>.065*h or width>.12*w
+                or count<max(12,w*h*.000015)):continue
+        if y==0 or y+height>=b-t:continue
+        cand=[float((l+x)/w),float((t+y)/h),float((l+x+width)/w),float((t+y+height)/h)]
+        cx,cy=(cand[0]+cand[2])/2,(cand[1]+cand[3])/2
+        if not allowed[0]<=cx<=allowed[2]:continue
+        if abs(cy-slot_cy)>max(.018,slot_h*.85):continue
+        if old and _fraction(cand,old)>.18:continue
+        slot_cx=(slot[0]+slot[2])/2
+        if sx>slot[2] and cx<slot_cx:continue
+        if sx<slot[0] and cx>slot_cx:continue
+        if any(peer['id']!=q['id'] and peer.get('page')==q.get('page') and reliable_question(peer)
+               and valid_box(p:=peer.get('choice_slot_box') or peer.get('write_box'))
+               and not intersects(slot,p) and (_fraction(cand,p)>.26 or (p[0]<=cx<=p[2] and p[1]<=cy<=p[3]))
+               for peer in peers):continue
+        if abs(cx-sx)>.14:continue
+        found.append((abs(cx-sx)+abs(cy-sy)*.6,cand))
+    found.sort(key=lambda item:item[0])
+    return found[0][1] if found else None
+
+
 def checked_revision(t,q,peers,rect,scan,ref,all_ink=None):
     """A reported tight box needs nearby real ink and no conflict with old ink/another task."""
     kind=revision_state(t)
     if kind!='replaced':return kind,None
     b=to_page(t.get('final_answer_bbox'),rect)
+    if not valid_box(b) and valid_box(t.get('answer_bbox')):
+        b=to_page(t.get('answer_bbox'),rect)
     old=to_page(t.get('crossed_answer_bbox'),rect)
     anchor=q.get('choice_slot_box') or q.get('write_box')
     if not valid_box(b) or not (t.get('transcription') or '').strip() or t.get('is_blank') or t.get('uncertain'):
@@ -145,7 +195,12 @@ def checked_revision(t,q,peers,rect,scan,ref,all_ink=None):
         if valid_box(p) and not intersects(anchor,p) and (_fraction(b,p)>.26 or
                 p[0]<=cx<=p[2] and p[1]<=cy<=p[3]):
             return kind,None
-    return kind,b if _ink_supported(scan,ref,b) else None
+    if _ink_supported(scan,ref,b):
+        return kind,b
+    snapped=_snap_rewrite_ink(b,old,q,peers,scan,ref,allowed)
+    if snapped and (old or not valid_box(all_ink) or _fraction(all_ink,snapped)<=.70) and _ink_supported(scan,ref,snapped):
+        return kind,snapped
+    return kind,None
 
 
 def merge_rechecked_answer(row,new,original=None,*,move_teacher=True,allow_plain=False):

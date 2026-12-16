@@ -33,7 +33,7 @@ def review_plan(rows,questions,*,prior=(),scope='issues',independent=False,guard
         unresolved_revision=r.get('revision_state') in ('replaced','ambiguous','cancelled') and not valid_box(r.get('final_answer_bbox'))
         proposed_deduction=guarded and r.get('verdict')=='incorrect' and not r.get('is_blank') and not clear_deduction(r)
         if (not q or not q.get('confirmed') or q.get('needs_context') or q.get('native_multi_review')
-                or r.get('tf_status') or r.get('revision_expert') or r.get('glyph_expert') or r.get('teacher_verdict') or r.get('manual_mark') or r.get('reviewed')
+                or r.get('tf_status') or r.get('revision_expert') in ('resolved','ambiguous') or r.get('glyph_expert') or r.get('teacher_verdict') or r.get('manual_mark') or r.get('reviewed')
                 or (r.get('auto_review') and not independent)
                 or (scope!='all' and not review_issue(r) and not unresolved_revision and not pair and not proposed_deduction
                     and not deduction_requires_review(r,q)) or not valid_box(q.get('write_box'))):
@@ -100,10 +100,21 @@ def final_locations_disagree(previous,new):
     """Two readings of a retained rewrite must also agree on where it is."""
     a=previous.get('final_answer_bbox');b=(new or {}).get('final_answer_bbox')
     if not valid_box(a) or not valid_box(b):return False
-    intersection=(max(0,min(a[2],b[2])-max(a[0],b[0]))*
-                  max(0,min(a[3],b[3])-max(a[1],b[1])))
+    iw=max(0,min(a[2],b[2])-max(a[0],b[0]))
+    ih=max(0,min(a[3],b[3])-max(a[1],b[1]))
+    intersection=iw*ih
     union=(a[2]-a[0])*(a[3]-a[1])+(b[2]-b[0])*(b[3]-b[1])-intersection
-    return intersection/union<.60
+    if union>0 and intersection/union>=.60:return False
+    # Single-letter VLM boxes on a rewrite can vary in padding while pointing
+    # to the same compact glyph on the same row.
+    wa,wb=a[2]-a[0],b[2]-b[0]
+    if max(wa,wb)<=.065 and max(a[3]-a[1],b[3]-b[1])<=.045:
+        ca_x,ca_y=(a[0]+a[2])/2,(a[1]+a[3])/2
+        cb_x,cb_y=(b[0]+b[2])/2,(b[1]+b[3])/2
+        gap_x=max(0,max(a[0],b[0])-min(a[2],b[2]))
+        if abs(ca_y-cb_y)<=.015 and gap_x<=.010 and abs(ca_x-cb_x)<=.038:
+            return False
+    return True
 
 
 def location_evidence_confirmed(previous,new):

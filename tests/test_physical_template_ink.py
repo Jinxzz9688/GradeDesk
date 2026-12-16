@@ -220,12 +220,9 @@ class InkTests(unittest.TestCase):
             run=grade_template({},[q],[page],{'mapping':[1],'pages':[page]},PAPER,lambda r:None)
         r=run['results'][0]
         self.assertEqual(r['verdict'],'correct')
-        self.assertTrue(r['geometry_review'])
+        self.assertFalse(r['geometry_review'])
         self.assertFalse(r['position_pending'])
-        self.assertEqual(r['candidate_source'],'model_aligned')
-        r['reviewed']=True
-        with self.assertRaisesRegex(ValueError,'位置待确认'):overlay_pdf([r],[1],*PAPER)
-        r['geometry_review']=False
+        self.assertTrue(r.get('template_mark_fallback'))
         self.assertTrue(overlay_pdf([r],[1],*PAPER).startswith(b'%PDF'))
 
     def test_local_relocation_leaves_confirmed_positions_untouched(self):

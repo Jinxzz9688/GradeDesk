@@ -13,7 +13,7 @@ def install_check_style(root):
 
     side = max(13, round(root.winfo_fpixels('11p')))
     edge = max(1, round(side / 13))
-    inset = max(edge + 2, round(side / 4))
+    inset = edge + max(1,round(side / 10))
     images = {}
     for disabled in (False, True):
         outline = theme.SECONDARY_BORDER if disabled else theme.MUTED

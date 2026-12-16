@@ -157,6 +157,24 @@ def auto_layout(questions,pages,progress=lambda s:None,*,teacher_answer_source=F
                 out=[byid.get(q['id'],q) if q['page']==side else q for q in out]
             except Exception as exc:
                 for q in pending:q['auto_layout_note']='本地定位暂不可用：'+str(exc)
+        if page.get('local_ocr') and page['local_ocr'].get('rows') and not page.get('native_fields'):
+            from core.worksheet_rows import locate_rows
+            locate_rows([q for q in out if q['page']==side],page,page['local_ocr']['rows'])
+        # Fill missing tight number_bbox for any reliably located question using blank page ink.
+        gray=None
+        from core.row_geometry import label_number, measure_number_bbox
+        from core.marks import valid_box
+        for q in out:
+            if (q['page']!=side or q.get('layout_source') in ('manual','native_pdf_v084')
+                    or q.get('layout_confirmed') or valid_box(q.get('number_bbox'))
+                    or not valid_box(q.get('write_box')) or not valid_box(q.get('prompt_bbox'))):
+                continue
+            if gray is None and page.get('image'):
+                gray=cv2.cvtColor(decode(page),cv2.COLOR_RGB2GRAY)
+            if gray is None:break
+            bracket=q.get('layout_source')=='ocr_parentheses_v096'
+            num_box=measure_number_bbox(gray,label_number(q),q['prompt_bbox'],q['write_box'],bracket=bracket)
+            if valid_box(num_box):q['number_bbox']=num_box
         local=sum(q.get('layout_source') in TRUSTED_LAYOUT for q in out if q['page']==side)
         report.append({'page':side,'local':local,'total':len(qs)})
     from core.answer_location import ink_row_center

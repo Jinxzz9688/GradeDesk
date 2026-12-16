@@ -69,7 +69,8 @@ def print_project():
 class PrintTests(unittest.TestCase):
     def test_report_specific_row_then_calibration_and_keep_both_gates(self):
         p=print_project()
-        with self.assertRaisesRegex(ValueError,'001 第1面：一、3（已有判分，尚未通过）'):print_plan(p,'b',1)
+        # Uncontested rows do not require manual re-confirmation; calibration gate still applies.
+        with self.assertRaisesRegex(ValueError,'首份打印位置'):print_plan(p,'b',1)
         self.assertEqual(approve_clear(p,'b',require_calibration=False),1)
         with self.assertRaisesRegex(ValueError,'首份打印位置'):print_plan(p,'b',1)
         self.assertEqual(len(print_plan(p,'b',1,require_calibration=False)),1)

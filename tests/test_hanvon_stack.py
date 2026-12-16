@@ -51,7 +51,7 @@ class EquipmentTests(unittest.TestCase):
                      {'batch_id':'new','excluded':True},{'batch_id':'new'}]}
         App.grade_confirmed_stack(app)
         app.stree.selection_set.assert_called_once_with('2')
-        app.run_batch.assert_called_once_with()
+        app.run_batch.assert_not_called()
 
     def test_partial_driver_failure_does_not_commit_a_truncated_batch(self):
         with tempfile.TemporaryDirectory() as d:

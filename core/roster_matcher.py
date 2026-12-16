@@ -33,7 +33,10 @@ def _number(value):
 
 
 def _name(value):
-    return re.sub(r'[\s·•._-]+','',_normal(value))
+    text=_normal(value)
+    text=re.sub(r'^(?:姓名|名字|学生|班级)\s*[:：]?\s*','',text)
+    text=re.sub(r'[0-9]+(?:号)?$','',text)
+    return re.sub(r'[\s·•._\-:,，。、;；!！?？()（）\[\]【】]+','',text)
 
 
 @lru_cache(maxsize=1024)
@@ -50,14 +53,21 @@ def _similarity(a, b):
         return 0
     if a==b:
         return 100
-    if len(a)==len(b)>=2 and tuple(map(_sounds,a))==tuple(map(_sounds,b)):
-        return 88
-    if len(a)==len(b)==3 and sum(x==y for x,y in zip(a,b))>=2:
-        return 76
-    if sorted((len(a),len(b)))==[2,3]:
+    if len(a)==len(b)>=2:
+        sa,sb=tuple(map(_sounds,a)),tuple(map(_sounds,b))
+        if sa==sb:return 88
+        exact_or_py=sum(x==y or px==py for x,y,px,py in zip(a,b,sa,sb))
+        if len(a)>=3 and exact_or_py>=len(a)-1:
+            return 78
+        if len(a)==2 and sum(x==y for x,y in zip(a,b))==1:
+            return 52
+    if abs(len(a)-len(b))==1 and min(len(a),len(b))>=2:
         short,long=sorted((a,b),key=len)
         if any(short==long[:i]+long[i+1:] for i in range(len(long))):
             return 76
+        ss,sl=tuple(map(_sounds,short)),tuple(map(_sounds,long))
+        if any(ss==sl[:i]+sl[i+1:] for i in range(len(sl))):
+            return 70
     return 0
 
 
@@ -128,10 +138,11 @@ def _maximize(scores):
     return assigned
 
 
-def _name_matches(readings, students, reserved, margin=8):
+def _name_matches(readings, students, reserved, margin=8, min_score=68):
     """Resolve clear matches globally, then reconsider the remaining roster."""
     open_ids=[s['id'] for s in students if s['id'] not in reserved]
-    scores={key:_scored(value,students) for key,value in readings.items()}
+    scores={key:{sid:sc for sid,sc in _scored(value,students).items() if sc>=min_score}
+            for key,value in readings.items()}
     confirmed={}
     while open_ids and scores:
         keys=list(scores)
@@ -144,7 +155,7 @@ def _name_matches(readings, students, reserved, margin=8):
             score=scores[key].get(sid,0)
             runner_up=max((scores[key].get(other,0) for other in open_ids if other!=sid),default=0)
             rival=max((options.get(sid,0) for k,options in scores.items() if k!=key),default=0)
-            if score and score-max(runner_up,rival)>=margin:
+            if score>=min_score and score-max(runner_up,rival)>=margin:
                 clear[key]=sid
         if not clear:
             break
@@ -169,10 +180,16 @@ def match_roster(readings, students, reserved=()):
         name=_name(reading.get('raw_name'))
         sid=next(iter(hits[key])) if len(hits[key])==1 else None
         state='pending'
+        exact={sid_ for sid_,value in roster_names.items() if name and value==name}
         if numbers[key] and (same_number[numbers[key]]>1 or (sid and (same_student[sid]>1 or sid in reserved))):
-            state='number_conflict'
+            # Break a number collision when this paper's exact name points to a DIFFERENT open student
+            # (e.g. student/OCR miswrote someone else's seat number), not a possible duplicate sheet.
+            exact_sid=next(iter(exact)) if len(exact)==1 else None
+            if exact_sid and exact_sid not in fixed and exact_sid not in hits[key]:
+                sid=exact_sid;state='matched';fixed.add(sid)
+            else:
+                state='number_conflict'
         elif sid:
-            exact={sid_ for sid_,value in roster_names.items() if name and value==name}
             confidence=reading.get('name_confidence') or reading.get('confidence')
             if len(exact)==1 and sid not in exact and confidence=='high':
                 state='identity_conflict'
@@ -212,22 +229,30 @@ def local_read(header):
             if label == '班级':
                 continue
             stop = fields[i+1].start() if i+1 < len(fields) else len(text)
-            body = text[match.end():stop].strip(' :_')
+            body = text[match.end():stop].strip(' :_：')
             is_name = label in ('姓名','名字')
             pattern = r'[\u3400-\u9fff]{2,5}' if is_name else r'[0-9]{1,12}'
             confidence = line['score']
             if not body and not i and len(fields) == 1:
                 # OCR often gives the printed label and handwriting separate boxes.
                 l,t,r,b = line['box']
+                next_label = min((other['box'][0] for other in lines if other is not line
+                                  and other['box'][0] > r and _HEADER_FIELDS.search(other['text'])
+                                  and abs((other['box'][1]+other['box'][3]-t-b)/2) <= max(.04,.7*(b-t))),default=1.0)
                 near = [(other['box'][0]-r,other) for other in lines if other is not line
-                        and -.005 <= other['box'][0]-r <= .07
-                        and abs((other['box'][1]+other['box'][3]-t-b)/2) <= max(.035,.6*(b-t))]
+                        and -.005 <= other['box'][0]-r <= min(.18,max(.07,next_label-r-.005))
+                        and abs((other['box'][1]+other['box'][3]-t-b)/2) <= max(.038,.65*(b-t))]
                 if near:
                     gap,candidate = min(near,key=lambda item:item[0])
                     body = unicodedata.normalize('NFKC',candidate['text']).strip()
                     if len(near)>1 and min(d for d,o in near if o is not candidate)-gap<.015:
                         confidence = min(confidence,.90)
                     confidence = min(confidence,candidate['score'])
+            if is_name:
+                body = re.sub(r'[\s·•._-]+','',body)
+            else:
+                body = re.sub(r'^(?:no\.?|#)\s*','',body,flags=re.I)
+                body = re.sub(r'(?:号|\.)+$','',body).strip()
             if re.fullmatch(pattern,body) and not _HEADER_FIELDS.search(body):
                 key = 'raw_name' if is_name else 'raw_student_no'
                 values.setdefault(key,{}).setdefault(body,confidence)

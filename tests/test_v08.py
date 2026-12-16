@@ -35,8 +35,8 @@ class V08Tests(unittest.TestCase):
  def test_uncertain_fallback_does_not_fake_position(self):
   t={'id':'q','transcription':'cat','uncertain':False,'is_blank':False,'answer_bbox':None}
   out,_,_=self.invoke(t,True);r=out['results'][0]
-  self.assertEqual(r['verdict'],'correct');self.assertFalse(r['position_pending']);self.assertTrue(r['geometry_review'])
-  self.assertEqual(r['candidate_source'],'printed_anchor')
+  self.assertEqual(r['verdict'],'correct');self.assertFalse(r['position_pending']);self.assertFalse(r['geometry_review'])
+  self.assertTrue(r.get('template_mark_fallback'))
  def test_layout_never_requires_manual_anchor(self):
   q={'bbox':[.2,.2,.4,.3]};seed_layout([q]);self.assertEqual(q['write_box'],q['bbox'])
   r={'id':'q','verdict':'incorrect','is_blank':True,'template_number_bbox':[.2,.2,.22,.22]};place_mark(r,{'number_bbox':None},[195,270]);self.assertFalse(r['position_pending'])

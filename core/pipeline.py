@@ -10,7 +10,7 @@ from core.marks import CHECK_VERDICTS, DECIDED, padded,valid_box
 from core.regions import read_box
 from core.print_geometry import needs_paper_frame,physical_box,physical_page
 from core.table_slots import literal_verdict
-from core.choices import choice_verdict,has_choice_rubric,normalize_choice_reading,is_tf_question,single_letter,choice_letters
+from core.choices import choice_verdict,has_choice_rubric,normalize_choice_reading,is_tf_question,single_letter,choice_letters,scoring_question
 from core.answer_location import reading_window,model_candidate,print_candidate,reliable_question
 from core.reference_pair import STUDENT_REFERENCE
 from core.spelling import READ_LITERAL,spelling_spec,spelling_verdict,spelling_window
@@ -21,6 +21,18 @@ from core.ownership import (focused_window,neighbor_owns,isolate_short_ink,choic
 from core.revisions import to_page
 from core.grading_modes import crop_with_guard,ink_near_crop_edge
 from core.spending import SpendingStop
+
+
+def safe_teacher_ocr(q,reading,evidence,crop_risks):
+    """Extra restrictions on the two-view local OCR for colour answer sheets."""
+    letter=single_letter(reading.get('transcription'))
+    return (q.get('layout_source')=='teacher_ink_v119' and q['id'] not in crop_risks
+            and letter in ('A','B','C','D') and letter in choice_letters(q)
+            and not evidence.get('other_choice_box') and not evidence.get('geometry_review')
+            and not reading.get('uncertain') and not reading.get('is_blank')
+            and not revision_state(reading) and not reading.get('revision_state')
+            and valid_box(reading.get('answer_bbox'))
+            and letter==single_letter(q.get('answer')))
 
 PIPELINE_VERSION=122
 COMPATIBLE_PIPELINE_VERSIONS=(90,93,95,96,97,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122)
@@ -255,7 +267,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     ink=analyze_ink(ref,a,peers,reg,capture_ids=dense)
                     if evidence_cache is not None:evidence_cache[page_no]=copy.deepcopy(ink)
             except ValueError as exc:reg['ink_warning']=str(exc)
-        if physical or virtual:reg['ink_status']='available' if ink else 'unavailable'
+        if physical or virtual or template.get('student_consensus'):reg['ink_status']='available' if ink else 'unavailable'
         send_a=a
         if a is not None and any(config.get('_privacy_bands') or ()):
             from core.privacy import mask_aligned
@@ -272,9 +284,12 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
         # Spelling requests exclude the word bank and all printed sentence cues
         # so the model is less likely to silently complete an expected word.
         competing={}
-        if guided and physical:
+        teacher_choices=bool(guided and virtual is not None and template.get('teacher_layout')=='colour'
+                             and reg.get('alignment_checked') and not reg.get('print_frame')
+                             and frame is None and not frame_warning and ink and a.shape==ref.shape)
+        if guided and (physical or teacher_choices):
             from core.ownership import separate_choice_ink
-            competing={q['id']:box for q in qs if (box:=separate_choice_ink(q,peers,a,ref,ink))}
+            competing={q['id']:box for q in qs if (box:=separate_choice_ink(scoring_question(q),peers,a,ref,ink))}
         tf=[q for q in qs if q.get('confirmed') and not q.get('needs_context') and is_tf_question(q,peers)]
         tf_ids={q['id'] for q in tf}
         regular=[q for q in qs if q['id'] not in spelling and q['id'] not in tf_ids]
@@ -326,7 +341,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                         b=revision_window(q,e,b,strict,peers)
                     if q['id'] in rewrite_ids or mode=='arbiter' or (physical and valid_box(q.get('choice_slot_box')) and config.get('rewrite_second_look')):
                         b=rewrite_search_window(q,peers,strict,wide=q['id'] in rewrite_ids) or b
-                    if guided and physical and not review_modes and not strict and has_choice_rubric(q):
+                    if guided and (physical or ref is not None) and not review_modes and not strict and has_choice_rubric(q):
                         # Include off-slot corrections before the initial model can
                         # commit to the earlier letter still inside the parentheses.
                         b=focused_window(q,rewrite_search_window(q,peers,False),peers,ink,keep_rewrite_margin=True)
@@ -404,17 +419,18 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     crop['tag']=('绿色框标出本题目标区 ID ' if mode=='arbiter' else
                                  '已去掉印刷符号的本题手写图 ID ' if cropped_ink else '此题裁剪图 ID ')+q['id']
                     images.append(crop)
-                if guided and physical and review_modes is None and not strict:
+                if guided and (physical or (teacher_choices and config.get('_grading_mode')=='fast')) and review_modes is None and not strict:
                     from core.local_choice import local_choice
                     for q in group:
                         key=q['id']
                         if key not in rects or key in competing or config.get('_local_ocr_unavailable'):continue
-                        try:reading=local_choice(q,peers,ink,send_a,ref,rects[key])
+                        try:reading=local_choice(scoring_question(q),peers,ink,send_a,ref,rects[key])
                         except (RuntimeError,ValueError,ImportError,OSError,cv2.error) as exc:
                             config['_local_ocr_unavailable']=True
                             progress('本地 OCR 暂不可用，继续用模型读图')
                             break
-                        if reading:recognized[key]=reading
+                        if reading and (physical or safe_teacher_ocr(q,reading,ink[key],crop_risks)):
+                            recognized[key]=reading
                     if recognized:progress(f'第{page_no}面：本地 OCR 已读 {len(recognized)} 题，其余按疑点读图')
                 elif review_modes and config.get('_ocr'):
                     from core.cloud_ocr import reread
@@ -453,20 +469,24 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     coord+=' 以下小题的基础书写区可能偏移：'+json.dumps(context_ids,ensure_ascii=False)
                     coord+='。在最后一张整页学生图按印刷题号、题干和邻题核对作答。若只在整页找到，照常转录，answer_bbox填null，勿拿错位小图判空白。'
             if any((review_modes or {}).get(q['id'])=='arbiter' for q in group):
-                coord+=' 仲裁图绿色目标框和 target_box_in_crop 标出本题。只转录和判断绿色目标框内的本题作答，忽略框外邻题笔迹。归属不明则保持 uncertain。'
+                coord+=' 仲裁图绿色框和 target_box_in_crop 标出本题原答题位。若绿框内有划掉或涂改的旧字，默认划掉的不算答案，在绿框紧邻的左、右、上、下寻找属于本题且未划掉的新答案（勿把邻题答案算作本题），并给出新答案的 final_answer_bbox。'
             slot_rule='每个独立表格格子只读该格内的手写，不得包含同一行其他格或印刷原形词。单格空白只影响本格。' if any(q.get('answer_slot') for q in group) else ''
             read_prompt=READ_LITERAL if strict else (engine.INK_READ_PROMPT if physical else engine.READ_PROMPT)
             if not strict and any(has_choice_rubric(q) for q in group):
                 read_prompt+=' 单字母选择题只辨认最终字母，大小写、非标准笔形不算不确定。区分印刷括号与手写 C（写窄时可像左括号）；有手写但无法读清，不要判空。无法区分字母或有多个未划去的选项才标 uncertain；不要把印刷选项抄进去。'
             revision_rules=READ_REVISIONS+(CHOICE_REVISION_RULE if not strict else '')
             prompt=read_prompt+'\n最高优先级坐标规则：'+coord+slot_rule+'\n'+revision_rules+'\n只返回这些ID，每题恰好一次：'+json.dumps(descs,ensure_ascii=False)
-            if choice_only and not strict and not review_modes:
+            compact_group=(teacher_choices and config.get('_grading_mode')=='fast' and crop_mode and descs and not slot_rule
+                           and all(has_choice_rubric(scoring_question(q)) and reliable_question(q) and not q.get('auto_layout_note')
+                                   and not q.get('native_multi_review') and q['id'] not in competing
+                                   and q['id'] not in crop_risks for q in group))
+            if (choice_only or compact_group) and not strict and not review_modes:
                 targets=[{'id':d['id'],'slot':d.get('target_box_in_crop')} for d in descs]
                 prompt=('逐图独立读最终手写选项。slot 是本题框在小图的位置。要看框外改写；'
                         '印刷括号不是字母，不能把邻行笔迹当本题。两个未明确划掉的选项标 uncertain=true。'
                         '输出 JSON 对象 items，每题含 id,transcription,uncertain,is_blank,answer_bbox。'
                         'answer_bbox 是最终字母紧框在本图的归一坐标，无法定位填 null。'
-                        +revision_rules+' 图序与题号：'+json.dumps(targets,ensure_ascii=False))
+                        +revision_rules+' 图序与题号：'+json.dumps(targets,ensure_ascii=False,separators=(',',':')))
             if config.get('_recover_initial_read'):
                 prompt+='\n独立补读：逐图确认本题实际笔迹，只返回自己辨认出的内容，不参考此前结果。'
             if review_modes is not None:
@@ -482,22 +502,23 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     found,failed=[],set(readable)
                 request_failures.update(failed)
                 recognized.update((t['id'],t) for t in found)
-                if config.get('rewrite_second_look') and physical and crop_mode:
+                auto_rewrite_look=bool(config['rewrite_second_look']) if 'rewrite_second_look' in config else (guided and review_modes is None)
+                if auto_rewrite_look and (physical or ref is not None) and crop_mode:
                     second_images=[];second_descs=[];second_rects={}
                     focused=set()
                     for q in group:
                         key=q['id'];first=recognized.get(key);e=ink.get(key,{})
                         if first is None:continue
                         ordinary=not revision_state(first)
-                        glyph=has_choice_rubric(q) and ordinary and not single_letter(first.get('transcription'))
-                        wrong_row=ordinary and strict and neighbor_owns(to_page(first.get('answer_bbox'),rects[key]),q,peers,ink)
+                        glyph=physical and has_choice_rubric(q) and ordinary and not single_letter(first.get('transcription'))
+                        wrong_row=physical and ordinary and strict and neighbor_owns(to_page(first.get('answer_bbox'),rects[key]),q,peers,ink)
                         if not (glyph or wrong_row or (key not in rewrite_ids and should_recheck(first,q,e,peers,rects[key],a,ref))):continue
                         if glyph or wrong_row:
                             base=q.get('choice_slot_box') or q.get('write_box')
                             window=focused_window(q,spelling_window(q,{'ink_state':'ink','ink_bbox':e.get('ink_bbox')})
                                                   if wrong_row else rects[key],peers,ink)
                             if not valid_box(window):window=base
-                        else:window=rewrite_search_window(q,peers,strict)
+                        else:window=rewrite_search_window(q,peers,strict,wide=True)
                         if review_modes is not None:
                             window=extend_review_crop(window,q,(review_floor or {}).get(key),competing.get(key))
                         if not valid_box(window):continue
@@ -529,7 +550,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                             kind,box=checked_revision(found,q,peers,second_rects[key],a,ref,ink.get(key,{}).get('ink_bbox'))
                             belongs=not neighbor_owns(box,q,peers,ink)
                             own=to_page(found.get('answer_bbox'),second_rects[key])
-                            line_ok=key in focused and not kind and bool((found.get('transcription') or '').strip()) and not neighbor_owns(own,q,peers,ink)
+                            line_ok=(key in focused or revision_state(first)=='cancelled') and not kind and bool((found.get('transcription') or '').strip()) and not neighbor_owns(own,q,peers,ink)
                             if (box and belongs) or line_ok or kind=='in_place' or (kind=='ambiguous' and (first.get('is_blank') or revision_state(first)=='cancelled')):
                                 recognized[key]=found;rects[key]=second_rects[key];ink_only_ids.discard(key)
                             elif revision_state(first)=='cancelled' and kind!='cancelled':
@@ -623,7 +644,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                              local_blank_confirmed=True)
                 if strict:
                     if t.get('is_blank') and not t.get('local_blank_confirmed') and (
-                            valid_box(ink.get(q['id'],{}).get('ink_bbox')) or q.get('auto_layout_note')):
+                            valid_box(ink.get(q['id'],{}).get('ink_bbox')) or (q.get('auto_layout_note') and not reliable_question(q))):
                         t.update(is_blank=False,uncertain=True,note='有笔迹或位置不明确，无法确认留空')
                     if (t.get('transcription') or '').strip():t['is_blank']=False
                     byid[q['id']]=spelling_verdict(q,t,spelling[q['id']],q['id'] in isolated_ids)
@@ -631,10 +652,13 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                             physical and e.get('ink_state')!='ink'):
                         t['uncertain']=False
                     continue
-                if physical and t.get('is_blank') and (projected or ink.get(q['id'],{}).get('ink_state')=='no_ink'):
+                if (physical or template.get('student_consensus')) and t.get('is_blank') and (projected or ink.get(q['id'],{}).get('ink_state')=='no_ink'):
                     byid[q['id']]={'id':q['id'],'verdict':'incorrect','reason':'在对齐后的学生原卷未识别到作答' if projected else '空白卷差分与转录均未发现作答'}
                     continue
-                local=choice_verdict(q,t)
+                score_q=scoring_question(q) if guided else q
+                if score_q is not q and (kind or t.get('uncertain') or q['id'] in competing or q['id'] in crop_risks):
+                    score_q=q
+                local=choice_verdict(score_q,t)
                 if local and local['verdict']!='needs_review':t.update(uncertain=False,is_blank=False)
                 if local is None:local=literal_verdict(q,t)
                 if local is not None:byid[q['id']]=local
@@ -707,7 +731,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     r['geometry_review']=t.get('geometry_uncertain') is not False or (not r['is_blank'] and r['answer_bbox'] is None)
                     r['mapping_note']='在已对齐到模板的学生整页图上识别'
                 if q.get('native_multi_review') or (q.get('auto_layout_note') and (
-                        not physical or r['geometry_review'] or not reliable_question(q))):
+                        r['geometry_review'] or not reliable_question(q))):
                     r['geometry_review']=True
                     r['mapping_note']=(r.get('mapping_note','')+'；'+q.get('auto_layout_note','印刷稿有多个作答位，需核对')).strip('；')
                 if physical and not q.get('native_multi_review') and not revision_state(t) and r['verdict'] in DECIDED:
@@ -740,13 +764,13 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     r.update(answer_bbox=None,ink_bbox=None,ink_state='no_ink',geometry_review=False,
                              print_number_bbox=q.get('number_bbox') or q.get('write_box'))
                 slot=q.get('write_box') if q.get('answer_slot') else None
+                if r['is_blank'] and not q.get('answer_slot') and (
+                        physical or (reliable_question(q) and not q.get('auto_layout_note') and not q.get('native_multi_review'))):
+                    r['print_number_bbox']=q.get('number_bbox') or q.get('write_box')
                 if frame is not None:
                     r['answer_bbox']=physical_box(r['answer_bbox'],frame)
-                    r['print_number_bbox']=physical_box(q.get('number_bbox') or r.get('template_number_bbox'),frame)
+                    r['print_number_bbox']=physical_box(q.get('number_bbox') or r.get('print_number_bbox') or r.get('template_number_bbox'),frame)
                     slot=physical_box(slot,frame)
-                if physical:
-                    if r['is_blank'] and not q.get('answer_slot'):
-                        r['print_number_bbox']=q.get('number_bbox') or q.get('write_box')
                 if q.get('answer_slot'):
                     r['answer_slot']=q['answer_slot']
                     r['slot_box']=slot

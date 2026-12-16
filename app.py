@@ -26,19 +26,19 @@ from core.grading_modes import MODE_LABELS, MODE_HELP, FLASH_URL, RELAY_URL, OFF
 ROOT=Path(__file__).resolve().parent
 class App(Workflow):
  def __init__(self,root):
-  self.root=root;root.title('纸羽 · GradeDesk 2.0 Alpha 3')
+  self.root=root;root.title('纸羽 · GradeDesk 2.0 Beta 1')
   dpi=root.winfo_fpixels('1i')
   width=min(theme.dpi_pixels(1380,dpi),root.winfo_screenwidth()-36)
   height=min(theme.dpi_pixels(900,dpi),root.winfo_screenheight()-82)
   root.geometry(f'{width}x{height}');root.minsize(min(width,1080),min(height,610))
-  install_check_style(root)
   theme.install_theme(root)
+  install_check_style(root)
   self.project=new_project()
   self.class_register=ClassRegister(register_path())
   self.local_preferences=LocalPreferences(self.class_register.path.with_name('local_preferences.json'))
   self.autosave_path=self.class_register.path.with_name('autosave.gradedesk.json')
   self.workspace_folder=self.class_register.path.with_name('作业')
-  self.path=None;self.busy=False;self.scan_busy=False;self.answer_task=False;self.events=queue.Queue();self.current_run=None
+  self.path=None;self.busy=False;self.scan_busy=False;self.answer_task=False;self.grading_task=False;self.events=queue.Queue();self.current_run=None
   self.scan_progress=tk.StringVar(value='扫描与导入就绪')
   self.review_run_indices=[]
   self.connections={};self.keys={};self.provider=tk.StringVar(value=list(PROVIDERS)[0]);self.url=tk.StringVar(value=PROVIDERS[self.provider.get()][0]);self.model=tk.StringVar(value=PROVIDERS[self.provider.get()][1]);self.key=tk.StringVar()
@@ -62,6 +62,7 @@ class App(Workflow):
   except ValueError as exc:self.status.set(str(exc))
   from core.equipment import preferences
   self.equipment=preferences(self.local_preferences)
+  self.mark_options=self.local_preferences.marks()
   self.shell=AppShell(self,ROOT/'assets')
   self.tabs=self.shell.tabs
   for name in ('provider','url','model','key','mode_flash_key','mode_relay_url','mode_relay_key','mode_connection',
@@ -90,12 +91,17 @@ class App(Workflow):
    return
   self.status.set('已保存本机模型连接，新项目将沿用。')
   window.destroy()
+ def mark_settings(self):
+  if self.locked():return
+  from core.mark_settings import show
+  show(self)
  def maintenance_actions(self):
   return [
    ('新建项目',self.new),('批改连接…',self.grading_connection_settings),('建卷与高级模型…',self.model_settings),
    ('模型对照、调用记录与诊断…',self.show_comparison),
    ('测试当前批改方式…',lambda:self.test_model_pair(guided=True)),('测试手动模型组合…',self.test_model_pair),
    ('设备与纸张…',self.equipment_dialog),('扫描设备与 NAPS2…',self.device_setup),('打印连接…',self.printer_setup),
+   ('批改符号…',self.mark_settings),
    ('设备连接帮助与 AI 适配…',lambda:device_help(self.root)),
    ('题框维护…',self.template_editor),('套印位置维护…',self.print_reframe_dialog),
    ('可选卷面遮罩…',self.privacy_settings),('使用说明',self.help)]
@@ -189,8 +195,8 @@ class App(Workflow):
   finish=lambda:self.finish_model_settings(win)
   win.protocol('WM_DELETE_WINDOW',finish)
   ttk.Button(win,text='保存到本机',command=finish).pack(anchor='e',padx=10,pady=8)
- def locked(self,*,batch_scan=False):
-  if self.scan_busy or (self.busy and not (batch_scan and self.answer_task)):
+ def locked(self,*,batch_scan=False,allow_grading=False):
+  if self.scan_busy or (self.busy and not (batch_scan and self.answer_task) and not (allow_grading and getattr(self,'grading_task',False))):
    messagebox.showinfo('正在处理','请等待当前操作完成。');return True
   return False
  def connection_fields(self):
@@ -323,12 +329,18 @@ class App(Workflow):
     got=str(parse_json(raw,r).get('digits'))
    if got!=digits:raise ValueError('这次没有正确读图，请核对接口地址、模型和图像识别能力。')
   self.worker(job,lambda _:messagebox.showinfo('读图测试成功','模型成功读出了测试图片中的数字。'))
- def worker(self,fn,done,failed=None,*,on_error=None,answer_task=False):
+ def worker(self,fn,done,failed=None,*,on_error=None,answer_task=False,grading_task=False):
+  from core.scan_control import ScanStopped
   if self.locked():return
-  self.task_started=time.monotonic();self.task_phase='正在准备任务';self.busy=True;self.answer_task=answer_task
-  self.progress_bar.pack(anchor='e');self.progress_bar.start(15);self.heartbeat();self.status.set('正在生成答案，可以同时导入学生卷。' if answer_task else '处理中，请勿关闭窗口。')
+  self.task_started=time.monotonic();self.task_phase='正在准备任务';self.busy=True;self.answer_task=answer_task;self.grading_task=grading_task
+  self.progress_bar.pack(anchor='e');self.progress_bar.start(15);self.heartbeat()
+  hint=('正在生成答案，可以同时导入学生卷。' if answer_task else
+        '正在后台批改，可同时核对名单或到第 4 步核对已批完的疑点。' if grading_task else
+        '处理中，请勿关闭窗口。')
+  self.status.set(hint)
   def run():
    try:self.events.put(('done',done,fn()))
+   except ScanStopped as e:self.events.put(('error',str(e),failed,lambda msg:self.status.set(msg)))
    except Exception as e:self.events.put(('error',str(e),failed,on_error))
   threading.Thread(target=run,daemon=True).start()
  def scan_worker(self,fn,done):
@@ -343,7 +355,16 @@ class App(Workflow):
   try:
    while True:
     ev=self.events.get_nowait()
-    if ev[0]=='scan_progress':self.scan_progress.set(ev[1])
+    if ev[0]=='feed_begin':
+     from core.scan_control import show_stop
+     self.feed_cancel=ev[1]
+     self.feed_dismiss=show_stop(self,ev[1])
+    elif ev[0]=='feed_end':
+     if getattr(self,'feed_cancel',None) is ev[1]:
+      self.feed_cancel=None
+      self.feed_dismiss()
+      self.feed_dismiss=None
+    elif ev[0]=='scan_progress':self.scan_progress.set(ev[1])
     elif ev[0] in ('scan_done','scan_error'):
      self.scan_busy=False
      try:
@@ -376,7 +397,23 @@ class App(Workflow):
     elif ev[0]=='failed_submission':self.project['submissions'][ev[1]]['last_error']=ev[2]
     elif ev[0]=='partial_run':
      self.project['runs'].append(ev[1])
-     if not ev[1].get('comparison_only'):self.project['submissions'][ev[1]['submission']].pop('last_error',None)
+     if not ev[1].get('comparison_only'):
+      self.project['submissions'][ev[1]['submission']].pop('last_error',None)
+      # Update Step 4 run selector live so the teacher can review completed sheets during grading.
+      if hasattr(self,'runbox') and hasattr(self,'reviewpane'):
+       active_run=self.reviewpane.run
+       vals=[];self.review_run_indices=[]
+       for j,r in enumerate(self.project['runs']):
+        if r.get('comparison_only'):continue
+        s=self.project['submissions'][r['submission']]
+        vals.append(f"#{j+1} {s.get('name','')} ({r.get('model','')})")
+        self.review_run_indices.append(j)
+       self.runbox['values']=vals
+       if active_run is None and self.review_run_indices:
+        self.select_run_index(self.review_run_indices[-1]);self.refresh_results()
+       elif active_run is not None:
+        idx=next((k for k,j in enumerate(self.review_run_indices) if self.project['runs'][j] is active_run),None)
+        if idx is not None:self.runbox.current(idx)
      try:self.checkpoint()
      except Exception as e:self.cancel_batch=True;messagebox.showerror('自动保存失败',str(e)+'；当前份结束后停止，请手动保存')
     elif ev[0]=='updated_run':
@@ -384,14 +421,14 @@ class App(Workflow):
      try:self.checkpoint()
      except Exception as e:self.cancel_batch=True;messagebox.showerror('自动保存失败',str(e)+'；当前份结束后停止，请手动保存')
     elif ev[0]=='error':
-     self.finish_progress('任务未完成：'+ev[1]);self.busy=False;self.answer_task=False;self.status.set(ev[1])
+     self.finish_progress('任务未完成：'+ev[1]);self.busy=False;self.answer_task=False;self.grading_task=False;self.status.set(ev[1])
      if len(ev)>3 and ev[3]:ev[3](ev[1])
      else:messagebox.showerror('操作未完成',ev[1])
      if len(ev)>2 and ev[2]:ev[2]()
      try:self.checkpoint()
      except Exception as e:messagebox.showerror('保存诊断失败',str(e)+'；请手动保存项目')
     else:
-     self.busy=False;self.answer_task=False;self.finish_progress('任务结束，请查看结果')
+     self.busy=False;self.answer_task=False;self.grading_task=False;self.finish_progress('任务结束，请查看结果')
      try:
       ev[1](ev[2])
       if not self.busy:self.status.set('完成。请检查结果并保存项目。')
@@ -422,21 +459,23 @@ class App(Workflow):
  def setup_tab(self):
   f=ttk.Frame(self.tabs,padding=(22,16));self.tabs.add(f,text='1 导入试题')
   ttk.Label(f,text='导入试题',style='Title.TLabel').pack(anchor='w')
-  ttk.Label(f,text='教师手写答案卷放在第一张，学生卷依次放在下面。双面练习整叠只进纸一次。',style='Muted.TLabel').pack(anchor='w',pady=(4,12))
+  ttk.Label(f,text='选择答案来源后，扫描或导入学生卷。双面作业按正面、背面排列。',style='Muted.TLabel').pack(anchor='w',pady=(4,12))
   self.teacher_answers=tk.BooleanVar(value=False)
+  self.vision_layout=tk.BooleanVar(value=True)
   card=ttk.Frame(f,style='Card.TFrame',padding=14);card.pack(fill='both',expand=True)
   bar=ttk.Frame(card,style='Card.TFrame',borderwidth=0);bar.pack(fill='x')
   self.material_count=tk.StringVar()
   ttk.Label(bar,textvariable=self.material_count,style='CardTitle.TLabel').pack(side='left')
   ttk.Button(bar,text='查看选中页',command=self.view_blank).pack(side='right')
   ttk.Button(bar,text='添加参考材料',command=lambda:self.import_files('context')).pack(side='right',padx=6)
-  self.source_button=ttk.Button(bar,text='其他导入方式',command=self.choose_template_source)
+  self.source_button=ttk.Button(bar,text='单独导入试题',command=self.choose_template_source)
   self.source_button.pack(side='right')
-  self.stack_button=ttk.Button(bar,text='整叠扫描 · 教师卷在上',style='Primary.TButton',command=self.teacher_stack_dialog)
+  self.stack_button=ttk.Button(bar,text='扫描或导入作业',style='Primary.TButton',command=self.teacher_stack_dialog)
   self.stack_button.pack(side='right',padx=6)
   self.blank_list=tk.Listbox(card,height=5,bg=theme.PANEL,fg=theme.TEXT,relief='flat',highlightthickness=0)
   self.blank_list.pack(fill='both',expand=True,pady=(8,0));self.blank_list.bind('<Double-1>',lambda e:self.view_blank())
   footer=ttk.Frame(f);footer.pack(side='bottom',fill='x',pady=(12,0))
+  self.repair_teacher=ttk.Button(footer,text='处理教师卷尺寸',command=self.resolve_teacher_size)
   self.analyze_button=ttk.Button(footer,text='识别题目并生成答案 →',style='Primary.TButton',command=self.analyze)
   self.analyze_button.pack(side='right')
   advanced=ttk.Frame(f,padding=(0,8))
@@ -447,6 +486,7 @@ class App(Workflow):
     advanced.pack(fill='x',before=footer);toggle.configure(text='高级选项 ▴')
   toggle=ttk.Button(footer,text='高级选项 ▾',command=toggle_advanced);toggle.pack(side='left')
   ttk.Checkbutton(advanced,text='此卷为教师填写的答案卷，只提取现有答案',variable=self.teacher_answers).pack(anchor='w')
+  ttk.Checkbutton(advanced,text='百炼 Qwen4-Max 分面定位，Flash 核对分歧（另计费）',variable=self.vision_layout).pack(anchor='w')
   ttk.Label(advanced,text='识别要求（可选）').pack(anchor='w',pady=(8,2))
   self.instructions=tk.Text(advanced,height=3,wrap='word');self.instructions.pack(fill='x')
   self.instructions.insert('1.0','自动识别题型。区分各份练习。资料不足必须提示。不要利用教师已有批改作为标准答案。')
@@ -454,6 +494,8 @@ class App(Workflow):
   self.notes=tk.Text(advanced,height=4,wrap='word');self.notes.pack(fill='x')
   self.teacher_answers.trace_add('write',self.template_source_changed)
  def template_source_changed(self,*_):
+  if self.teacher_answers.get() and self.project.get('blank') and self.project['blank'][0].get('answer_mode'):
+   self.teacher_answers.set(False)
   self.project['teacher_answer_source']=self.teacher_answers.get()
   self.update_setup_actions()
  def update_setup_actions(self):
@@ -462,6 +504,8 @@ class App(Workflow):
   from core.equipment import update_actions
   update_actions(self)
   self.stack_button.configure(state='disabled' if pages or self.project['submissions'] else 'normal')
+  if self.project['blank'] and self.project['blank'][0].get('answer_mode')=='electronic':
+   self.analyze_button.configure(state='normal',text='识别题目并匹配电子答案 →');return
   self.analyze_button.configure(state='normal' if pages else 'disabled',
    text='识别题目并提取教师答案 →' if self.teacher_answers.get() else '识别题目并生成答案 →')
  def choose_template_source(self):
@@ -475,16 +519,17 @@ class App(Workflow):
    ('已扫描的纸质空白试卷',lambda:self.import_files('blank',physical=True)),
    ('电子 PDF 和纸质空白卷，用于套印对齐',self.import_reference_pair),
    ('电子 PDF 和学生原卷，没有空白卷',lambda:self.import_reference_pair(student_reference=True)),
-   ('教师已填答案的试卷文件',lambda:self.import_files('blank',teacher_reference=True)),
-   ('导入整叠单面 PDF，第一页是教师答案卷',self.import_teacher_stack),
-   ('扫描整叠单面试卷，第一张是教师答案卷',lambda:self.import_teacher_stack(scan=True))]
+   ('教师答案卷文件',lambda:self.import_files('blank',teacher_reference=True))]
   if len(self.project['blank'])==1 and not self.project['questions']:
    options.append(('给当前模板追加扫描背面',self.append_template_back))
   from core.equipment import can_scan
   if not can_scan(self.equipment):options=[item for item in options if '现场扫描' not in item[0] and not item[0].startswith(('扫描整叠','给当前模板追加扫描'))]
   choice=tk.IntVar(value=0)
+  more=ttk.Frame(body)
   for index,(label,_) in enumerate(options):
-   ttk.Radiobutton(body,text=label,variable=choice,value=index).pack(anchor='w',pady=4)
+   parent=more if '对齐' in label or '没有空白卷' in label or '已扫描' in label else body
+   ttk.Radiobutton(parent,text=label,variable=choice,value=index).pack(anchor='w',pady=4)
+  ttk.Button(body,text='高级 · 纸质与电子卷配准',command=lambda:more.pack(fill='x',before=bar)).pack(fill='x')
   def proceed():
    command=options[choice.get()][1]
    dialog.destroy()
@@ -530,7 +575,11 @@ class App(Workflow):
   if self.locked():return
   dialog=tk.Toplevel(self.root);dialog.title('整叠作业');dialog.transient(self.root)
   body=ttk.Frame(dialog,padding=18);body.pack()
-  ttk.Label(body,text='第一张教师卷，其余为同一份练习的学生卷。').pack(anchor='w')
+  mode=tk.StringVar(dialog,value='teacher')
+  ttk.Label(body,text='答案从哪里来？',style='Title.TLabel').pack(anchor='w')
+  for key,label in [('teacher','教师手写答案卷放第一张'),('electronic','上传电子参考答案 · 只扫学生卷'),('ai','没有答案 · 只扫学生卷，由 AI 解题')]:
+   ttk.Radiobutton(body,text=label,variable=mode,value=key).pack(anchor='w',pady=2)
+  ttk.Label(body,text='电子答案支持 PDF 和图片，选择导入方式后先选答案文件。',style='Muted.TLabel').pack(anchor='w',pady=4)
   ttk.Label(body,text='双面时按正、背顺序读取，请保留空白背面。').pack(anchor='w',pady=(0,10))
   if self.project.get('workspace_class_id') and self.settings().get('roster_auto',True) and self.settings().get('roster_online',True):
    ttk.Label(body,text='当前班级启用了联网卷头识别。首次试用建议回首页选择「不选班级」。',
@@ -538,42 +587,66 @@ class App(Workflow):
   duplex=tk.BooleanVar(dialog,value=False)
   for text,value in [('单面作业',False),('双面作业 · 每张按正面、背面排列',True)]:
    ttk.Radiobutton(body,text=text,variable=duplex,value=value).pack(anchor='w')
-  from core.equipment import PAPERS,paper_label,paper_mm,input_actions
-  paper=tk.StringVar(dialog,value=paper_label(self.paper_size()))
-  ttk.Label(body,text='纸型或自定义宽×高（毫米）').pack(anchor='w')
-  ttk.Combobox(body,textvariable=paper,values=list(PAPERS)).pack(anchor='w',pady=8)
+  from core.equipment import paper_picker,input_actions
+  ttk.Label(body,text='本次纸型').pack(anchor='w')
+  paper=ttk.Frame(body);paper.pack(fill='x',pady=4)
+  read_size=paper_picker(paper,self.paper_size())
+  early=tk.BooleanVar(dialog,value=True)
+  ttk.Checkbutton(body,text='Qwen4-Max 精确题框 · 使用百炼 Key，另计费',variable=self.vision_layout).pack(anchor='w')
+  ttk.Checkbutton(body,text='边扫边生成答案（联网计费，自动遮挡学生卷头）',variable=early).pack(anchor='w')
+  ttk.Label(body,text='教师卷与电子答案请先脱敏。识别不清时仍需检查卷头。',style='Muted.TLabel').pack(anchor='w')
+  line=ttk.Frame(body);line.pack(fill='x')
+  ttk.Label(line,text='预计学生卷张数（可不填）').pack(side='left')
+  expected=ttk.Entry(line,width=6);expected.pack(side='left')
   def start(scan):
    two=duplex.get()
-   try:size=paper_mm(paper.get())
+   try:size=read_size()
    except ValueError as exc:messagebox.showerror('纸型',str(exc),parent=dialog);return
+   source=mode.get()
+   refs=[]
+   if source=='electronic':
+    paths=filedialog.askopenfilenames(parent=dialog,title='选择电子参考答案',filetypes=[('答案 PDF 或图片','*.pdf *.png *.jpg *.jpeg')])
+    if not paths:return
+    try:
+     for path in paths:refs.extend(dict(p,answer_key=True) for p in load_pages(path))
+     if not 1<=len(refs)<=12:raise ValueError('请选取 1 至 12 页参考答案。')
+    except Exception as exc:messagebox.showerror('无法读取答案',str(exc),parent=dialog);return
+   total=expected.get().strip()
+   if total and not total.isdecimal():messagebox.showinfo('张数','请填写数字',parent=dialog);return
+   auto=early.get()
    dialog.destroy()
-   self.import_teacher_stack(scan=scan,duplex=two,stack_paper=size,guided=True)
+   self.import_teacher_stack(scan=scan,duplex=two,stack_paper=size,guided=True,source=source,refs=refs,auto=auto,expected=int(total or 0))
   for i,(title,source) in enumerate(input_actions(self.equipment)):
    ttk.Button(body,text=title,style='TButton' if i else 'Primary.TButton',command=lambda kind=source:start(kind)).pack(fill='x',pady=3)
   ttk.Button(body,text='设备连不上？查看替代办法',command=lambda:device_help(dialog)).pack(fill='x',pady=(6,0))
   dialog.grab_set()
 
- def import_teacher_stack(self,*,scan=False,duplex=False,stack_paper=None,guided=False):
+ def import_teacher_stack(self,*,scan=False,duplex=False,stack_paper=None,guided=False,source='teacher',refs=None,auto=False,expected=0):
   if self.locked():return
   if self.project['blank'] or self.project['submissions']:
    messagebox.showinfo('先开始新作业','已有试题或学生卷。请回「作业首页」开始新作业。');return
   from core.hanvon_stack import split_stack,read_stack_pdf
   from core.duplex_order import check_stack_order
+  prefetch=[]
   def checked(stack):
-   if not duplex:return stack
-   return check_stack_order(stack,lambda msg:self.events.put(('progress',msg)))
+   from core.answer_sources import student_stack
+   progress=lambda msg:self.events.put(('progress',msg))
+   if duplex:stack=check_stack_order(stack,progress)
+   return stack if source=='teacher' else student_stack(stack,duplex,source,progress)
   import uuid
   def done(pages):
    teachers,rows=split_stack(pages,duplex)
+   from core.scan_size import check_feed
+   suspects=check_feed(rows)
    for row in rows:
     if row['pages'][0].get('duplex_swapped'):
      row['name']+='（已纠正正反面）'
    if stack_paper:
-    if not scan and any(p.get('pdf_mm') and max(abs(a-b) for a,b in zip(p['pdf_mm'],stack_paper))>4 for p in pages):
-     raise ValueError('PDF 页面尺寸与所选纸型不符，请核对原纸和导出尺寸。')
     self.paper.set(','.join(map(str,stack_paper)))
    self.project['blank']=teachers
-   self.teacher_answers.set(True)
+   self.teacher_answers.set(source=='teacher')
+   self.project['teacher_answer_source']=source=='teacher'
+   if refs:self.project['context'].extend(refs)
    bid=uuid.uuid4().hex
    label='整叠双面' if duplex else '整叠单面'
    for row in rows:row.update(batch_id=bid,name=label+' / '+row['name'],paper_confirmed=True)
@@ -585,9 +658,19 @@ class App(Workflow):
    self.project['submissions'].extend(rows)
    self.project.setdefault('batches',[]).append(batch)
    self.invalidate();self.refresh();self.checkpoint()
-   self.status.set(f'已导入教师答案卷和 {len(rows)} 张学生卷。请先提取教师答案。')
+   from core.scan_size import scan_problem,scan_summary
+   sizes=scan_summary(pages,self.paper_size()) if pages[0].get('scan_mm') else ''
+   self.status.set(f'已导入 {len(rows)} 张学生卷。'+sizes)
+   if suspects or expected and expected!=len(rows):
+    warning=('预计 '+str(expected)+' 张，' if expected else '')+f'收到 {len(rows)} 张学生卷。'
+    if suspects:warning+='疑似粘纸编号 '+ '、'.join(suspects)+'。请在第 3 步选中后点「只补扫选中一张」，可拆成两张。'
+    messagebox.showwarning('请核对进纸数量',warning,parent=self.root)
+   if scan_problem(teachers,teacher=True):
+    self.resolve_teacher_size()
+    return
    if guided:
-    self.analyze()
+    if prefetch:self.analyze(prefetch[0])
+    else:self.analyze()
   if scan=='mobile':
    from core.mobile import receive
    from core.equipment import read_photos
@@ -596,30 +679,62 @@ class App(Workflow):
      try:return checked(read_photos(files,stack_paper))
      finally:folder.cleanup()
     self.worker(job,done)
-   receive(self,duplex,uploaded)
+   receive(self,duplex,uploaded,teacher=source=='teacher')
    return
   if scan=='photos':
-   files=filedialog.askopenfilenames(parent=self.root,title='按文件名排序，教师卷请排在最前',filetypes=[('照片','*.jpg *.jpeg *.png')])
+   files=filedialog.askopenfilenames(parent=self.root,title='按文件名排序，教师卷请排在最前' if source=='teacher' else '选择学生卷，按文件名排序',filetypes=[('照片','*.jpg *.jpeg *.png')])
    if not files:return
    from core.equipment import photo_order,read_photos
    files=photo_order(files)
    teachers='、'.join(Path(f).name for f in files[:2 if duplex else 1])
-   if messagebox.askyesno('核对顺序',f'共 {len(files)} 面，按文件名排序。教师卷为 {teachers}，继续导入？'):
+   if messagebox.askyesno('核对顺序',f'共 {len(files)} 面，按文件名排序。第一份为 {teachers}，继续导入？'):
     self.worker(lambda:checked(read_photos(files,stack_paper)),done)
    return
   if scan and guided:
    settings=self.device_settings()
-   from core.hanvon_webscan import PROFILE
-   if settings.get('scanner_profile')!=PROFILE and (not settings.get('scanner_profile') or not Path(settings.get('scanner_exe','')).is_file()):
+   from core.hanvon_webscan import PROFILE,DRIVER_UI
+   if settings.get('scanner_profile') not in (PROFILE,DRIVER_UI) and (not settings.get('scanner_profile') or not Path(settings.get('scanner_exe','')).is_file()):
     if messagebox.askyesno('还没有连接扫描仪','要设置直连吗？选择「否」可返回导入厂商扫描的 PDF 或图片。'):
      self.device_setup()
     else:self.teacher_stack_dialog()
     return
-   self.worker(lambda:checked(self.scan_pages(settings,stack_paper,duplex=duplex)),done,on_error=lambda err:device_help(self.root,err))
+   from core.early_scan import EarlyScan
+   from core.answer_sources import instructions
+   from core.answers import generate_answers
+   progress=lambda msg:self.events.put(('progress',msg))
+   config=self.config() if auto else None
+   prompt=ANSWER_PROMPT+'\n教师要求：'+self.instructions.get('1.0','end').strip()+instructions(source)
+   if source=='teacher':prompt+='\n逐题忠实提取教师填写的答案，禁止自行替换。空白或不清时留空并标 needs_context=true。旁注限定范围写入评分规则。'
+   layout_key=self.layout_key(config) if config else None
+   def generate(inputs,n):
+    from core.vision_layout import generate as read
+    return read(config,layout_key,prompt,inputs,n,self.record,progress)
+   def scan_and_read():
+    early=EarlyScan(source,duplex,refs or [],progress,generate if auto and not self.project['context'] else None)
+    try:
+     stack=self.scan_pages(dict(settings,_notify_pages=early.notify),stack_paper,duplex=duplex)
+     early.notify(stack)
+     ordered=check_stack_order(stack,progress) if duplex else stack
+     templates,answers=early.finish(stack)
+     if templates is None:return checked(stack)
+     if answers is not None:prefetch.append(answers)
+     return templates+ordered[early.faces:] if source=='teacher' else templates+ordered
+    finally:
+     early.cancelled=True
+     early.pool.shutdown(wait=False,cancel_futures=True)
+   self.worker(scan_and_read,done,on_error=lambda err:device_help(self.root,err))
    return
   if scan:self.acquire(done,True);return
   path=filedialog.askopenfilename(parent=self.root,filetypes=[('整叠 PDF','*.pdf')])
-  if path:self.worker(lambda:checked(read_stack_pdf(path,duplex,lambda msg:self.events.put(('progress',msg)))),done)
+  if path:
+   def load_stack():
+    from core.scan_size import measurement
+    pages=read_stack_pdf(path,duplex,lambda msg:self.events.put(('progress',msg)))
+    if stack_paper:
+     for page in pages:
+      page.update(measurement([round(n*300/25.4) for n in page['pdf_mm']],stack_paper))
+    return checked(pages)
+   self.worker(load_stack,done)
 
  def import_files(self,kind,physical=False,teacher_reference=False):
   if self.locked():return
@@ -652,25 +767,44 @@ class App(Workflow):
   source=answer_source_pages(pages)
   for i,page in enumerate(source,1):page['tag']=f'空白卷第{i}页'
   for i,page in enumerate(copy.deepcopy(self.project['context']),1):
-   page['tag']=f'补充资料{i}（不是题目）';source.append(page)
+   page['tag']=f'电子参考答案{i}（仅供匹配）' if page.get('answer_key') else f'补充资料{i}（不是题目）'
+   source.append(page)
   return source
- def analyze(self):
+ def layout_key(self,config):
+  from core.vision_layout import ENDPOINT
+  if not self.vision_layout.get():return None
+  key=self.mode_flash_key.get().strip()
+  if not key and config.get('url','').rstrip('/').removesuffix('/chat/completions')==ENDPOINT:
+   key=config.get('key')
+  return key
+ def analyze(self,prefetched=None):
   if self.locked():return
+  from core.scan_size import scan_problem
+  if scan_problem(self.project['blank'],teacher=True):self.resolve_teacher_size();return
   if not self.project['blank']:messagebox.showinfo('导入空白卷','请先导入空白卷。');return
-  if not messagebox.askyesno('发送到模型','请确认试题及补充资料中已去除学生姓名、学号和其他个人信息。将按页生成答案，可能计费。确认发送？'):return
+  mode=self.project['blank'][0].get('answer_mode')
+  if not prefetched and not mode and not messagebox.askyesno('发送到模型','请确认试题及补充资料中已去除学生姓名、学号和其他个人信息。将按页生成答案，可能计费。确认发送？'):return
   from core.reference_pair import STUDENT_REFERENCE,map_answer_geometry
   from core.teacher_layout import aligned_samples, detects_coloured_answers
   c=self.config();p=copy.deepcopy(self.project['blank']);n=len(p);teacher=self.teacher_answers.get()
-  if any(x.get('reference_kind')==STUDENT_REFERENCE for x in p):teacher=False
+  if mode or any(x.get('reference_kind')==STUDENT_REFERENCE for x in p):teacher=False
   elif not teacher:teacher=detects_coloured_answers(p)
   project={**self.project,'blank':p}
   answer_pages=self.answer_pages(p)
   prompt=ANSWER_PROMPT+'\n教师要求：'+self.instructions.get('1.0','end').strip()
+  if mode:
+   from core.answer_sources import preview,instructions
+   if mode=='electronic' and not any(x.get('answer_key') for x in answer_pages):
+    messagebox.showerror('缺少参考答案','请重新导入电子答案。');return
+   if not prefetched and not preview(self.root,answer_pages,n):return
+   prompt+=instructions(mode)
   if teacher:
    prompt+='\n最高优先级任务：这些试题已由教师填写答案。逐题忠实提取教师填写/勾选/连线的答案，严禁自行解题替换。空白或辨认不清则answer为空且needs_context=true，说明原因。rubric记录可执行评分规则，不写“待确认”。若开放题有教师手写的选项范围旁注，列出范围并说明提及其中任一且语义合理即判对，范围外具体物品判错。示例答案不要求逐字一致。'
+  layout_key=self.layout_key(c)
   def job():
-   from core.answers import generate_answers
-   obj=generate_answers(c,prompt,answer_pages,n,self.record,lambda text:self.events.put(('progress',text)))
+   from core.vision_layout import generate,reconcile
+   obj=prefetched or generate(c,layout_key,prompt,answer_pages,n,self.record,lambda text:self.events.put(('progress',text)))
+   work=obj.pop('_vision_work',None)
    from core.auto_layout import auto_layout
    from core.pdf_reference import apply_native_pages
    from core.table_slots import split_comparison_rows
@@ -681,6 +815,9 @@ class App(Workflow):
     obj['questions'],_=split_comparison_rows(obj['questions'],p[:n],progress)
    obj['questions'],obj['layout_report']=auto_layout(obj['questions'],p,progress,
     teacher_answer_source=teacher,teacher_samples=aligned_samples(project) if teacher else None)
+   if work:
+    summary=reconcile(obj['questions'],work,self.record,progress)
+    obj['notes']=(obj.get('notes') or '')+'\n'+summary
    self.events.put(('ocr_cache',[x.get('local_ocr') for x in p[:n]]))
    return obj
   def done(obj):
@@ -716,6 +853,7 @@ class App(Workflow):
                ('追加参考材料',lambda:self.import_files('context')),('只补选中的待处理题',self.supplement_answers)]:
    ttk.Button(b,text=t,command=fn).pack(side='left',padx=(0,6))
   more,_=action_menu(b,'更多题框工具',[
+   ('只用 Qwen4-Max 校对题框（保留答案，付费）',self.recheck_vision),
    ('教师裁定并确认选中题',self.override_answers),('新增漏识别小题',self.add_question),
    ('删除选中题',self.delete_question),('查看模型答案草稿',self.drafts),
    ('当前扫描用作空白试题',self.use_current_clean_scan),('重新校对题框并整页查看（本地）',self.show_layout_overview),
@@ -725,6 +863,7 @@ class App(Workflow):
   from core.curriculum_ui import backfill_dialog, edit_selected_curriculum
   ttk.Button(footer,text='补全课标与知识点标签',command=lambda:backfill_dialog(self)).pack(side='left',padx=(0,6))
   ttk.Button(footer,text='查看 / 调整标签',command=lambda:edit_selected_curriculum(self)).pack(side='left',padx=(0,6))
+  self.trial_button=ttk.Button(footer,text='先试批一份',command=self.trial_first)
   self.answer_confirm=ttk.Button(footer,text='确认全部可用答案',command=self.bulk_answers);self.answer_confirm.pack(side='left')
   self.answer_next=ttk.Button(footer,text='下一步：扫卷批改 →',command=self.grade_confirmed_stack)
   self.answer_next.pack(side='right')
@@ -746,6 +885,10 @@ class App(Workflow):
   if not messagebox.askyesno('仅补选中题',f'会发送题目与补充资料，为选中的 {len(targets)} 道待处理题补答案和评分规则。请确认所有发送页均已去除学生个人信息。此次请求可能计费。继续？'):return
   c=self.config();pages=self.answer_pages(copy.deepcopy(self.project['blank']))
   instructions=self.instructions.get('1.0','end').strip();targets=copy.deepcopy(targets)
+  if mode:=self.project['blank'][0].get('answer_mode'):
+   from core.answer_sources import preview,instructions as source_rules
+   if not preview(self.root,pages,len(self.project['blank'])):return
+   instructions+=source_rules(mode)
   def done(updates):
    resolved=0
    for q in self.project['questions']:
@@ -757,6 +900,36 @@ class App(Workflow):
    self.refresh();self.qtree.selection_set(ids);self.answer_selected();self.checkpoint()
    messagebox.showinfo('补答完成',f'{resolved} 道题已补齐，请核对后确认。{len(targets)-resolved} 道题仍待处理。',parent=self.root.grab_current() or self.root)
   self.worker(lambda:fill_missing_answers(c,pages,targets,self.record,instructions),done,answer_task=True)
+ def recheck_vision(self):
+  if self.locked():return
+  if not self.project['questions'] or not self.project['blank']:
+   messagebox.showinfo('题框定位','请先导入试题并生成题目。');return
+  if self.project['runs']:
+   messagebox.showinfo('保留批改记录','这份作业已有批改结果，不再重排题框。可用新作业测试。');return
+  from core.answer_sources import preview
+  from core.vision_layout import route,_locate,reconcile
+  from core.pdf_reference import layout_previews
+  config=self.config()
+  client=route(config,self.layout_key(config))
+  if not client:
+   messagebox.showinfo('百炼连接','请配置百炼 Key，并在第 1 步高级选项启用 Qwen4-Max。');return
+  templates=self.project['blank']
+  inputs=self.answer_pages(templates)[:len(templates)]
+  if templates[0].get('answer_mode'):
+   if not preview(self.root,inputs,len(inputs)):return
+  elif not messagebox.askyesno('校对题框','将按面发送试题给百炼 Qwen4-Max，分歧交 Flash 核对，可能计费。请确认已去除个人信息。'):return
+  qs=copy.deepcopy(self.project['questions'])
+  progress=lambda text:self.events.put(('progress',text))
+  def job():
+   work=_locate(client,inputs,self.record,progress)
+   return reconcile(qs,(client,work),self.record,progress)
+  def done(summary):
+   if qs!=self.project['questions'] and messagebox.askyesno('校对结果',summary+'\n应用候选框并查看整页？参考答案及人工确认框保持不变。'):
+    self.project['questions']=qs
+    self.invalidate();self.refresh();self.checkpoint()
+   else:self.status.set(summary)
+   self.page_picker(layout_previews(self.project))
+  self.worker(job,done)
  def show_layout_overview(self):
   if self.locked() or not self.project['blank']:return
   from core.pdf_reference import layout_previews
@@ -765,18 +938,32 @@ class App(Workflow):
   qs=copy.deepcopy(self.project['questions']);pages=copy.deepcopy(self.project['blank'])
   project={**self.project,'blank':pages}
   def job():
-   teacher=bool(project.get('teacher_answer_source') or any(map(is_teacher_page,pages)) or detects_coloured_answers(pages))
-   result=auto_layout(qs,pages,lambda msg:self.events.put(('progress',msg)),
+   progress=lambda msg:self.events.put(('progress',msg))
+   rebuilt=False
+   if not project.get('runs') and any(p.get('student_consensus') for p in pages):
+    from core.answer_sources import rebuild_consensus_templates
+    rebuilt=rebuild_consensus_templates(project,progress)
+    if rebuilt:
+     for q in qs:
+      if q.get('layout_confirmed') or q.get('layout_source')=='manual':continue
+      for k in ('layout_source','write_box','bbox','number_bbox','prompt_bbox',
+                'read_region','choice_slot_box','auto_layout_note','anchor','ink_row_y'):
+       q.pop(k,None)
+   teacher=not pages[0].get('answer_mode') and bool(project.get('teacher_answer_source') or any(map(is_teacher_page,pages)) or detects_coloured_answers(pages))
+   result=auto_layout(qs,pages,progress,
                       teacher_answer_source=teacher,teacher_samples=aligned_samples(project) if teacher else None)
-   return (*result,teacher)
+   return (*result,teacher,rebuilt)
   def done(result):
-   out,report,teacher=result
-   changed=out!=self.project['questions'] or any(old.get('teacher_layout')!=new.get('teacher_layout')
+   out,report,teacher,rebuilt=result
+   changed=rebuilt or out!=self.project['questions'] or any(old.get('teacher_layout')!=new.get('teacher_layout')
       for old,new in zip(self.project['blank'],pages))
    if changed:self.project['questions']=out;self.invalidate();self.project['calibrations']={}
    if teacher:self.teacher_answers.set(True)
    for target,page in zip(self.project['blank'],pages):
-    target.update({k:page[k] for k in ('local_ocr','native_fields','teacher_layout','clean_reference','report_teacher_sheet') if k in page})
+    if rebuilt:
+     target.pop('image_ref',None)
+     if 'image' in page:target['image']=page['image']
+    target.update({k:page[k] for k in ('local_ocr','native_fields','teacher_layout','clean_reference','report_teacher_sheet','student_consensus','name') if k in page})
     if teacher:target.pop('paper_reference',None)
    self.project['auto_layout_report']=report;self.refresh();self.checkpoint();self.page_picker(layout_previews(self.project))
   self.worker(job,done)
@@ -847,21 +1034,33 @@ class App(Workflow):
     from core.answers import confirm_rubric
     q['teacher_override_note']=q.get('context_note','');q['needs_context']=False;confirm_rubric(q)
    self.invalidate();self.refresh();self.checkpoint()
- def bulk_answers(self):
+ def trial_first(self):
+  if self.locked():return
+  if not all(q.get('confirmed') for q in self.project['questions']):
+   self.bulk_answers(trial=True)
+  else:self.grade_confirmed_stack(trial=True)
+ def bulk_answers(self,*,trial=False):
   if self.locked():return
   qs=self.project['questions'];eligible=[q for q in qs if not q.get('needs_context') and q.get('answer','').strip() and q.get('rubric','').strip()]
-  if messagebox.askyesno('批量确认答案',f'将确认{len(eligible)}题；跳过{len(qs)-len(eligible)}道缺资料或答案不完整的题。请确认已核对答案和规则。继续？'):
+  scope='确认后只试批第一份未批作业。' if trial else ''
+  if messagebox.askyesno('批量确认答案',f'{scope}将确认{len(eligible)}题；跳过{len(qs)-len(eligible)}道缺资料或答案不完整的题。请确认已核对答案和规则。继续？'):
    from core.answers import confirm_rubric
    for q in eligible:confirm_rubric(q)
    self.refresh();self.checkpoint()
-   if self.project.get('teacher_stack_batch') and qs and all(q.get('confirmed') for q in qs):self.grade_confirmed_stack()
- def grade_confirmed_stack(self):
+   if self.project.get('teacher_stack_batch') and qs and all(q.get('confirmed') for q in qs):self.grade_confirmed_stack(trial=trial)
+ def grade_confirmed_stack(self,*,trial=False):
   self.tabs.select(2)
   bid=self.project.get('teacher_stack_batch')
   if not bid:return
-  first=next((str(i) for i,s in enumerate(self.project['submissions']) if s.get('batch_id')==bid and not s.get('excluded')),None)
-  if first is not None:
-   self.stree.selection_set(first);self.stree.see(first);self.run_batch()
+  from core.spot_check import ungraded
+  first=next(iter(ungraded(self.project,bid)),None) if trial else next(
+   (i for i,s in enumerate(self.project['submissions']) if s.get('batch_id')==bid and not s.get('excluded')),None)
+  if first is None:
+   messagebox.showinfo('试批','没有尚未批改的有效作业，请到第 4 步查看已有结果。')
+   return
+  self.stree.selection_set(str(first));self.stree.see(str(first))
+  if trial:self.run_batch(True)
+  else:self.status.set('答案已确认，请先在下方选择批改模式（快速 / 精准 / 经济），再点击「批改当前批次」。')
  def edit_question(self):
   if self.locked():return
   s=self.qtree.selection()
@@ -943,7 +1142,8 @@ class App(Workflow):
   selected=int(s[0]);sub=self.project['submissions'][selected]
   indices=[i for i,item in enumerate(self.project['submissions'])
            if item.get('batch_id')==sub.get('batch_id') and item.get('pages')]
-  sheets=[(item['name'],[('正面' if side==1 else '背面' if side==2 else f'第{side}面',page)
+  from core.scan_size import dimensions
+  sheets=[(item['name'],[(('正面' if side==1 else '背面' if side==2 else f'第{side}面')+' '+dimensions(page),page)
                          for side,page in zip(item['mapping'],item['pages'])])
           for item in (self.project['submissions'][i] for i in indices)]
   if selected in indices:PageViewer(self.root,[],sheets=sheets,start=indices.index(selected))
@@ -978,7 +1178,7 @@ class App(Workflow):
                                       reviewer=reviewer,scope=scope),done)
  def review_tab(self):
   f=ttk.Frame(self.tabs,padding=(14,10));self.tabs.add(f,text='4 核对疑点')
-  self.paper=tk.StringVar(value='195,270')
+  self.paper=tk.StringVar(value=','.join(map(str,self.equipment['paper'])))
   self.dx=tk.StringVar(value='0');self.dy=tk.StringVar(value='0')
   self.reviewpane=ReviewPane(f,self);self.reviewpane.pack(fill='both',expand=True)
   for v in [self.dx,self.dy,self.paper,self.grading_mode]:v.trace_add('write',self.sync_settings)
@@ -987,11 +1187,23 @@ class App(Workflow):
   win=tk.Toplevel(self.root);win.title('纸张与补偿');win.transient(self.root)
   opts=ttk.Frame(win,padding=16);opts.pack(fill='both',expand=True)
   ttk.Label(opts,text='纸张尺寸（mm）').grid(row=0,column=0,sticky='w',pady=4)
-  ttk.Combobox(opts,textvariable=self.paper,values=['195,270','210,297','297,420','148,210','176,250'],state='readonly',width=12).grid(row=0,column=1,sticky='ew',padx=(12,0))
+  from core.equipment import paper_picker
+  field=ttk.Frame(opts);field.grid(row=0,column=1,sticky='ew',padx=(12,0))
+  read_size=paper_picker(field,self.paper_size())
   for row,(label,var) in enumerate([('横向补偿（mm）',self.dx),('纵向补偿（mm）',self.dy)],1):
    ttk.Label(opts,text=label).grid(row=row,column=0,sticky='w',pady=4)
    ttk.Entry(opts,textvariable=var,width=12).grid(row=row,column=1,sticky='ew',padx=(12,0))
-  ttk.Button(opts,text='完成',command=win.destroy).grid(row=3,column=1,sticky='e',pady=(12,0))
+  def apply():
+   try:size=read_size()
+   except ValueError as exc:messagebox.showerror('纸型',str(exc),parent=win);return
+   if size!=self.paper_size():
+    from core.scan_size import change_stack_paper
+    change_stack_paper(self.project,size)
+    self.paper.set(','.join(map(str,size)))
+    self.refresh();self.checkpoint()
+    self.update_print_status()
+   win.destroy()
+  ttk.Button(opts,text='完成',command=apply).grid(row=3,column=1,sticky='e',pady=(12,0))
   win.grab_set();win.focus_set()
  def get_run(self):
   i=self.runbox.current()
@@ -1033,23 +1245,30 @@ class App(Workflow):
   if not run:return
   try:
    if run['revision']!=self.project['revision']:raise ValueError('答案已变更，请重新批改')
-   sub=self.project['submissions'][run['submission']];w,h=map(float,self.paper.get().split(','));dx=float(self.dx.get());dy=float(self.dy.get())
+   sub=self.project['submissions'][run['submission']];w,h=map(float,self.paper.get().split(','))
    if not preview and sub.get('batch_id'):
     messagebox.showinfo('使用分面打印','批次请到第5步导出，确保移除纸张、首份确认和正反顺序一致。');return
-   doc=fitz.open()
-   for idx,side in enumerate(sub['mapping']):
-    from core.print_geometry import check_print_frame
-    check_print_frame(run,self.project['blank'][side-1],side,[w,h])
-    xy=offset_for(self.project,sub.get('batch_id'),side);rows=[r for r in run['results'] if r['page']==side]
-    from core.print_calibration import saved_calibration
-    part=overlay_pdf(rows,[side],w,h,*xy,
-         [run.get('review_pages',{}).get(str(side),sub['pages'][idx])] if preview else None,
-         calibration=None if preview else saved_calibration(self.device_settings(),side,[w,h]))
-    with fitz.open(stream=part,filetype='pdf') as piece:doc.insert_pdf(piece)
-   from core.print_geometry import prepare_print_pdf
-   prepare_print_pdf(doc,[w,h]);data=doc.tobytes()
    path=filedialog.asksaveasfilename(defaultextension='.pdf',initialfile='预览_勿补印.pdf' if preview else '仅红色批注.pdf',filetypes=[('PDF','*.pdf')])
-   if path:Path(path).write_bytes(data);self.status.set('已导出：'+path+'。打印选择实际大小100%，核对纸张与页序。')
+   if not path:return
+   run_copy=copy.deepcopy(run);sub_copy=copy.deepcopy(sub)
+   blanks=self.project['blank'];bid=sub.get('batch_id')
+   offsets={side:offset_for(self.project,bid,side) for side in sub['mapping']}
+   from core.print_calibration import saved_calibration
+   cals={side:(None if preview else saved_calibration(self.device_settings(),side,[w,h])) for side in sub['mapping']}
+   marks=self.mark_options
+   def job():
+    from core.engine import draw_overlay_pages
+    from core.print_geometry import check_print_frame,prepare_print_pdf
+    with fitz.open() as doc:
+     for idx,side in enumerate(sub_copy['mapping']):
+      self.events.put(('progress',f'正在生成第 {idx+1}/{len(sub_copy["mapping"])} 页 PDF…'))
+      check_print_frame(run_copy,blanks[side-1],side,[w,h])
+      rows=[r for r in run_copy['results'] if r['page']==side]
+      bgs=[run_copy.get('review_pages',{}).get(str(side),sub_copy['pages'][idx])] if preview else None
+      draw_overlay_pages(doc,rows,[side],w,h,*offsets[side],backgrounds=bgs,marks=marks,calibration=cals[side])
+     prepare_print_pdf(doc,[w,h]);Path(path).write_bytes(doc.tobytes())
+    return path
+   self.worker(job,lambda out:self.status.set('已导出：'+out+'。打印选择实际大小100%，核对纸张与页序。'))
   except Exception as e:messagebox.showerror('不能导出',str(e))
  def compare_tab(self):
   win=tk.Toplevel(self.root);self.comparison_window=win
@@ -1091,7 +1310,8 @@ class App(Workflow):
     scan_window.destroy()
   selected=self.stree.selection();runindex=self.runbox.current()
   self.blank_list.delete(0,'end')
-  for i,p in enumerate(self.project['blank']):self.blank_list.insert('end',f'模板 {i+1}：'+p['name'])
+  from core.scan_size import dimensions
+  for i,p in enumerate(self.project['blank']):self.blank_list.insert('end',f'模板 {i+1}：'+p['name']+'  '+dimensions(p))
   for i,p in enumerate(self.project['context']):self.blank_list.insert('end',f'参考 {i+1}：'+p['name'])
   self.update_setup_actions()
   self.notes.delete('1.0','end');self.notes.insert('1.0',self.project['notes'])
@@ -1101,6 +1321,10 @@ class App(Workflow):
   self.answer_status.set(f'{len(questions)-pending} / {len(questions)} 题已确认。双击题目可修改答案和判分规则。'
    if questions else '请先在第 1 步导入试题并识别答案。')
   guided=bool(self.project.get('teacher_stack_batch'))
+  from core.spot_check import ungraded
+  if guided and questions and ungraded(self.project,self.project['teacher_stack_batch']):
+   self.trial_button.pack(side='right',padx=6)
+  else:self.trial_button.pack_forget()
   self.answer_confirm.configure(style='Primary.TButton' if pending else 'TButton',state='normal' if pending else 'disabled',
    text='确认可用答案并批改整叠' if guided else '确认全部可用答案')
   self.answer_next.configure(style='Primary.TButton' if ready else 'TButton',state='normal' if ready else 'disabled',
@@ -1108,7 +1332,11 @@ class App(Workflow):
   for q in self.project['questions']:self.qtree.insert('','end',iid=q['id'],values=(q['id'],q['page'],q['type'],q['answer'],'已确认' if q.get('confirmed') else ('需处理' if q.get('needs_context') or not q.get('answer') or not q.get('rubric') else '可确认'),answer_reason(q)),tags=('blocked',) if not q.get('confirmed') and (q.get('needs_context') or not q.get('answer') or not q.get('rubric')) else ())
   self.stree.delete(*self.stree.get_children())
   classes={b['id']:b.get('classroom') for b in self.project.get('batches',[])}
-  for i,s in enumerate(self.project['submissions']):self.stree.insert('','end',iid=str(i),values=(s['name'],self.paper_class_label(s,classes.get(s.get('batch_id'))),len(s['pages']),('已移除（可恢复）' if s.get('excluded') else s.get('last_error') or str(s['mapping']))))
+  from core.scan_size import scan_problem,paper_status
+  if scan_problem(self.project['blank'],teacher=True):
+   self.repair_teacher.pack(side='right',padx=6)
+  else:self.repair_teacher.pack_forget()
+  for i,s in enumerate(self.project['submissions']):self.stree.insert('','end',iid=str(i),values=(s['name'],self.paper_class_label(s,classes.get(s.get('batch_id'))),len(s['pages']),paper_status(s)))
   self.review_run_indices=[i for i,r in enumerate(self.project['runs']) if not r.get('comparison_only')]
   self.runbox['values']=[f'{i+1} | {self.project["submissions"][r["submission"]]["name"]} | {r["model"]}'+
                         (f' → {r["auto_review_model"]}' if r.get('dual_review') else '')+f' | {r["time"]}'
@@ -1202,8 +1430,14 @@ class App(Workflow):
  def new(self):
   if self.locked():return
   if self.save_before_replacing():
-   self.load_into_app(new_project(),None);self.tabs.select(0)
+   data=new_project()
+   data.setdefault('settings',{})['paper']=self.equipment['paper'][:]
+   self.load_into_app(data,None);self.tabs.select(0)
  def close(self):
+  if getattr(self,'feed_cancel',None) is not None:
+   self.feed_cancel.set()
+   self.status.set('正在停止扫描，请等进纸停止后再退出。')
+   return
   if self.root.state()=='iconic':self.root.deiconify()
   if self.scan_busy:
    if not getattr(self,'close_after_scan',False) and messagebox.askyesno('扫描进行中','扫描或导入返回后先保存草稿，再退出 GradeDesk？',parent=self.root):

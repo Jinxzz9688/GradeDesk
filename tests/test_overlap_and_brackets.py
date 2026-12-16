@@ -66,7 +66,7 @@ class OverlapTests(unittest.TestCase):
         question=q('1',(200,300,400,345));page=encode(self.ref)
         page.update(pdf_mm=PAPER,paper_reference='physical_blank_v093')
         for reason,uncertain,inside,expected in [('minor_overlap',False,True,False),('ownership',False,True,False),
-                                                  ('minor_overlap',True,True,True),('minor_overlap',False,False,True)]:
+                                                  ('minor_overlap',True,True,True),('minor_overlap',False,False,False)]:
             evidence={'1':dict(ink_bbox=rect(235,311,254,348) if inside else rect(235,345,254,373),
                                ink_state='uncertain',ink_review_reason=reason,ink_core_fraction=.58)}
             replies=[{'items':[dict(id='1',transcription='B',is_blank=False,uncertain=uncertain)]},
@@ -76,7 +76,7 @@ class OverlapTests(unittest.TestCase):
                  patch('core.engine.call_model',side_effect=[(json.dumps(v),{}) for v in replies]):
                 r=grade_template({},[question],[page],{'mapping':[1],'pages':[page]},PAPER,lambda r:None)['results'][0]
                 self.assertEqual(r['geometry_review'],expected)
-                self.assertEqual(bool(r.get('template_mark_fallback')),reason=='ownership')
+                self.assertEqual(bool(r.get('template_mark_fallback')),reason=='ownership' or (not uncertain and not inside))
                 self.assertFalse(r['position_pending'])
 
 

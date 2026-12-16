@@ -103,6 +103,14 @@ class LocalPreferences:
             if all(pair[0] in self.devices for pair in DEVICE_PAIRS):
                 break
 
+    def marks(self):
+        from core.marks import mark_options
+        return mark_options(_read_dict(self.path).get('marks'))
+
+    def save_marks(self,options):
+        from core.marks import mark_options
+        self._update(marks=mark_options(options))
+
     def equipment(self):
         value=_read_dict(self.path).get('equipment')
         if not isinstance(value,dict) or not isinstance(value.get('items'),list):return None

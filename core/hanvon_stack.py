@@ -7,6 +7,7 @@ import fitz
 from PIL import Image
 
 from core.batching import pair_pages
+from core.scan_size import measurement,dimensions,scan_problem,scan_summary
 
 
 HANVON_PROFILE = '汉王 HW-3125（直连）'
@@ -24,7 +25,7 @@ def split_stack(pages, duplex):
     return pages[:faces], pair_pages(students[::faces], students[1::2] if duplex else None)
 
 
-def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PROFILE):
+def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PROFILE,notify=None,cancel=None):
     if not Path(executable).is_file():
         raise ValueError('找不到 NAPS2.Console.exe，请在扫描设备设置中选择已安装的 NAPS2。')
     folder = Path(directory)
@@ -33,8 +34,10 @@ def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PRO
             '--source', 'duplex' if duplex else 'feeder', '--dpi', '300', '--bitdepth', 'color',
             '--pagesize', f'{paper[0]:g}x{paper[1]:g}mm', '-o', str(folder / 'page-$(nnnn).png')]
     progress('扫描仪正在连续进纸 · 300 DPI 彩色')
-    result = subprocess.run(args, capture_output=True, timeout=1200,
-                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    from core.early_scan import run_feeder
+    from core.scan_control import console
+    result = run_feeder(lambda:console(args,cancel,timeout=1200,
+                            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)),folder,paper,notify)
     if result.returncode:
         detail = (result.stderr or result.stdout).decode(errors='replace').strip()
         raise ValueError('扫描未完成，请检查纸道和设备连接，关闭占用扫描仪的软件。也可以用厂商软件扫描后导入 PDF 或图片。' + detail[-450:])
@@ -45,13 +48,34 @@ def scan_stack(executable, directory, paper, duplex, progress,profile=HANVON_PRO
     for i, path in enumerate(files, 1):
         progress(f'读取彩色原图 {i}/{len(files)}')
         with Image.open(path) as image:
-            measured = [pixels*25.4/300 for pixels in image.size]
-            if any(abs(actual-wanted)>3 for actual,wanted in zip(measured,paper)):
-                raise ValueError(f'第 {i} 面图像尺寸与所选纸型不符，请核对纸型、300 DPI 和驱动裁边设置。')
+            info=measurement(image.size,paper,image.info.get('dpi'))
             image.verify()
         pages.append({'name':f'扫描第 {i} 面','image':base64.b64encode(path.read_bytes()).decode(),
-                      'pdf_mm':list(paper)})
+                      **info})
+        if info['scan_policy']!='normal':progress(f'第 {i} 面实扫 {dimensions(info)}，已保留原图')
+    if len(pages)==1 and (issue:=scan_problem(pages)):raise ValueError(issue)
+    progress(scan_summary(pages,paper))
     return pages
+
+
+def scan_jpeg(page):
+    # Preserve a single full-page JPEG only when no visible overlay is omitted.
+    if page.rotation or page.first_annot or page.first_widget:return
+    images=page.get_images()
+    if len(images)!=1:return
+    x,mask,w,h,bpc,space,_,_,codec,*_=images[0]
+    if mask or codec!='DCTDecode' or space not in ('DeviceGray','DeviceRGB') or bpc!=8:return
+    if max(w,h)>3600 or abs(w-page.rect.width*300/72)>1 or abs(h-page.rect.height*300/72)>1:return
+    if page.parent.xref_get_key(x,'Decode')[0]!='null':return
+    if any(t[0] not in ('fill-image','ignore-text') for t in page.get_bboxlog()):return
+    info=page.get_image_info()
+    if len(info)!=1 or info[0].get('has-mask'):return
+    if any(abs(a-b)>.01 for a,b in zip(info[0]['transform'],(page.rect.width,0,0,page.rect.height,0,0))):return
+    data=page.parent.xref_stream_raw(x)
+    if not data or not data.startswith(b'\xff\xd8'):return
+    import io
+    with Image.open(io.BytesIO(data)) as im:
+        if im.size==(w,h) and im.getexif().get(274,1)==1 and im.mode in ('L','RGB'):return data
 
 
 def read_stack_pdf(path, duplex, progress):
@@ -66,8 +90,10 @@ def read_stack_pdf(path, duplex, progress):
             progress(f'读取整叠 PDF {index+1}/{len(doc)}')
             size = page.rect
             # Limit malformed/oversize PDF pages before allocating a raster.
-            pix = page_raster(page, scan=True)
-            item = dict(name=f'整叠扫描第 {index+1} 面', image=base64.b64encode(pix.tobytes('png')).decode(),
+            try:data=scan_jpeg(page)
+            except Exception:data=None
+            if not data:data=page_raster(page,scan=True).tobytes('png')
+            item = dict(name=f'整叠扫描第 {index+1} 面', image=base64.b64encode(data).decode(),
                         pdf_mm=[size.width*25.4/72,size.height*25.4/72])
             if index < (2 if duplex else 1) and not page.rotation and page.get_text().strip():
                 item.update(native_fields=extract_fields(page),native_size=[size.width,size.height])

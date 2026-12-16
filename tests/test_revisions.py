@@ -82,8 +82,9 @@ class RewrittenAnswerTests(unittest.TestCase):
         for r in (self.run_grading(target='old'),self.run_grading(target='missing'),
                   self.run_grading(neighbor=True)):
             self.assertEqual(r['verdict'],'correct')
-            self.assertIsNone(r['mark_box'])
-            self.assertEqual(output_issue(r),'位置待确认')
+            self.assertIsNone(r.get('final_answer_bbox'))
+            self.assertTrue(r.get('template_mark_fallback'))
+            self.assertIsNone(output_issue(r))
 
     def test_multiple_live_answers_and_only_cancelled_ink(self):
         r=self.run_grading(kind='ambiguous')

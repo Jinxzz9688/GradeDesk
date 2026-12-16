@@ -87,7 +87,8 @@ class StudentPaperTests(unittest.TestCase):
             result=grade_template({},[q],[p],dict(mapping=[1],pages=[scan]),[195,270],lambda _:None)['results'][0]
         self.assertEqual(result['verdict'],'correct')
         self.assertFalse(result['is_blank'])
-        self.assertTrue(result['geometry_review'])
+        self.assertFalse(result['geometry_review'])
+        self.assertTrue(result.get('template_mark_fallback'))
         self.assertIsNotNone(result['mark_box'])
         self.assertIn('可另给 answer_bbox',model.call_args.args[1])
 

@@ -16,18 +16,56 @@ def single_letter(text):
     return m[1].upper() if m else None
 
 
+def group_single_choice(q):
+    """A scenario heading alone does not imply a letter-only task."""
+    key=single_letter(q.get('answer'))
+    if not key or key not in 'ABCD' or q.get('type')!='情景交际':return False
+    group=q.get('group') or ''
+    rubric=q.get('rubric') or ''
+    text=' '.join((group,rubric,q.get('prompt') or ''))
+    if re.search(r'多选|多项|不定项|选出所有|请解释|并解释|写出|说明理由|也可|允许|均可|或选|多种|select all',text,re.I):
+        return False
+    return bool(re.search(r'选择最佳答案|选出最佳答案|单选',group)
+                and re.match(rf'^\s*{key}\s*选项',rubric,re.I)
+                and not re.search(rf'(?!{key})[A-D]\s*选项',rubric,re.I))
+
+
+def scoring_question(q):
+    """Classify for transcription and scoring without changing print layout or model tiers."""
+    if group_single_choice(q):
+        return {**q,'type':'情景交际（单选）'}
+    return q
+
+
 def choice_key(q):
     kind=q.get('type','')
-    if q.get('pdf_geometry_kind')=='parentheses':kind+=' '+str(q.get('group') or '')
+    group=str(q.get('group') or '')
+    if q.get('pdf_geometry_kind')=='parentheses':kind+=' '+group
     rubric=q.get('rubric') or ''
-    if re.search(r'多选|不定项|多项|选出所有|选择所有|可多选|select all|multiple answers',kind+' '+q.get('prompt','')+' '+rubric,re.I):
+    if re.search(r'多选|不定项|多项|选出所有|选择所有|可多选|select all|multiple answers',kind+' '+group+' '+q.get('prompt','')+' '+rubric,re.I):
         return None
     key=single_letter(q.get('answer',''))
     if not key:return None
     if _KIND.search(kind):return key
-    # Some table-completion tasks explicitly grade a single printed option.
-    # The confirmed rubric must say which letter earns credit.
+    open_cues=re.compile(r'也可|或可|允许|不选|非选|写出|拼写|解释|说明理由|多种|连线')
+    if re.search(r'单项选择|单选题|选择题',group) and not open_cues.search(rubric):
+        return key
+    # Some table-completion, dialogue, phonics, or matching tasks explicitly grade a single printed option.
+    # The confirmed rubric must clearly specify letter-only grading without contradicting the key.
     if re.fullmatch(rf'选\s*{key}\s*得满分[，,]错选不得分[。.]?',rubric.strip(),re.I):return key
+    if (re.search(r'选对字母得满分',rubric)
+            and not open_cues.search(rubric)
+            and not re.search(rf'选\s*(?!{key})[A-Z]\s*得满分',rubric,re.I)):
+        return key
+    if (re.search(rf'(?:相同|不同|正确|错误|一致|不一致)选\s*{key}[。.]?$',rubric.strip(),re.I)
+            and not open_cues.search(rubric)
+            and not re.search(rf'(?:相同|不同|正确|错误|一致|不一致)选\s*(?!{key})[A-Z]',rubric,re.I)):
+        return key
+    if (re.search(r'匹配题|补全对话|选句填空|选词配对',kind)
+            and not open_cues.search(rubric)
+            and re.search(rf'选对字母|选项\s*{key}|选\s*{key}(?![A-Za-z])|{key}\s*项',rubric,re.I)
+            and not re.search(rf'选\s*(?!{key})[A-Z]\s*得满分',rubric,re.I)):
+        return key
     if re.search(rf'[，,；;。]\s*对应选项\s*{key}[。.]?$',rubric.strip(),re.I) and not re.search(r'也可|或可|允许|不选|非选|写出|拼写|多种',rubric):
         return key
     return None

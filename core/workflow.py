@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk,filedialog,messagebox,simpledialog
 from PIL import Image
 from core.engine import load_pages
-from core.marks import DECIDED, score
+from core.marks import DECIDED, score, mark_options, valid_box
 from core.geometry import decode,encode,paper_ok
 from core.batching import (append_scan_pages,edit_pairing_page,latest_runs,offset_for,
                            pair_pages,pairing_columns,print_plan)
@@ -120,31 +120,35 @@ class Workflow:
         w.protocol('WM_DELETE_WINDOW',close)
         exe=tk.StringVar(value=s.get('scanner_exe',r'C:\Program Files\NAPS2\NAPS2.Console.exe'));profile=tk.StringVar(value=s.get('scanner_profile','GradeDesk'))
         from core.hanvon_stack import HANVON_PROFILE
-        from core.hanvon_webscan import PROFILE,probe
+        from core.hanvon_webscan import PROFILE,DRIVER_UI,probe
         ttk.Label(w,text='在「设备与纸张」检测扫描仪，或在下方填写 NAPS2 配置名。无法直连时可用厂商软件扫描后导入 PDF 或图片。',wraplength=690).pack(pady=12)
         ttk.Entry(w,textvariable=exe,width=90).pack();ttk.Button(w,text='选择 NAPS2.Console.exe',command=lambda:exe.set(filedialog.askopenfilename(parent=w,filetypes=[('程序','*.exe')]) or exe.get())).pack()
-        ttk.Label(w,text='扫描设备或已有的 NAPS2 配置名称').pack();ttk.Combobox(w,textvariable=profile,values=[HANVON_PROFILE,PROFILE,'GradeDesk'],width=45).pack()
-        def check_service():
+        ttk.Label(w,text='扫描设备或已有的 NAPS2 配置名称').pack();ttk.Combobox(w,textvariable=profile,values=[HANVON_PROFILE,PROFILE,DRIVER_UI,'GradeDesk'],width=45).pack()
+        def check_service(repair=False):
+            from core.hanvon_webscan import repair_listener
+            if repair and not messagebox.askokcancel('修复汉王连接','请确认已停止进纸，且其他程序没有在使用扫描仪。将尝试重启失去连接的汉王后台，不会进纸。',parent=w):return
             import queue
             result=queue.Queue()
             def check():
-                try:result.put('已连接服务，驱动列表包含 '+probe()+'。尚未试扫。')
+                try:result.put('已连接服务，驱动列表包含 '+(repair_listener if repair else probe)()+'。尚未试扫。')
                 except Exception as exc:result.put(str(exc))
             def poll():
                 if result.empty():w.after(100,poll);return
-                check_button.configure(state='normal')
+                check_button.configure(state='normal');repair_button.configure(state='normal')
                 messagebox.showinfo('汉王 WebScan',result.get(),parent=w)
-            check_button.configure(state='disabled')
+            check_button.configure(state='disabled');repair_button.configure(state='disabled')
             threading.Thread(target=check,daemon=True).start()
             poll()
         check_button=ttk.Button(w,text='检测汉王 WebScan（不进纸）',command=check_service)
+        repair_button=ttk.Button(w,text='修复汉王连接（不进纸）',command=lambda:check_service(True))
         def show_probe(*_):
-            if profile.get()==PROFILE:
+            if profile.get() in (PROFILE,DRIVER_UI):
                 if not check_button.winfo_manager():check_button.pack(before=save_button,pady=6)
-            else:check_button.pack_forget()
+                if not repair_button.winfo_manager():repair_button.pack(before=save_button,pady=4)
+            else:check_button.pack_forget();repair_button.pack_forget()
         def save():
             executable,config=exe.get().strip(),profile.get().strip()
-            if config==PROFILE:
+            if config in (PROFILE,DRIVER_UI):
                 from core.hanvon_stack import DEFAULT_CONSOLE
                 executable=executable or DEFAULT_CONSOLE
             elif not Path(executable).is_file() or not config:
@@ -159,20 +163,36 @@ class Workflow:
     def scan_pages(self,settings,paper,progress=None,*,duplex=False):
         """Read directly from the configured NAPS2 device into app memory."""
         progress=progress or (lambda msg:self.events.put(('progress',msg)))
-        with tempfile.TemporaryDirectory(prefix='gradedesk_scan_') as directory:
+        from core.scan_control import check
+        cancel=threading.Event() if vars(self).get('events') is not None else None
+        if cancel is not None:self.events.put(('feed_begin',cancel))
+        def update(msg):
+            check(cancel)
+            progress(msg)
+        try:
+            result=Workflow._capture(settings,paper,update,duplex,cancel)
+            check(cancel)
+            return result
+        finally:
+            if cancel is not None:self.events.put(('feed_end',cancel))
+
+    @staticmethod
+    def _capture(settings,paper,progress,duplex,cancel):
+        with tempfile.TemporaryDirectory(prefix='gradedesk_scan_',ignore_cleanup_errors=True) as directory:
             from core.hanvon_stack import HANVON_PROFILE,scan_stack
-            from core.hanvon_webscan import PROFILE,scan_web
-            if settings.get('scanner_profile')==PROFILE:
-                return scan_web(directory,paper,duplex,progress)
+            from core.hanvon_webscan import PROFILE,DRIVER_UI,scan_web
+            if settings.get('scanner_profile') in (PROFILE,DRIVER_UI):
+                return scan_web(directory,paper,duplex,progress,settings.get('_notify_pages'),
+                                driver_ui=settings['scanner_profile']==DRIVER_UI,cancel=cancel)
             profile=settings.get('scanner_profile','')
             if profile==HANVON_PROFILE or profile.startswith(('twain:','wia:')):
-                return scan_stack(settings['scanner_exe'],directory,paper,duplex,progress,profile)
+                return scan_stack(settings['scanner_exe'],directory,paper,duplex,progress,profile,settings.get('_notify_pages'),cancel=cancel)
             out=Path(directory)/'scan.pdf'
             progress('扫描仪正在工作，等待驱动返回')
             if duplex:
-                scan(settings['scanner_exe'],settings['scanner_profile'],out,paper,duplex=True)
+                scan(settings['scanner_exe'],settings['scanner_profile'],out,paper,duplex=True,cancel=cancel)
             else:
-                scan(settings.get('scanner_exe',''),settings.get('scanner_profile',''),out,paper)
+                scan(settings.get('scanner_exe',''),settings.get('scanner_profile',''),out,paper,**({'cancel':cancel} if cancel is not None else {}))
             progress('扫描完成，正在读取页面')
             return load_pages(str(out))
 
@@ -214,12 +234,96 @@ class Workflow:
             pages[0]['template_scan_source']='device'
             self.project['blank'].extend(pages);self.invalidate();self.refresh();self.checkpoint()
         self.acquire(done,True)
+    def resolve_teacher_size(self):
+        from core.scan_size import scan_problem
+        from core.equipment import paper_label
+        if self.locked():return
+        issue=scan_problem(self.project['blank'],teacher=True)
+        if not issue:return
+        if self.project['blank'][0].get('answer_mode'):
+            messagebox.showinfo('核对试题尺寸','学生卷已保留。请先按实际纸型修改尺寸，若扫描残缺请重新导入清晰试题。')
+            self.paper_settings()
+            return
+        if self.project.get('questions') or self.project.get('runs'):
+            messagebox.showinfo('教师卷',issue+'当前项目已有题目，请先另存副本后检查。')
+            return
+        action=messagebox.askyesnocancel('教师卷尺寸需要核对',
+            f'当前纸型 {paper_label(self.paper_size())}。教师卷{issue}\n学生卷已保留，不用重新进纸。\n\n'
+            '是：修改本次纸型，重新检查已有扫描。\n否：只补扫教师卷。\n取消：稍后在第 1 步处理。',parent=self.root)
+        if action is True:self.paper_settings()
+        elif action is False:self.rescan_sheet(teacher=True)
+
+    def rescan_sheet(self,teacher=False):
+        from core.scan_size import replace_scan,scan_problem
+        from core.duplex_order import check_stack_order
+        if self.locked():return
+        project=self.project
+        if teacher:
+            if project.get('questions') or project.get('runs') or not project.get('blank'):return
+            count=len(project['blank']);label='教师答案卷'
+        else:
+            sel=self.stree.selection()
+            if len(sel)!=1:
+                messagebox.showinfo('补扫','请只选中一份未完成批改的学生卷。');return
+            index=int(sel[0]);sub=project['submissions'][index]
+            if sub.get('excluded') or index in latest_runs(project,sub.get('batch_id')):
+                messagebox.showinfo('补扫','仅可替换未批改或批改失败的纸张，已完成的结果不会被覆盖。');return
+            count=len(sub['pages']);label=sub['name']
+        if count not in (1,2):
+            messagebox.showinfo('补扫','仅支持单张纸的单面或双面补扫。');return
+        duplex=count==2
+        split=False
+        if not teacher and any(p.get('suspect_feed') for p in sub['pages']) and not project['runs'] and not sub.get('student_id'):
+            choice=messagebox.askyesnocancel('疑似粘纸',f'「{label}」是否实际包含两张纸？\n是 · 放入分开的两张原纸，按原顺序补扫为两份\n否 · 只补扫一张\n取消 · 暂不处理',parent=self.root)
+            if choice is None:return
+            split=choice
+        if not split and not messagebox.askokcancel('只补扫这张纸',
+            f'请只放入「{label}」这一张原纸，正面方向与原来相同。\n'
+            +('本次将一次扫描正反两面。' if duplex else '本次只扫描正面。')
+            +'纸张编号、名单绑定及其他卷不变。',parent=self.root):return
+        settings=self.device_settings();paper=self.paper_size()
+        def job():
+            pages=self.scan_pages(settings,paper,duplex=duplex)
+            if len(pages)!=count*(2 if split else 1):raise ValueError('补扫张数不符。原扫描未变。')
+            if issue:=scan_problem(pages,teacher=teacher):raise ValueError(issue+'原扫描未变。')
+            if not teacher and duplex and len(project['blank'])==2:
+                pages=check_stack_order(project['blank']+pages,lambda _:None)[2:]
+            if not teacher and len(project['blank'])==count and not scan_problem(project['blank'],teacher=True):
+                from core.scan_alignment import prepare_submission
+                try:
+                    for start in range(0,len(pages),count):
+                        prepare_submission(project['blank'],dict(pages=pages[start:start+count],mapping=list(range(1,count+1))),
+                                       project.get('questions',[]),lambda msg:self.events.put(('progress','补扫核对 · '+msg)))
+                except ValueError as exc:
+                    raise ValueError(f'补扫卷未通过题面检查，原扫描未变。{exc}') from exc
+            return pages
+        def done(pages):
+            if self.project is not project or self.paper_size()!=paper:raise ValueError('项目或纸型已变化，请重新补扫。')
+            if teacher:
+                project['blank']=pages
+                self.teacher_answers.set(True)
+                project['teacher_answer_source']=True
+                self.invalidate()
+            else:
+                from core.scan_size import split_rescan
+                (split_rescan if split else replace_scan)(project,index,pages)
+            self.refresh();self.checkpoint()
+            if teacher:self.analyze()
+            else:
+                self.stree.selection_set(str(index));self.stree.see(str(index))
+                if split:
+                    self.status.set(label+' 已拆分为两份，请核对名单与纸张顺序。');return
+                self.status.set(label+' 已补扫。点击「试批选中一份」只批这张纸。')
+        self.worker(job,done)
+
     def student_tab(self):
         from core.grading_ui import mode_cards
         f=ttk.Frame(self.tabs,padding=(22,18));self.tabs.add(f,text='3 扫卷批改')
         head=ttk.Frame(f);head.pack(fill='x')
         ttk.Label(head,text='扫卷批改',style='Title.TLabel').pack(side='left')
         ttk.Button(head,text='批改连接',command=self.grading_connection_settings).pack(side='right')
+        ttk.Button(head,text='试批选中一份',command=lambda:self.run_batch(True)).pack(side='right',padx=8)
+        ttk.Button(head,text='只补扫选中一张',command=self.rescan_sheet).pack(side='right')
         ttk.Label(f,text='扫描或导入学生卷，选中一张纸，即可批改它所在的整批。',style='Muted.TLabel').pack(anchor='w',pady=(4,0))
         mode_cards(f,self)
         bar=ttk.Frame(f);bar.pack(fill='x',pady=(0,10))
@@ -232,7 +336,8 @@ class Workflow:
         self.batch_class_box.pack(side='left')
         self.batch_class_box.bind('<<ComboboxSelected>>',self.change_batch_class)
         more=ttk.Menubutton(bar,text='批次工具');menu=tk.Menu(more,tearoff=False);more.configure(menu=menu);more.pack(side='right')
-        for label,fn in [('试批选中一份',lambda:self.run_batch(True)),('检查扫描位置',self.preview_scan_alignment),
+        for label,fn in [('检查扫描位置',self.preview_scan_alignment),
+                         ('导出选中原卷 · 去底灰打印 PDF',self.export_clean_scans),
                          ('移除选中练习',lambda:self.exclude_students(True)),('恢复选中练习',lambda:self.exclude_students(False))]:
             menu.add_command(label=label,command=fn)
         roster=ttk.Frame(f);roster.pack(fill='x',pady=(0,7))
@@ -251,7 +356,19 @@ class Workflow:
         self.stree=self.tree(f,['name','class','pages','map'],['扫描批次 / 纸张','班级','页数','状态 / 页码'],[380,135,65,240])
         self.stree.configure(selectmode='extended');self.stree.bind('<Double-1>',lambda e:self.view_student())
         self.stree.bind('<<TreeviewSelect>>',self.refresh_batch_class)
-        ttk.Label(f,text='双击纸张查看原卷。批改按连接服务的用量计费，再次点击可继续未完成的批改。',style='Muted.TLabel').pack(anchor='w',pady=(8,0))
+        ttk.Label(f,text='双击查看原卷。异常纸张可单独补扫，再点「试批选中一份」。',style='Muted.TLabel').pack(anchor='w',pady=(8,0))
+
+    def export_clean_scans(self):
+        if self.locked():return
+        from core.clean_copy import export
+        subs=[self.project['submissions'][i] for i in sorted(map(int,self.stree.selection()))]
+        if not subs or any(s.get('excluded') for s in subs):
+            messagebox.showinfo('清晰副本','请选中需要补印的有效原卷。');return
+        path=filedialog.asksaveasfilename(title='去底灰副本 · 含卷头，请检查浅色笔迹后打印',defaultextension='.pdf',filetypes=[('PDF','*.pdf')])
+        if not path:return
+        paper=self.paper_size()
+        self.worker(lambda:export(subs,paper,path,lambda msg:self.events.put(('progress',msg))),
+                    lambda _:messagebox.showinfo('副本已导出','请核对铅笔和浅色笔迹，按实际大小试印。原扫描与批改结果未变。'))
 
     def highlighted_batch(self):
         ids={self.project['submissions'][int(i)].get('batch_id') for i in self.stree.selection()}
@@ -354,7 +471,11 @@ class Workflow:
         return batch,classroom
 
     def open_pairing(self,from_print=False,auto_open=False):
-        if (self.locked() if from_print else self.locked(batch_scan=True)):return
+        try:
+            blocked=self.locked(allow_grading=not from_print) if from_print else self.locked(batch_scan=True,allow_grading=True)
+        except TypeError:
+            blocked=self.locked() if from_print else self.locked(batch_scan=True)
+        if blocked:return
         from core.learning_ui import pairing_dialog
         try:pairing_dialog(self,*self.learning_batch(from_print),auto_open=auto_open)
         except (ValueError,OSError,sqlite3.Error) as exc:messagebox.showinfo('配对学生名单',str(exc))
@@ -782,10 +903,24 @@ class Workflow:
         dialog.bind('<Escape>',lambda _:dialog.destroy())
         dialog.grab_set()
 
-    def run_batch(self,only_selected=False,*,full=False,preserve_teacher=True):
+    def continue_trial(self,run):
+        if self.locked():return
+        from core.spot_check import trial_remaining
+        indices=trial_remaining(self.project,run)
+        if not indices:
+            messagebox.showinfo('试批','没有可接续的作业，或答案已变更。请返回第 3 步检查批次。')
+            return
+        self.tabs.select(2)
+        self.stree.selection_set(str(indices[0]))
+        self.stree.see(str(indices[0]))
+        self.run_batch(missing_only=True)
+
+    def run_batch(self,only_selected=False,*,full=False,preserve_teacher=True,missing_only=False):
         if self.locked():return
         sel=self.stree.selection()
         if not sel:messagebox.showinfo('选择批次','请在列表选择该批次的任意一张纸');return
+        if only_selected and (len(sel)!=1 or self.project['submissions'][int(sel[0])].get('excluded')):
+            messagebox.showinfo('试批','请只选一份未移除的作业。');return
         bid=self.project['submissions'][int(sel[0])].get('batch_id')
         if not bid:messagebox.showinfo('旧提交','请通过新批次向导导入，以使用统一模板定位');return
         if not only_selected and any(self.project['submissions'][int(i)].get('batch_id')!=bid for i in sel):
@@ -814,6 +949,10 @@ class Workflow:
             out,count,issues,report=result
             if out!=self.project['questions'] or any(old.get('teacher_layout')!=new.get('teacher_layout')
                     for old,new in zip(self.project['blank'],pages)):
+                if missing_only:
+                    messagebox.showinfo('需要重新试批','题框需要更新，请回第 2 步重新校对题框，再试批一份。')
+                    self.tabs.select(1)
+                    return
                 self.project['questions']=out
                 self.invalidate();self.project['calibrations']={}
                 if report is not None:self.project['auto_layout_report']=report
@@ -829,10 +968,11 @@ class Workflow:
                 messagebox.showinfo('确认答案','先在第2步审核未确认的参考答案。可可靠拆分的表格已自动处理；不明确的格子需要核对。')
                 return
             options={'full':True,'preserve_teacher':preserve_teacher} if full else {}
+            if missing_only:options['missing_only']=True
             self.start_prepared_batch(bid,selected if only_selected else None,copy.deepcopy(out),count,**options)
         self.worker(prepare,prepared)
 
-    def start_prepared_batch(self,bid,selected,qs,split_count,*,full=False,preserve_teacher=True):
+    def start_prepared_batch(self,bid,selected,qs,split_count,*,full=False,preserve_teacher=True,missing_only=False):
         from core.auto_review import grade_with_review
         from core.regrade import merge_results,replay_spelling,retry_ids,select_work
         from core.review_cleanup import needs_saved_choice_check,recheck_saved_choices
@@ -845,8 +985,21 @@ class Workflow:
         if self.project.get('layout_engine_version',0)<86:
             self.invalidate();self.project['calibrations']={};self.project['layout_engine_version']=86
         mode=c.get('_grading_mode')
-        requested=list(select_work(self.project,bid,qs,mode,selected=selected,full=full))
+        if missing_only:
+            from core.spot_check import ungraded
+            requested=[(i,None,None) for i in ungraded(self.project,bid)]
+        else:
+            requested=list(select_work(self.project,bid,qs,mode,selected=selected,full=full))
         if not requested:
+            if selected is not None:
+                saved=latest_runs(self.project,bid).get(selected)
+                if saved:
+                    self.tabs.select(3)
+                    self.select_run_index(next(i for i,r in enumerate(self.project['runs']) if r is saved))
+                    self.refresh_results()
+                    self.reviewpane.show_trial(saved)
+                    self.status.set('已打开这份作业的现有结果，未重新调用模型。')
+                    return
             messagebox.showinfo('已完成','所选批次没有可以继续批改的题目。')
             return
         keys=c.get('_pool_key_count')
@@ -914,6 +1067,10 @@ class Workflow:
                     if targets is not None and old:
                         result['auto_review_summary']['attempted']+=local_fixed
                         result['auto_review_summary']['resolved']+=local_fixed
+                    # Uncontested items do not require manual re-confirmation once all grading passes complete.
+                    for r in result.get('results',[]):
+                        if not r.get('reviewed') and r.get('verdict') in DECIDED and not review_issue(r) and valid_box(r.get('mark_box')):
+                            r['reviewed']=True
                     run={**result,'submission':i,'model':c['model'],'provider':c['provider'],'revision':rev,'time':time.strftime('%Y-%m-%d %H:%M:%S')}
                     self.events.put(('partial_run',run))
                     return i,result['auto_review_summary'],None
@@ -950,18 +1107,28 @@ class Workflow:
             return failures,attempted,resolved,remaining,first_done
         def done(report):
             failures,attempted,resolved,remaining,first_done=report
-            self.refresh();self.checkpoint();self.tabs.select(3)
-            first=next((j for j,r in reversed(list(enumerate(self.project['runs']))) if r['submission']==first_done and r['revision']==rev),None)
-            if first is not None:self.select_run_index(first);self.refresh_results()
+            already_reviewing=hasattr(self,'tabs') and self.tabs.index('current')==3 and getattr(self.reviewpane,'run',None) is not None
+            self.refresh();self.checkpoint()
+            if not already_reviewing:
+                self.tabs.select(3 if first_done is not None else 2)
+                first=next((j for j,r in reversed(list(enumerate(self.project['runs']))) if r['submission']==first_done and r['revision']==rev),None)
+                if first is not None:self.select_run_index(first);self.refresh_results()
+            else:
+                first=None
             summary=f'{"审核模型复判" if reviewer else "自动复读"} {attempted} 题，解决 {resolved} 题；本次处理有 {remaining} 题仍需核对。'
+            if failures:
+                summary+=' 第 3 步可选中未批成功的纸张，点击「只补扫选中一张」，再试批该份。'
             self.progress_text.set(summary)
             if failures:self.show_text('批改与自动复核记录',summary+'\n\n'+'\n'.join(failures))
+            if selected is not None:
+                if first is not None:self.reviewpane.show_trial(self.project['runs'][first])
+                return
             if self.project.get('teacher_stack_batch')==bid and self.settings().get('roster_auto',True):
                 batch=next(b for b in self.project['batches'] if b['id']==bid)
                 classroom_id=(batch.get('classroom') or {}).get('id')
                 classroom=next((c for c in self.active_classes() if c['id']==classroom_id),None)
                 if classroom:self.start_roster_matching(batch,classroom,online=self.settings().get('roster_online',True))
-        self.worker(job,done)
+        self.worker(job,done,grading_task=True)
     def test_model_pair(self,guided=False):
         if self.locked():return
         from core.auto_review import grade_with_review
@@ -1069,6 +1236,7 @@ class Workflow:
             ('打印连接设置',self.printer_setup),('Windows 打印设置',self.windows_print_settings),
             ('记录人工确认打印完成',self.confirm_print),('导出整批批注、清单及统计',self.export_all_batch)])
         more.pack(side='right')
+        ttk.Button(top,text='错题画圈 / 打叉',command=self.mark_settings).pack(side='right',padx=6)
         self.print_summary=tk.StringVar(value='尚未选择批次')
         status=ttk.Frame(f);status.pack(fill='x',pady=(4,12))
         self.print_status_label=ttk.Label(status,textvariable=self.print_summary,wraplength=650,justify='left')
@@ -1146,6 +1314,9 @@ class Workflow:
         else:
             text=f'{len(active)} 份作业 · {len(runs)} 份已批改 · {len(pending)} 题待复核'
             if not (missing or pending):text+=' · 可准备输出'
+            options=mark_options(getattr(self,'mark_options',None))
+            text+=' · 错题画叉' if options['wrong']=='cross' else ' · 错题画圈'
+            if options['hide_correct']:text+=' · 正确不留痕，套印请关闭跳过空白页'
             self.print_summary.set(text)
         if pending:
             self.print_next.configure(text=f'去第 4 步核对 {len(pending)} 题 →',command=self.jump_to_review)
@@ -1171,7 +1342,11 @@ class Workflow:
             pdf.state(['!disabled'] if ready else ['disabled'])
     def jump_to_review(self):
         self.tabs.select(3)
-        if self.locked():return
+        try:
+            blocked=self.locked(allow_grading=True)
+        except TypeError:
+            blocked=self.locked()
+        if blocked:return
         try:self.reviewpane.next_issue(batch_id=self.selected_batch(),include_unapproved=True)
         except ValueError as e:messagebox.showinfo('暂不能复核',str(e))
     def export_all_batch(self):
@@ -1186,22 +1361,44 @@ class Workflow:
             plans={side:self._face_plan(bid,side,require_calibration=False) for side in sides}
             folder=filedialog.askdirectory(title='选择整批导出文件夹')
             if not folder:return
-            stamp=time.strftime('%Y%m%d_%H%M%S');exported=[]
-            for side,plan in plans.items():
-                job=self.write_batch_face(bid,side,plan,folder);exported.append(Path(job['path']).name)
-            # Also export per-question stats CSV
-            runs=latest_runs(self.project,bid);total=sum(s.get('batch_id')==bid and not s.get('excluded') for s in self.project['submissions']);rows=[]
-            for q in self.project['questions']:
-                rs=[r for run in runs.values() for r in run['results'] if r['id']==q['id']]
-                valid=[r for r in rs if r['verdict'] in DECIDED and not output_issue(r)]
-                correct=sum(r['verdict']=='correct' for r in valid)
-                partial=sum(r['verdict']=='partial' for r in valid)
-                credit=sum(map(score,valid))
-                rows.append([q['id'],q['label'],len(valid),correct,len(valid)-correct-partial,total-len(valid),f'{credit/len(valid):.1%}' if valid else '未审核',partial])
-            stat_path=Path(folder)/f'{stamp}_本批次逐题统计.csv'
-            with stat_path.open('w',encoding='utf-8-sig',newline='') as fp:w=csv.writer(fp);w.writerow(['题号ID','题号','已审核人数','正确','错误','待审核或未完成','正确率（已审核，半对计半分）','半对']);w.writerows(rows)
-            exported.append(stat_path.name);self.checkpoint();self.update_print_status()
-            self.show_text('整批导出完成',f'已导出到文件夹：{folder}\n\n包含文件：\n'+'\n'.join('• '+n for n in exported)+'\n\n打印设置：16K (195×270mm) · 实际大小100% · 单面。请先试印第一张！')
+            paper=self.paper_size();dev=self.device_settings()
+            offsets={side:offset_for(self.project,bid,side) for side in sides}
+            cals={side:saved_calibration(dev,side,paper) for side in sides}
+            runs=latest_runs(self.project,bid)
+            total=sum(s.get('batch_id')==bid and not s.get('excluded') for s in self.project['submissions'])
+            qs=copy.deepcopy(self.project['questions']);rev=self.project['revision'];snap=self.print_snapshot(bid)
+            stamp=time.strftime('%Y%m%d_%H%M%S')
+            progress=lambda msg:self.events.put(('progress',msg))
+            def job():
+                jobs=[];exported=[]
+                for side,plan in plans.items():
+                    sig=build_print_signature(plan,side,paper,offsets[side],cals[side])
+                    output=write_face_pdf(plan,side,paper,offsets[side],Path(folder),cals[side],progress=progress)
+                    remember_print_pdf(side,sig,output)
+                    path,manifest,sha=output
+                    jobs.append({'id':uuid.uuid4().hex,'batch_id':bid,'side':side,'path':str(path),'order':manifest,
+                                 'status':'已导出未确认打印','revision':rev,'sha256':sha,'snapshot':snap})
+                    exported.append(Path(path).name)
+                rows=[]
+                for q in qs:
+                    rs=[r for run in runs.values() for r in run['results'] if r['id']==q['id']]
+                    valid=[r for r in rs if r['verdict'] in DECIDED and not output_issue(r)]
+                    correct=sum(r['verdict']=='correct' for r in valid)
+                    partial=sum(r['verdict']=='partial' for r in valid)
+                    credit=sum(map(score,valid))
+                    rows.append([q['id'],q['label'],len(valid),correct,len(valid)-correct-partial,total-len(valid),f'{credit/len(valid):.1%}' if valid else '未审核',partial])
+                stat_path=Path(folder)/f'{stamp}_本批次逐题统计.csv'
+                with stat_path.open('w',encoding='utf-8-sig',newline='') as fp:w=csv.writer(fp);w.writerow(['题号ID','题号','已审核人数','正确','错误','待审核或未完成','正确率（已审核，半对计半分）','半对']);w.writerows(rows)
+                exported.append(stat_path.name)
+                return jobs,exported
+            def done(res):
+                jobs,exported=res
+                self.project.setdefault('print_jobs',[]).extend(jobs)
+                if jobs:self.last_pdf=jobs[-1]['path']
+                self.checkpoint();self.update_print_status()
+                from core.equipment import paper_label
+                self.show_text('整批导出完成',f'已导出到文件夹：{folder}\n\n包含文件：\n'+'\n'.join('• '+n for n in exported)+f'\n\n打印设置：{paper_label(paper)} · 实际大小100% · 单面。请先试印第一张！')
+            self.worker(job,done)
         except Exception as e:messagebox.showerror('暂不能整批导出',str(e))
     def write_batch_face(self,bid,side,plan,folder):
         paper=self.paper_size();xy=offset_for(self.project,bid,side)
@@ -1224,7 +1421,9 @@ class Workflow:
         return bool(var and var.get())
 
     def _face_plan(self,bid,side,require_calibration=True):
-        return print_plan(self.project,bid,side,self._reverse_face(side),require_calibration)
+        plan=print_plan(self.project,bid,side,self._reverse_face(side),require_calibration)
+        options=mark_options(getattr(self,'mark_options',None))
+        return [dict(item,marks=options) for item in plan]
 
     def export_graded(self):
         if self.locked():return
@@ -1234,7 +1433,9 @@ class Workflow:
         path=filedialog.asksaveasfilename(defaultextension='.pdf',filetypes=[('PDF','*.pdf')])
         if path:
             paper=self.paper_size()
-            self.worker(lambda:export(self.project,bid,paper,path),lambda _:messagebox.showinfo('已导出',path))
+            options=mark_options(getattr(self,'mark_options',None))
+            progress=lambda msg:self.events.put(('progress',msg))
+            self.worker(lambda:export(self.project,bid,paper,path,marks=options,progress=progress),lambda _:messagebox.showinfo('已导出',path))
 
     def export_batch(self,side):
         if self.locked():return
@@ -1242,17 +1443,37 @@ class Workflow:
             bid=self.selected_batch();plan=self._face_plan(bid,side,require_calibration=False)
             folder=filedialog.askdirectory(title='选择输出文件夹')
             if not folder:return
-            job=self.write_batch_face(bid,side,plan,folder)
-            self.show_text('放纸清单','仅批注 PDF：'+job['path']+'\n\n'+'\n'.join(f"{x['输出序号']}：{x['纸张编号']}" for x in job['order']))
+            paper=self.paper_size();xy=offset_for(self.project,bid,side)
+            correction=saved_calibration(self.device_settings(),side,paper)
+            rev=self.project['revision'];snap=self.print_snapshot(bid)
+            progress=lambda msg:self.events.put(('progress',msg))
+            def job():
+                signature=build_print_signature(plan,side,paper,xy,correction)
+                output=write_face_pdf(plan,side,paper,xy,Path(folder),correction,progress=progress)
+                remember_print_pdf(side,signature,output)
+                path,manifest,sha=output
+                return {'id':uuid.uuid4().hex,'batch_id':bid,'side':side,'path':str(path),'order':manifest,
+                        'status':'已导出未确认打印','revision':rev,'sha256':sha,'snapshot':snap}
+            def done(job_rec):
+                self.project.setdefault('print_jobs',[]).append(job_rec);self.last_pdf=job_rec['path']
+                self.checkpoint();self.update_print_status()
+                self.show_text('放纸清单','仅批注 PDF：'+job_rec['path']+'\n\n'+'\n'.join(f"{x['输出序号']}：{x['纸张编号']}" for x in job_rec['order']))
+            self.worker(job,done)
         except Exception as e:messagebox.showerror('暂不能输出',str(e))
 
     def preview_batch(self,side):
         if self.locked():return
         try:
             bid=self.selected_batch();plan=self._face_plan(bid,side,require_calibration=False)
-            path,_,_=write_face_pdf(plan,side,self.paper_size(),offset_for(self.project,bid,side),default_print_dir(),saved_calibration(self.device_settings(),side,self.paper_size()))
-            if os.name=='nt':os.startfile(path)
-            else:messagebox.showinfo('批注PDF',str(path))
+            paper=self.paper_size();xy=offset_for(self.project,bid,side)
+            correction=saved_calibration(self.device_settings(),side,paper)
+            def job():
+                (path,_,_),_=print_artifact(plan,side,paper,xy,default_print_dir(),correction)
+                return path
+            def done(path):
+                if os.name=='nt':os.startfile(path)
+                else:messagebox.showinfo('批注PDF',str(path))
+            self.worker(job,done)
         except Exception as e:messagebox.showerror('暂不能查看',str(e))
 
     def confirm_print_setup(self,side,plan,printer,paper,removed,needs_first):
@@ -1278,6 +1499,8 @@ class Workflow:
         for label in ['↑ '+face+'朝上','↓ '+face+'朝下']:
             ttk.Radiobutton(directions,text=label,variable=direction,value=label).pack(side='left',padx=(0,12))
         instructions=['关闭驱动中的「逆序打印」。']
+        if mark_options(plan[0].get('marks'))['hide_correct']:
+            instructions.append('正确题不留痕。请关闭打印机的「跳过空白页」，全对的纸也要依序放入。')
         swapped=[str(item['sheet_no']) for item in plan if any(
             pg.get('duplex_swapped') for pg in self.project['submissions'][item['submission']]['pages'])]
         if swapped:
@@ -1319,7 +1542,8 @@ class Workflow:
                     show(self.root)
                 return
             paper=self.paper_size()
-            needs_first=not print_position_confirmed(s['printer_name'],paper)
+            adjusted=self.project['blank'][side-1].get('scan_policy')=='fit' if side<=len(self.project['blank']) else False
+            needs_first=not print_position_confirmed(s['printer_name'],paper) or (adjusted and not calibration_valid(self.project,bid,side))
             removed=[x['name'] for x in self.project['submissions'] if x.get('batch_id')==bid and x.get('excluded')]
             previous_reverse=self._reverse_face(side)
             reverse=self.confirm_print_setup(side,plan,s['printer_name'],paper,removed,needs_first)
@@ -1802,7 +2026,7 @@ class Workflow:
     def print_snapshot(self,bid):
         runs={index:{key:run.get(key) for key in ('results','registrations','coordinate_space','revision')}
               for index,run in latest_runs(self.project,bid).items()}
-        data={'runs':runs,'settings':self.device_settings(),'revision':self.project['revision'],'submissions':[(i,s.get('excluded',False)) for i,s in enumerate(self.project['submissions']) if s.get('batch_id')==bid],'calibration':self.project.get('calibrations',{}).get(bid),'paper_frames':self.project.get('batch_print_frames',{}).get(bid)}
+        data={'runs':runs,'marks':mark_options(getattr(self,'mark_options',None)),'settings':self.device_settings(),'revision':self.project['revision'],'submissions':[(i,s.get('excluded',False)) for i,s in enumerate(self.project['submissions']) if s.get('batch_id')==bid],'calibration':self.project.get('calibrations',{}).get(bid),'paper_frames':self.project.get('batch_print_frames',{}).get(bid)}
         return hashlib.sha256(json.dumps(data,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
     def printer_setup(self):
         if self.locked():return

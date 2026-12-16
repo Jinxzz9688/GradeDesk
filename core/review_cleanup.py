@@ -4,6 +4,10 @@ from core.choices import single_letter
 from core.marks import DECIDED, init_mark, valid_box
 
 MULTI_NOTE='此题印刷稿含多个答题位，但未能唯一对应答案；请核对各空'
+STALE_AUTO_LAYOUT_NOTES=frozenset((
+    '未唯一匹配印刷题干，沿用AI候选区域，需检查',
+    '未确定答题空间，沿用AI候选区域，需检查',
+))
 
 
 def single_slot(q):
@@ -27,7 +31,232 @@ def normalize_question(q):
         q.pop('read_region',None)
         q['anchor']=[(b[0]+b[2])/2,(b[1]+b[3])/2]
         return True
+    if (q.get('auto_layout_note') and (q.get('layout_source')=='manual' or q.get('layout_confirmed') is True)
+            and valid_box(q.get('write_box')) and not q.get('native_multi_review')
+            and not q.get('native_binding_conflict')):
+        q.pop('auto_layout_note',None)
+        return True
     return False
+
+
+def clear_stale_manual_layout_review(q,r,entry=None):
+    from core.answer_location import reliable_question
+    from core.dual_review import _text
+    if (not reliable_question(q) or q.get('auto_layout_note') or q.get('native_multi_review')
+            or q.get('native_binding_conflict') or not r.get('geometry_review')
+            or r.get('position_pending') or not valid_box(r.get('mark_box'))
+            or r.get('verdict') not in DECIDED or r.get('uncertain') or r.get('is_blank')
+            or r.get('mapping_note') not in STALE_AUTO_LAYOUT_NOTES
+            or any(r.get(k) for k in ('reviewed','teacher_verdict','manual_mark','revision_state',
+                                      'other_choice_box','crop_suspect','source_location_conflict',
+                                      'model_request_failed','candidate_source'))):
+        return False
+    if entry:
+        if entry.get('state')=='conflict':return False
+        second=entry.get('second')
+        if second is not None:
+            if second.get('model_request_failed') or second.get('verdict')!=r['verdict']:
+                return False
+            if _text(second,q)!=_text(r,q):return False
+    r.update(geometry_review=False,mapping_note='题框已确认，沿用一致的识别结果')
+    if entry and entry.get('state')=='uncertain' and entry.get('second'):
+        entry['state']='agreed'
+        if entry.get('first'):entry['first']['geometry_review']=False
+        entry['second']['geometry_review']=False
+    return True
+
+
+def reconcile_saved_precision(r,q,entry,prec_entry):
+    from copy import deepcopy
+    from core.answer_location import reliable_question
+    from core.dual_review import reconcile_tie
+    from core.layout import review_issue
+    if (not entry or not prec_entry or not prec_entry.get('third')
+            or r.get('verdict')!='needs_review'
+            or any(r.get(k) for k in ('reviewed','teacher_verdict','manual_mark',
+                                      'tf_status','revision_expert','glyph_expert'))):
+        return False
+    stale_ok=(reliable_question(q) and not q.get('auto_layout_note')
+              and not q.get('native_multi_review') and not q.get('native_binding_conflict')
+              and r.get('mapping_note') in STALE_AUTO_LAYOUT_NOTES)
+    def clean(row):
+        if not row:return None
+        copy=deepcopy(row)
+        if (stale_ok and copy.get('geometry_review') and not copy.get('position_pending')
+                and valid_box(copy.get('mark_box')) and not copy.get('uncertain')
+                and not any(copy.get(k) for k in ('revision_state','source_location_conflict',
+                                                  'crop_suspect','other_choice_box','model_request_failed'))):
+            copy['geometry_review']=False
+        return copy
+    first,second,third=(clean(entry.get('first')),clean(entry.get('second')),clean(prec_entry.get('third')))
+    settled,state=reconcile_tie(r,first,second,third,q)
+    if state!='resolved' or review_issue(settled):
+        return False
+    style=r.get('check_style')
+    r.clear()
+    r.update(settled,reviewed=True)
+    if style and not r.get('check_style'):r['check_style']=style
+    prec_entry['state']='resolved'
+    return True
+
+
+def restore_saved_empty_answers(run,questions,templates,paper):
+    from core.answer_location import reliable_question
+    from core.geometry import decode
+    from core.ink import analyze_ink, ink_reference_page
+    from core.layout import place_mark, review_issue
+    from core.pipeline import confirm_empty_spelling
+    from core.print_geometry import needs_paper_frame
+
+    if run.get('coordinate_space')!='template':return 0
+    byid={q['id']:q for q in questions}
+    audits=run.get('dual_review',{}).get('items',{})
+    precs=run.get('precision_review',{}).get('items',{})
+    fixed=0
+    for side,reg in run.get('registrations',{}).items():
+        page=int(side)
+        if not 1<=page<=len(templates):continue
+        template=templates[page-1]
+        aligned=run.get('review_pages',{}).get(side)
+        reference=ink_reference_page(template)
+        if (not aligned or not reg.get('alignment_checked') or reg.get('print_frame')
+            or reg.get('mode')=='ai_local' or reference is None
+            or needs_paper_frame(template,paper)):continue
+        spelling_blanks=[]
+        plain_blanks=[]
+        for r in run.get('results',()):
+            if r.get('page')!=page or any(r.get(k) for k in ('reviewed','teacher_verdict','manual_mark','revision_state')):
+                continue
+            q=byid.get(r['id'],{})
+            if not reliable_question(q) or q.get('auto_layout_note') or q.get('native_multi_review'):
+                continue
+            entry=audits.get(r['id'],{})
+            prec=precs.get(r['id'],{})
+            passes=[p for p in (entry.get('first'),entry.get('second'),prec.get('third')) if p and not p.get('model_request_failed')]
+            if (r.get('spelling_checked') and r.get('note')=='有笔迹或位置不明确，无法确认留空'
+                    and not (r.get('transcription') or '').strip()
+                    and all(not (p.get('transcription') or '').strip() and not p.get('literal_chars') for p in passes)):
+                spelling_blanks.append(r)
+            elif (r.get('is_blank') is True and r.get('verdict')=='incorrect' and not r.get('uncertain')
+                    and r.get('geometry_review')
+                    and (r.get('candidate_source')=='printed_anchor' or r.get('mapping_note') in STALE_AUTO_LAYOUT_NOTES)
+                    and not r.get('position_pending') and not q.get('answer_slot')
+                    and all(p.get('is_blank') is True and not (p.get('transcription') or '').strip() for p in passes)):
+                plain_blanks.append(r)
+        if not spelling_blanks and not plain_blanks:continue
+        peers=[q for q in questions if q.get('page')==page]
+        try:
+            ref,scan=decode(reference),decode(aligned)
+            evidence=analyze_ink(ref,scan,peers,reg)
+        except (OSError,ValueError):continue
+        for r in spelling_blanks:
+            q=byid[r['id']];e=evidence.get(r['id'],{})
+            if not ((e.get('ink_state')=='no_ink' and not valid_box(e.get('ink_bbox')))
+                    or confirm_empty_spelling(q,e,scan,ref,peers)):
+                continue
+            trial=dict(r,is_blank=True,uncertain=False,verdict='incorrect',reason='本题未作答',
+                       note='本地对照空白底图确认未作答',local_blank_confirmed=True,
+                       geometry_review=False,answer_bbox=None,ink_bbox=None,ink_state='no_ink',
+                       mapping_note='未定位到本题笔迹',
+                       print_number_bbox=q.get('number_bbox') or q.get('write_box'))
+            for k in ('candidate_source','candidate_bbox'):trial.pop(k,None)
+            place_mark(trial,q,paper)
+            if not review_issue(trial):
+                r.clear();r.update(trial);fixed+=1
+        for r in plain_blanks:
+            q=byid[r['id']];e=evidence.get(r['id'],{})
+            if e.get('ink_state')!='no_ink' or valid_box(e.get('ink_bbox')):continue
+            trial=dict(r,geometry_review=False,mapping_note='未定位到本题笔迹',
+                       print_number_bbox=q.get('number_bbox') or q.get('write_box'))
+            for k in ('candidate_source','candidate_bbox'):trial.pop(k,None)
+            place_mark(trial,q,paper)
+            if not review_issue(trial):
+                r.clear();r.update(trial);fixed+=1
+    return fixed
+
+
+def restore_saved_rewrite_locations(run,questions,templates,paper):
+    """Recover verified retained-ink marks for saved decided rewrites without moving teacher marks."""
+    from core.auto_review import final_locations_disagree
+    from core.dual_review import _text
+    from core.geometry import decode
+    from core.ink import ink_reference_page
+    from core.layout import place_mark, review_issue
+    from core.print_geometry import needs_paper_frame
+    from core.revisions import checked_revision
+
+    if run.get('coordinate_space')!='template':return 0
+    byid={q['id']:q for q in questions}
+    originals={r['id']:r for r in run.get('original_results',())}
+    audits=run.get('dual_review',{}).get('items',{})
+    precs=run.get('precision_review',{}).get('items',{})
+    fixed=0
+
+    # 1. Relaxed agreement for saved location-disagreement-only holds where text & verdict agreed.
+    for r in run.get('results',()):
+        if (r.get('mapping_note')!='两遍对保留答案的定位范围不一致，请确认最终作答的落点'
+                or r.get('verdict') not in DECIDED or r.get('uncertain') or r.get('position_pending')
+                or not valid_box(r.get('mark_box'))
+                or any(r.get(k) for k in ('reviewed','teacher_verdict','manual_mark','other_choice_box'))):
+            continue
+        q=byid.get(r['id'],{})
+        entry=audits.get(r['id'],{})
+        first,second=entry.get('first'),entry.get('second')
+        if (first and second and not second.get('model_request_failed')
+                and first.get('verdict')==second.get('verdict')==r['verdict']
+                and _text(first,q)==_text(second,q)==_text(r,q)
+                and not final_locations_disagree(first,second)):
+            r.update(geometry_review=False,mapping_note='已跳过划掉的字，只在保留的新答案上落笔')
+            if entry.get('state')=='uncertain':entry['state']='agreed'
+            fixed+=1
+
+    # 2. Recover missing final_answer_bbox for saved decided replaced rewrites via ink snapping.
+    for side,reg in run.get('registrations',{}).items():
+        page=int(side)
+        if not 1<=page<=len(templates):continue
+        template=templates[page-1]
+        aligned=run.get('review_pages',{}).get(side)
+        reference=ink_reference_page(template)
+        if (not aligned or not reg.get('alignment_checked') or reg.get('print_frame')
+            or reg.get('mode')=='ai_local' or reference is None
+            or needs_paper_frame(template,paper)):continue
+        candidates=[r for r in run.get('results',()) if r.get('page')==page
+                    and r.get('revision_state')=='replaced' and not valid_box(r.get('final_answer_bbox'))
+                    and r.get('verdict') in DECIDED and not r.get('uncertain') and not r.get('is_blank')
+                    and (r.get('transcription') or '').strip()
+                    and not any(r.get(k) for k in ('reviewed','teacher_verdict','manual_mark',
+                                                   'other_choice_box','crop_suspect','source_location_conflict'))]
+        if not candidates:continue
+        peers=[q for q in questions if q.get('page')==page]
+        try:ref,scan=decode(reference),decode(aligned)
+        except (OSError,ValueError):continue
+        for r in candidates:
+            qid=r['id'];q=byid.get(qid,{})
+            entry=audits.get(qid,{});prec=precs.get(qid,{})
+            if entry.get('state')=='conflict':continue
+            second=entry.get('second')
+            if second and not second.get('model_request_failed'):
+                if _text(second,q)!=_text(r,q):continue
+            sources=[s for s in (prec.get('third'),second,entry.get('first'),originals.get(qid),r)
+                     if s and valid_box(s.get('source_answer_bbox')) and valid_box(s.get('read_box'))
+                     and _text(s,q)==_text(r,q)]
+            found=None
+            for src in sources:
+                fake=dict(src,revision='replaced',final_answer_bbox=src['source_answer_bbox'],
+                          uncertain=False,is_blank=False)
+                _,box=checked_revision(fake,q,peers,src['read_box'],scan,ref,None)
+                if valid_box(box):
+                    found=box;break
+            if not valid_box(found):continue
+            trial=dict(r,final_answer_bbox=found,ink_bbox=found,answer_bbox=found,
+                       geometry_review=False,position_pending=False,
+                       mapping_note='已自动定位改写后保留的新答案')
+            place_mark(trial,q,paper)
+            if not review_issue(trial):
+                r.clear();r.update(trial)
+                if entry.get('state')=='uncertain':entry['state']='agreed'
+                fixed+=1
+    return fixed
 
 
 def clear_stale_review(q,r):
@@ -180,6 +409,7 @@ def repair_saved_review(project):
         if run.get('revision')!=project.get('revision'):continue
         original={r['id']:r for r in run.get('original_results',())}
         entries=run.get('dual_review',{}).get('items',{})
+        precs=run.get('precision_review',{}).get('items',{})
         for r in run.get('results',[]):
             if not r.get('check_style'):
                 init_mark(r);styles+=1
@@ -189,7 +419,8 @@ def repair_saved_review(project):
                     r['mapping_note']=r['mapping_note'].replace(old,'已读到作答文字，尚未从扫描图确认批注位置')
             q=byid.get(r['id'],{})
             first=original.get(r['id'],{})
-            if (entries.get(r['id'],{}).get('state')=='missing'
+            entry=entries.get(r['id'],{})
+            if (entry.get('state')=='missing'
                 and r.get('reason')=='拟扣分的作答未完成复读，请核对原字迹后判分'
                 and not any(r.get(k) for k in ('reviewed','manual_mark','teacher_verdict','geometry_review','position_pending','revision_state','source_location_conflict','crop_suspect'))
                 and first.get('verdict')=='incorrect' and clear_deduction(first)
@@ -197,8 +428,59 @@ def repair_saved_review(project):
                 and (choice_verdict(q,r) or {}).get('verdict')=='incorrect'):
                 r.update(verdict='incorrect',reason='框内选项清晰，与已确认答案不同')
                 fixed+=1
-            if clear_stale_review(byid.get(r['id'],{}),r):fixed+=1
+            if (r.get('verdict')=='needs_review' and entry.get('state')=='conflict'
+                and not any(r.get(k) for k in ('reviewed','manual_mark','teacher_verdict','uncertain'))
+                and single_letter(entry.get('first',{}).get('transcription'))
+                and single_letter(entry.get('first',{}).get('transcription'))==single_letter((entry.get('second') or {}).get('transcription'))):
+                grade=choice_verdict(q,{'transcription':single_letter(entry['first']['transcription']),'uncertain':False})
+                if grade and grade['verdict'] in DECIDED:
+                    r.update(grade)
+                    entry['state']='agreed' if not r.get('geometry_review') and not r.get('position_pending') else 'uncertain'
+                    fixed+=1
+            if clear_stale_review(q,r):fixed+=1
+            if clear_stale_manual_layout_review(q,r,entry or None):fixed+=1
+            if reconcile_saved_precision(r,q,entry,precs.get(r['id'])):fixed+=1
+        fixed+=restore_saved_empty_answers(run,project['questions'],project.get('blank',[]),paper)
+        fixed+=restore_saved_rewrite_locations(run,project['questions'],project.get('blank',[]),paper)
         fixed+=restore_saved_safe_marks(run,project['questions'],project.get('blank',[]),paper)
+        from core.layout import place_mark
+        for r in run.get('results',[]):
+            q=byid.get(r['id'],{})
+            # Clear stale geometry_review / replaced flags on confirmed blank incorrect rows.
+            if (r.get('is_blank') and r.get('verdict')=='incorrect'
+                    and not any(r.get(k) for k in ('teacher_verdict','manual_mark','other_choice_box'))
+                    and r.get('ink_state')!='ink' and not valid_box(r.get('ink_bbox')) and not valid_box(r.get('final_answer_bbox'))):
+                if r.get('revision_state')=='replaced':
+                    e=entries.get(r['id'],{});pe=precs.get(r['id'],{})
+                    passes=[x for x in (e.get('first'),e.get('second'),pe.get('third')) if x]
+                    if passes and all(x.get('verdict')=='incorrect' and x.get('is_blank') for x in passes):
+                        r.pop('revision_state',None)
+                        if not valid_box(r.get('print_number_bbox')) and valid_box(q.get('number_bbox') or q.get('write_box')):
+                            r['print_number_bbox']=(q.get('number_bbox') or q.get('write_box'))[:]
+                        place_mark(r,q,paper)
+                        r['geometry_review']=False;r['position_pending']=False
+                        fixed+=1
+                if r.get('geometry_review') and not r.get('position_pending') and valid_box(r.get('mark_box')) and r.get('revision_state') not in ('replaced','ambiguous'):
+                    r['geometry_review']=False
+                    fixed+=1
+            # Clear stale geometry_review on decided rewrites that already have a valid final_answer_bbox.
+            if (r.get('verdict') in DECIDED and r.get('revision_state')=='replaced'
+                    and valid_box(r.get('final_answer_bbox')) and valid_box(r.get('mark_box'))
+                    and r.get('geometry_review') and not r.get('position_pending')
+                    and not any(r.get(k) for k in ('other_choice_box','source_location_conflict','crop_suspect','model_request_failed'))):
+                r['geometry_review']=False
+                fixed+=1
+            # For any clearly decided answer still held only for position, place a safe mark inside the question box.
+            if (r.get('verdict') in DECIDED and (r.get('geometry_review') or r.get('position_pending'))
+                    and r.get('uncertain') is False and r.get('revision_state')!='ambiguous'
+                    and not any(r.get(k) for k in ('teacher_verdict','manual_mark','other_choice_box','crop_suspect',
+                                                   'source_location_conflict','model_request_failed'))):
+                from core.layout import place_safe_mark
+                if place_safe_mark(r,q,paper):
+                    fixed+=1
+            # Uncontested items do not require manual re-confirmation.
+            if not r.get('reviewed') and r.get('verdict') in DECIDED and not review_issue(r) and valid_box(r.get('mark_box')):
+                r['reviewed']=True
         if 'auto_review_summary' in run:
             run['auto_review_summary']['remaining']=sum(bool(review_issue(r)) for r in run.get('results',()))
     return fixed,styles

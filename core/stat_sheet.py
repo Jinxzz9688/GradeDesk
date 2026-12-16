@@ -189,6 +189,8 @@ def summary_card(c,r,stats,color):
 
 
 def base_image(template):
+    if template.get('answer_mode') and not template.get('student_consensus'):
+        raise ValueError('当前底图来自学生原卷，为避免公开学生作答，请先选择同一套空白试题作讲评底图。')
     if template.get('report_teacher_sheet'):
         clean=template.get('clean_reference')
         if clean:return clean

@@ -13,6 +13,8 @@ from core.regions import section as section_key
 def ink_reference_page(template):
     if template.get('teacher_layout') in ('colour','consensus') and template.get('clean_reference'):
         return template['clean_reference']
+    if template.get('student_consensus'):
+        return template.get('clean_reference') or template
     return template if template.get('paper_reference')=='physical_blank_v093' else None
 
 

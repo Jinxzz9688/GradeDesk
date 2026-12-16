@@ -31,13 +31,22 @@ def _support(src,dst):
 def check_stack_order(pages,progress):
     """No global reshuffling; only swap when BOTH opposite matches are unique."""
     if len(pages)<4 or len(pages)%2:return pages
-    templates=[_features(p) for p in pages[:2]]
+    from core.scan_size import scan_problem
+    start=next((i for i in range(0,len(pages),2) if not scan_problem(pages[i:i+2],teacher=True)),None)
+    if start is None:return pages
+    templates=[_features(p) for p in pages[start:start+2]]
     out=pages[:]
-    for index in range(2,len(pages),2):
-        progress(f'核验双面页序 · {index//2}/{len(pages)//2-1}')
+    def reversed_pair(index):
+        if scan_problem(pages[index:index+2]):return False
         a=_features(pages[index])
-        if _support(templates[0],a) or not _support(templates[1],a):continue
+        if _support(templates[0],a) or not _support(templates[1],a):return False
         b=_features(pages[index+1])
-        if _support(templates[1],b) or not _support(templates[0],b):continue
-        out[index:index+2]=[dict(p,duplex_swapped=True) for p in (pages[index+1],pages[index])]
+        return not _support(templates[1],b) and _support(templates[0],b)
+    from concurrent.futures import ThreadPoolExecutor
+    indices=range(start+2,len(pages),2)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for index,swap in zip(indices,pool.map(reversed_pair,indices)):
+            progress(f'核验双面页序 · {index//2}/{len(pages)//2-1}')
+            if swap:
+                out[index:index+2]=[dict(p,duplex_swapped=True) for p in (pages[index+1],pages[index])]
     return out

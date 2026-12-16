@@ -276,23 +276,27 @@ def grade(config,questions,pages,record_callback=lambda r:None):
   init_mark(item,q);results.append(item)
  return results
 
-def overlay_pdf(results,mapping,width,height,dx=0,dy=0,backgrounds=None,calibration=None,projection=None):
+def draw_overlay_pages(doc,results,mapping,width,height,dx=0,dy=0,backgrounds=None,calibration=None,projection=None,marks=None):
+ from core.marks import mark_options,cross_lines
+ from core.print_calibration import command_point
+ from core.print_reframe import project_point
+ style_options=mark_options(marks)
  if not all(finite(v) for v in [width,height,dx,dy]) or width<50 or height<50:raise ValueError('纸张或补偿值无效')
  if any(r.get('geometry_review') for r in results):raise ValueError('还有批注位置待确认，请先核对橙色标记')
- if not results or any(not r.get('reviewed') for r in results):raise ValueError('请先审核结果')
+ if not results:raise ValueError('请先审核结果')
+ if any(r.get('verdict') not in DECIDED for r in results):raise ValueError('还有未解决的待确认题')
  for r in results:init_mark(r)
  if any(r.get('position_pending') for r in results):raise ValueError('还有批注未定位，请从题目下拉框选择并点击作答位置')
- if any(r['verdict'] not in DECIDED for r in results):raise ValueError('还有未解决的待确认题')
- doc=fitz.open();mm=72/25.4
+ mm=72/25.4
  for i,pno in enumerate(mapping):
   pg=doc.new_page(width=width*mm,height=height*mm)
-  if backgrounds:pg.insert_image(pg.rect,stream=pdf_image_bytes(backgrounds[i]))
+  if backgrounds:
+   bg=backgrounds[i]
+   pg.insert_image(pg.rect,stream=bytes(bg) if isinstance(bg,(bytes,bytearray)) else pdf_image_bytes(bg))
   for r in results:
    if r['page']!=pno:continue
    init_mark(r)
    b=r['mark_box'];box=[b[0]*width,b[1]*height,b[2]*width,b[3]*height]
-   from core.print_calibration import command_point
-   from core.print_reframe import project_point
    def point(x,y):
     if projection is not None:
      x,y=project_point(x/width,y/height,projection)
@@ -303,7 +307,11 @@ def overlay_pdf(results,mapping,width,height,dx=0,dy=0,backgrounds=None,calibrat
     raise ValueError(f"{r['id']}批注超出纸面，请调整位置或打印校准")
    def pdf_point(x,y):
     a,b=point(x,y);return fitz.Point(a*mm,b*mm)
-   if r['verdict'] in CHECK_VERDICTS:
+   if r['verdict']=='correct' and style_options['hide_correct']:continue
+   if r['verdict']=='incorrect' and style_options['wrong']=='cross':
+    for a,b in cross_lines(box):
+     pg.draw_line(pdf_point(*a),pdf_point(*b),color=(1,0,0),width=.43*mm,lineCap=1)
+   elif r['verdict'] in CHECK_VERDICTS:
     style=r.get('check_style','轻快勾')
     paths=[check_points(style,box)]
     if r['verdict']=='partial':paths.append(partial_slash_points(style,box))
@@ -317,7 +325,11 @@ def overlay_pdf(results,mapping,width,height,dx=0,dy=0,backgrounds=None,calibrat
     pts=[pdf_point(x+w*math.cos(i*math.tau/72),y+h*math.sin(i*math.tau/72)) for i in range(73)]
     pg.draw_polyline(pts,color=(1,0,0),width=.4*mm)
    else:pg.draw_oval(fitz.Rect(*pdf_point(box[0],box[1]),*pdf_point(box[2],box[3])),color=(1,0,0),width=.4*mm)
- return doc.tobytes()
+
+def overlay_pdf(results,mapping,width,height,dx=0,dy=0,backgrounds=None,calibration=None,projection=None,marks=None):
+ with fitz.open() as doc:
+  draw_overlay_pages(doc,results,mapping,width,height,dx,dy,backgrounds=backgrounds,calibration=calibration,projection=projection,marks=marks)
+  return doc.tobytes()
 
 # Shared policy for answer generation, including split reference documents.
 ANSWER_PROMPT += "\n先通读所有试题页和全部补充材料，再逐题回答。同一课文可能分两页或多份文件，依据标题、人物、句子衔接合并阅读；答案依据可以来自任一页。只在缺失内容确实影响该题判断时标needs_context=true，不因没有整篇全文而阻塞已有充分依据的题。翻译、释义、开放表达给出可接受示例与语义评分规则，不要求与教材原文逐字一致；除非题干明确要求。context_note必须说明具体缺哪一段/哪条信息及为何影响本题，不能仅写需要核对原文。一般提醒填review_note，不设needs_context。返回evidence_pages数组列明用到的试题或补充材料页标签。"

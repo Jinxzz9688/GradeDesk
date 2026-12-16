@@ -12,7 +12,7 @@ from PIL import Image
 
 HTML = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>纸羽作业上传</title><style>body{font:18px sans-serif;margin:8%;color:#0e232b}input,button{font-size:18px;max-width:100%}button{background:#0f766e;color:white;border:none;padding:16px}</style>
-<h2>纸羽 · 作业上传</h2>先选教师卷，再按顺序选学生卷。双面请交替选择正面和背面。<p>
+<h2>纸羽 · 作业上传</h2>仅选择教师手写答案时将教师卷排第一，否则只传学生卷。双面请交替选择正面和背面。<p>
 <input id=f type=file accept="image/jpeg,image/png" multiple><p><button id=b>发送到电脑</button><p id=s></p>
 <script>
 const file=document.querySelector('#f'),button=document.querySelector('#b'),statusLine=document.querySelector('#s');
@@ -103,7 +103,7 @@ class Upload(BaseHTTPRequestHandler):
         self.respond(str(len(server.files)))
 
 
-def receive(app,duplex,callback):
+def receive(app,duplex,callback,teacher=True):
     import tkinter as tk
     from tkinter import ttk,messagebox
     from PIL import ImageTk
@@ -131,8 +131,8 @@ def receive(app,duplex,callback):
         win.after(350,refresh)
     refresh()
     def close(importing=False):
-        if importing and (len(server.files)<(4 if duplex else 2) or duplex and len(server.files)%2):
-            messagebox.showinfo('检查张数','至少需要教师和学生各一份，双面需为偶数面。',parent=win)
+        if importing and (len(server.files)<(2 if duplex else 1)*(2 if teacher else 1) or duplex and len(server.files)%2):
+            messagebox.showinfo('检查张数','请按电脑所选答案来源上传完整作业，双面需为偶数面。',parent=win)
             return
         server.shutdown()
         server.server_close()

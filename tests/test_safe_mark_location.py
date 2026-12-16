@@ -40,7 +40,7 @@ class SafeMarkTests(unittest.TestCase):
                     self.assertTrue(.20 <= x < u <= .30 and .20 <= y < v <= .22)
                     self.assertEqual(row['verdict'], verdict)
                     self.assertFalse(row['reviewed'])
-                    self.assertEqual(output_issue(row), '已有判分，尚未通过')
+                    self.assertIsNone(output_issue(row))
 
     def test_answer_uncertainty_and_conflicts_remain_queued(self):
         base = dict(id='q', verdict='correct', uncertain=False, geometry_review=True,

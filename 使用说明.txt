@@ -1,4 +1,4 @@
-纸羽 GradeDesk 2.0 Alpha 3  Windows 64 位预览版
+纸羽 GradeDesk 2.0 Beta 1  Windows 64 位预览版
 
 完整解压后打开 GradeDesk 文件夹，双击 GradeDesk.exe。无需安装 Python。请保留旁边的 _internal 文件夹。
 在「设备与纸张」勾选已有设备，选择纸型。没有扫描仪或打印机也能导入 PDF 和图片，导出电子批改卷。
@@ -6,6 +6,10 @@
 首次用教师答案卷和几张学生卷试批，核对题框、判分和改写落点。套印请选择仅批注 PDF，先在复印件上试印一张。
 设备连不上时请看「设备与纸张」→「设备连不上？」。不要向任何人提供 API Key 或含个人信息的作业。
 移动项目时请把 .gradedesk.json 和同名 .gradedesk.json.assets 目录一起复制。
+
+第 2 步整叠导入后可先试批一份，第 3 步也可选中一张纸试批。第 4 步逐题检查，确认后继续批剩余作业。
+在「设置与高级维护 → 批改符号」选画圈或画叉。设置只改显示与输出，已经导出的 PDF 需重新导出。
+第 4 步「更多工具 → 抽查本批改写与 T/F」可查看包括已判对的题目。请注意，程序可能未识别出所有改写。
 
 项目主页 https://github.com/edyeen/GradeDesk
 详细指南 https://github.com/edyeen/GradeDesk/blob/main/先读这里.md

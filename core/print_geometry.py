@@ -19,7 +19,9 @@ def get_paper_frame(template,scan,paper):
     if size and any(abs(a-b)>1 for a,b in zip(size,paper)):
         raise ValueError('首份扫描的纸张尺寸与打印设置不一致，请按实际纸张重新扫描')
     a=decode(scan)
-    if abs(a.shape[1]/a.shape[0]/(paper[0]/paper[1])-1)>.009:
+    verified_scan=(scan.get('scan_policy') in ('normal','fit') and size==list(paper)
+                   and scan.get('scan_px')==[a.shape[1],a.shape[0]])
+    if not verified_scan and abs(a.shape[1]/a.shape[0]/(paper[0]/paper[1])-1)>.009:
         raise ValueError('首份扫描不是所选纸型的完整纸面，请确认扫描范围')
     source=template.get('clean_reference') or template
     _,reg,_=fit_reference(source,scan)

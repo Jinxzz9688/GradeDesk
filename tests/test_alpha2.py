@@ -51,4 +51,6 @@ class PreviewTests(unittest.TestCase):
                 self.assertTrue(doc[0].get_images())
                 self.assertTrue(doc[0].get_drawings())
             row['reviewed']=False
+            export(project,'b',[210,297],path)
+            row['geometry_review']=True
             with self.assertRaises(ValueError):export(project,'b',[210,297],path)

@@ -107,6 +107,9 @@ def prepare_submission(templates,submission,questions,progress=lambda _:None):
     from core.geometry import register,encode
     mapping=submission['mapping']
     pages=submission['pages']
+    from core.scan_size import scan_problem,dimensions
+    if issue:=scan_problem(templates,teacher=True):raise ValueError('教师卷'+issue)
+    if issue:=scan_problem(pages):raise ValueError('待补扫：'+issue)
     if not mapping or len(mapping)!=len(pages) or len(set(mapping))!=len(mapping) or any(not 1<=p<=len(templates) for p in mapping):
         raise ValueError('扫描页和模板页未正确配对，请核对正反面及张数')
     if submission.get('batch_id') and set(mapping)!=set(range(1,len(templates)+1)):
@@ -166,6 +169,10 @@ def prepare_submission(templates,submission,questions,progress=lambda _:None):
                 reg['mode']=reg.get('mode','registered')
                 reg['accepted']=True
                 reg['alignment_checked']=True
+                if scan.get('scan_mm'):
+                    reg['scan_mm']=scan['scan_mm'][:]
+                    if scan.get('scan_policy') in ('fit','verify'):
+                        reg['alignment_note']=(reg.get('alignment_note','')+' 实扫 '+dimensions(scan)+'，已按模板印刷内容对齐。').strip()
                 if template.get('reference_kind')==STUDENT_REFERENCE:reg['reference_kind']=STUDENT_REFERENCE
                 aligned['name']=f'第{side}面 · 已对齐并裁到{description}'
                 aligned['pdf_mm']=template.get('pdf_mm')
@@ -174,7 +181,8 @@ def prepare_submission(templates,submission,questions,progress=lambda _:None):
             except (ValueError,cv2.error) as exc:faults.append(str(exc))
         else:
             why=next((f for f in faults if '超出扫描范围' in f or '缺少模板印刷内容' in f),faults[-1])
-            raise ValueError(f'第{side}面对齐未通过，整份未发送给模型。{why}；请核对本面页序、纸边和进纸方向。')
+            detail=('实扫 '+dimensions(scan)+'。') if scan.get('scan_mm') else ''
+            raise ValueError(f'第{side}面对齐未通过，整份未发送给模型。{detail}{why}；请核对本面页序、纸边和进纸方向。')
     return prepared
 
 
@@ -186,6 +194,8 @@ def roster_front(template, submission, questions, aligned=None):
     if 1 not in submission.get('mapping', ()):
         raise ValueError('缺少原卷正面')
     raw = submission['pages'][submission['mapping'].index(1)]
+    if raw.get('scan_policy')=='rescan':
+        raise ValueError('正面尺寸异常，补扫后再识别卷头')
     if aligned is None and template:
         try:
             aligned, _ = prepare_submission([template], {'mapping':[1], 'pages':[raw]},

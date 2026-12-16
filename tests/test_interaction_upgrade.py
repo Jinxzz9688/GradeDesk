@@ -201,15 +201,24 @@ class ReviewUpgradeTests(unittest.TestCase):
             pane.press(SimpleNamespace(x=175,y=233))
             located=copy.deepcopy(row)
             self.assertFalse(located['position_pending'])
+            self.assertFalse(located['geometry_review'])
+            self.assertTrue(located['reviewed'])
             pane.quick_verdict('incorrect',advance=False,blank=True)
-            blank=copy.deepcopy(row)
             self.assertTrue(row['is_blank'])
             self.assertEqual(row['transcription'],'')
-            pane.confirm_location()
             self.assertTrue(row['reviewed'])
-            for expected in (blank,located,pending):
+            for expected in (located,pending):
                 self.assertEqual(pane.undo_key(),'break')
                 self.assertEqual(load_project(path)['runs'][0]['results'][0],expected)
+            # Standalone confirm_location still works and is undoable for geometry-only holds.
+            row.update(verdict='correct',position_pending=False,geometry_review=True,reviewed=False,
+                       mark_box=[.2,.2,.3,.25])
+            before_confirm=copy.deepcopy(row)
+            pane.confirm_location()
+            self.assertTrue(row['reviewed'])
+            self.assertFalse(row['geometry_review'])
+            self.assertEqual(pane.undo_key(),'break')
+            self.assertEqual(load_project(path)['runs'][0]['results'][0],before_confirm)
 
     def test_fast_queue_skip_grade_cross_sheet_and_undo(self):
         with tempfile.TemporaryDirectory() as folder:

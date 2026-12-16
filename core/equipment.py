@@ -12,13 +12,38 @@ def paper_mm(value):
     for label,size in PAPERS.items():
         if value in (label,label.split()[0]):return size[:]
     parts=re.split('[,，xX×]',value)
-    if len(parts)!=2 or not all(s.strip().isdigit() and 70<=int(s)<=600 for s in parts):
+    if len(parts)!=2 or not all(re.fullmatch(r'[0-9]+(?:\.[0-9]{1,2})?',s.strip()) and 70<=float(s)<=600 for s in parts):
         raise ValueError('请选择纸型或输入宽×高，例如 190×260，单位毫米，范围 70–600。')
-    return list(map(int,parts))
+    return [int(x) if x.is_integer() else x for x in map(float,parts)]
 
 
 def paper_label(size):
     return next((label for label,dims in PAPERS.items() if dims==size),'×'.join(f'{n:g}' for n in size))
+
+
+def paper_picker(parent,size):
+    """Return a validated size reader. Do not mutate project dimensions while typing."""
+    import tkinter as tk
+    from tkinter import ttk
+    custom='自定义大小（毫米）'
+    label=paper_label(size)
+    selected=tk.StringVar(parent,value=label if label in PAPERS else custom)
+    combo=ttk.Combobox(parent,textvariable=selected,state='readonly',values=[*PAPERS,custom],width=26)
+    combo.pack(fill='x',pady=4)
+    fields=ttk.Frame(parent)
+    inputs=[]
+    for name,value in zip(('宽','高'),size):
+        ttk.Label(fields,text=name).pack(side='left')
+        v=tk.StringVar(parent,value=f'{value:g}')
+        inputs.append(v)
+        ttk.Entry(fields,textvariable=v,width=8).pack(side='left',padx=5)
+        ttk.Label(fields,text='mm').pack(side='left',padx=(0,10))
+    def update(*_):
+        if selected.get()==custom:fields.pack(anchor='w',pady=4)
+        else:fields.pack_forget()
+    selected.trace_add('write',update)
+    update()
+    return lambda:paper_mm('×'.join(v.get() for v in inputs) if selected.get()==custom else selected.get())
 
 
 
@@ -108,10 +133,9 @@ def show(app):
     for i,(key,label) in enumerate(OPTIONS):
         values[key]=tk.BooleanVar(dialog,value=key in app.equipment['items'])
         ttk.Checkbutton(grid,text=label,variable=values[key]).grid(row=i//2,column=i%2,sticky='w',pady=3,padx=(0,20))
-    ttk.Label(body,text='常用纸型或自定义宽×高（毫米）').pack(anchor='w',pady=(12,4))
-    paper=ttk.Combobox(body,values=list(PAPERS),width=32)
-    paper.set(paper_label(app.equipment['paper']))
-    paper.pack(fill='x')
+    ttk.Label(body,text='常用纸型').pack(anchor='w',pady=(12,4))
+    paper=ttk.Frame(body);paper.pack(fill='x')
+    read_size=paper_picker(paper,app.equipment['paper'])
     from core.discovery import picker
     save_devices=picker(app,body,values)
     hint=tk.StringVar(dialog)
@@ -128,7 +152,7 @@ def show(app):
     ttk.Label(body,textvariable=hint,wraplength=350,style='Muted.TLabel').pack(anchor='w',pady=12)
     def save():
         try:
-            size=paper_mm(paper.get())
+            size=read_size()
             notices=save_devices()
             items=[k for k,v in values.items() if v.get()]
             app.local_preferences.save_equipment(items,size)

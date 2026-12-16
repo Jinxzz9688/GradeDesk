@@ -10,13 +10,15 @@ STUDENT_REFERENCE='student_sheet_pdf'
 
 
 def physical_scan(page,paper):
-    if len(paper)!=2 or not all(50<float(x)<500 for x in paper):
+    if len(paper)!=2 or not all(50<float(x)<=600 for x in paper):
         raise ValueError('纸张尺寸无效')
     size=page.get('pdf_mm')
     if size and (len(size)!=2 or any(abs(a-b)>1.5 for a,b in zip(size,paper))):
         raise ValueError(f'实物扫描 PDF 必须是完整 {paper[0]:g}×{paper[1]:g} mm 纸面；不要裁白边或选 A4')
     a=decode(page);h,w=a.shape[:2]
-    if abs(w/h/(paper[0]/paper[1])-1)>.015:
+    verified_scan=(page.get('scan_policy') in ('normal','fit') and page.get('scan_px')==[w,h]
+                   and size==list(paper))
+    if not verified_scan and abs(w/h/(paper[0]/paper[1])-1)>.015:
         raise ValueError('扫描图比例与纸型不符，请用实际纸型重新扫描，保留四条纸边')
     if min(h,w)<450:
         raise ValueError('实物扫描分辨率不足，建议按 300 dpi 扫描')

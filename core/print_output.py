@@ -7,7 +7,9 @@ from pathlib import Path
 
 import fitz
 
-from core.engine import overlay_pdf
+from core.engine import draw_overlay_pages, overlay_pdf
+_DEFAULT_OVERLAY_PDF = overlay_pdf
+from core.marks import mark_options
 from core.print_geometry import prepare_print_pdf
 
 
@@ -68,6 +70,7 @@ def build_print_signature(plan, side, paper, offset, calibration):
             'submission': item.get('submission'),
             'label': item.get('student'),
             'projection': item.get('projection'),
+            'marks': mark_options(item.get('marks')),
             'rows': [{field: row.get(field) for field in fields} for row in item['rows']],
         }
         for item in plan
@@ -138,14 +141,21 @@ def print_artifact(plan, side, paper, offset, folder, calibration=None):
     return output, False
 
 
-def write_face_pdf(plan,side,paper,offset,folder,calibration=None):
+def write_face_pdf(plan,side,paper,offset,folder,calibration=None,*,progress=None):
     manifest=_face_manifest(plan,side)
+    direct=overlay_pdf is _DEFAULT_OVERLAY_PDF
+    total=len(plan)
     with fitz.open() as doc:
-        for item in plan:
+        for idx,item in enumerate(plan,1):
+            if progress:progress(f'正在生成{"正面" if side==1 else "背面"}批注 PDF（{idx}/{total}）')
             try:
-                with fitz.open(stream=overlay_pdf(deepcopy(item['rows']),[side],*paper,*offset,calibration=calibration,
-                                                  projection=item.get('projection')),filetype='pdf') as part:
-                    doc.insert_pdf(part)
+                if direct:
+                    draw_overlay_pages(doc,deepcopy(item['rows']),[side],*paper,*offset,calibration=calibration,
+                                       projection=item.get('projection'),marks=item.get('marks'))
+                else:
+                    with fitz.open(stream=overlay_pdf(deepcopy(item['rows']),[side],*paper,*offset,calibration=calibration,
+                                                      projection=item.get('projection'),marks=item.get('marks')),filetype='pdf') as part:
+                        doc.insert_pdf(part)
             except ValueError as exc:
                 raise ValueError(f"{item['student']}：{exc}") from exc
         doc.set_page_labels([{'startpage':i,'prefix':f'Sheet-{item.get("sheet_no",item["submission"]+1):03d}'} for i,item in enumerate(plan)])

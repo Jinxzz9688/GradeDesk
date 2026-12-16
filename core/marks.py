@@ -4,6 +4,22 @@ DECIDED=('correct','partial','incorrect')
 CHECK_VERDICTS=('correct','partial')
 SCORES={'correct':1.0,'partial':0.5,'incorrect':0.0}
 
+def mark_options(value=None):
+    """Only rendering is configurable. Never edit the grade or template coordinates."""
+    value=value if isinstance(value,dict) else {}
+    return {'wrong':'cross' if value.get('wrong')=='cross' else 'circle',
+            'hide_correct':value.get('hide_correct') is True}
+
+def wrong_symbol(options):
+    return '×' if mark_options(options)['wrong']=='cross' else '○'
+
+def cross_lines(box):
+    """Keep the X centred and legible even for a long sentence."""
+    x,y,u,v=box
+    cx,cy=(x+u)/2,(y+v)/2
+    d=.44*min(u-x,v-y)
+    return (((cx-d,cy-d),(cx+d,cy+d)),((cx-d,cy+d),(cx+d,cy-d)))
+
 def score(row):
     return 0.0 if row.get('is_blank') else SCORES.get(row.get('verdict'),0.0)
 # Smooth, reusable vector pen strokes; deterministic variant stays fixed across preview/export.

@@ -55,6 +55,8 @@ class BatchTests(unittest.TestCase):
   p['runs'][0]['coordinate_space']='template';p['calibrations']={'b':{'1':{'revision':1,'paper':[195,270],'offset':[4,6]}}}
   self.assertEqual(offset_for(p,'b',1),[4,6]);self.assertEqual(len(print_plan(p,'b',1)),1)
   r['reviewed']=False
+  self.assertEqual(len(print_plan(p,'b',1)),1)
+  r['geometry_review']=True
   with self.assertRaises(ValueError):print_plan(p,'b',1)
  def test_crop_pipeline(self):
   page=encode(np.full((1080,780,3),255,np.uint8));reg={'matrix':[[1,0,0],[0,1,0]],'template_size':[780,1080],'scan_size':[780,1080]}

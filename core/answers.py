@@ -16,6 +16,8 @@ page必须为{page_no}，不能根据图片次序重新编号。若本页只有�
 prompt保留完整解题条件和身份识别所需题干，长阅读原文不要逐题重复。rubric只写简短评分要点，每个独立答题格各有唯一id、单独bbox和该格的answer。表格比较级、最高级各自注明列名及原形词；同一行一格一项。
 bbox为答题区；不要再重复输出write_box、mark_x、mark_y。坐标不确定填null。不要输出解题过程、无关提醒或排版空白。
 题目按实际印刷位置逐题识别。紧接答题线的印刷数字也可能没有句点，注意保留该题。允许框重叠，不用统一行距推算。'''
+        if blank_count>1:
+            scoped+='\n扫描顺序可能与阅读顺序相反。先通读所有页，按印刷大题编号连接跨页的题干、对话、选项和材料。仅按实际作答空所在页输出一次。单独列出的选项 A–H、词库、阅读材料不是作答题，严禁当作独立小题。另一页提供了选项就结合两页解题，不因跨页标记缺资料。选择题框取题号前的完整括号，不能取句中横线。'
         scoped+=TAG_PROMPT
         fields=pages[page_no-1].get('native_fields',[]) if page_no<=len(pages) else []
         if fields:
@@ -44,7 +46,8 @@ bbox为答题区；不要再重复输出write_box、mark_x、mark_y。坐标不�
                 questions.append(q)
         if obj.get('notes'):
             notes.append(f"第{page_no}页：{obj['notes']}")
-    return engine.validate_questions({'questions': questions, 'notes': '\n'.join(notes)}, blank_count)
+    from core.worksheet_rows import collapse_options
+    return engine.validate_questions({'questions': collapse_options(questions), 'notes': '\n'.join(notes)}, blank_count)
 
 
 _PENDING_RUBRIC=re.compile(r'(?:[，,；;。]\s*)?待(?:教师|老师)?确认[。.!！\s]*$')

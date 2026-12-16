@@ -13,6 +13,7 @@ from core.row_geometry import SHORT, glyph_runs
 SOURCE = 'teacher_ink_v119'
 NUMBER = re.compile(r'^\s*[()（）\s]*(\d{1,3})\s*[.．、:：)）]\s*')
 MIN_SAMPLES = 5
+TARGET_SAMPLES = 9
 
 
 def colour_ink(image):
@@ -36,23 +37,80 @@ def handwritten_boxes(mask):
     return boxes
 
 
+def _local_align_to_ref(ref_rgb, im_rgb):
+    """Remove sub-pixel / 1-3px local paper curl & feeder stretch before synthesis."""
+    h,w=ref_rgb.shape[:2]
+    if min(h,w)<400 or im_rgb.shape!=ref_rgb.shape:return im_rgb
+    ref_g=cv2.cvtColor(ref_rgb,cv2.COLOR_RGB2GRAY)
+    im_g=cv2.cvtColor(im_rgb,cv2.COLOR_RGB2GRAY)
+    ys=np.linspace(.05*h,.95*h,16).astype(int)
+    xs=np.linspace(.06*w,.94*w,10).astype(int)
+    rx,ry=max(20,round(w*.030)),max(14,round(h*.014))
+    rad=max(6,round(w*.005))
+    pts=[];shifts=[]
+    for cy in ys:
+        for cx in xs:
+            x0,y0,x1,y1=cx-rx,cy-ry,cx+rx,cy+ry
+            if x0-rad<0 or y0-rad<0 or x1+rad>=w or y1+rad>=h:continue
+            patch=ref_g[y0:y1,x0:x1]
+            if (patch<165).mean()<.025 or patch.std()<24:continue
+            win=im_g[y0-rad:y1+rad,x0-rad:x1+rad]
+            res=cv2.matchTemplate(win,patch,cv2.TM_CCOEFF_NORMED)
+            _,peak,_,(u,v)=cv2.minMaxLoc(res)
+            if peak<.68:continue
+            du,dv=float(u),float(v)
+            if 0<u<res.shape[1]-1:
+                l,c,r=float(res[v,u-1]),float(res[v,u]),float(res[v,u+1])
+                if abs(l-2*c+r)>1e-6:du+=.5*(l-r)/(l-2*c+r)
+            if 0<v<res.shape[0]-1:
+                t,c,b=float(res[v-1,u]),float(res[v,u]),float(res[v+1,u])
+                if abs(t-2*c+b)>1e-6:dv+=.5*(t-b)/(t-2*c+b)
+            pts.append([cx/w,cy/h]);shifts.append([du-rad,dv-rad])
+    if len(pts)<12:return im_rgb
+    pts=np.asarray(pts,np.float64);shifts=np.asarray(shifts,np.float64)
+    d2_s=((pts[:,None,0]-pts[None,:,0])/.14)**2+((pts[:,None,1]-pts[None,:,1])/.08)**2
+    wt_s=np.exp(-.5*d2_s)
+    pred_s=(wt_s@shifts)/(wt_s.sum(1,keepdims=True)+1e-3)
+    inlier=np.minimum(1.0,1.5/np.maximum(.01,np.linalg.norm(shifts-pred_s,axis=1)))**2
+    gy,gx=np.mgrid[0:1:33j,0:1:17j]
+    d2=((gx[...,None]-pts[:,0])/.14)**2+((gy[...,None]-pts[:,1])/.08)**2
+    wt=np.exp(-.5*d2)*inlier[None,None,:]
+    grid=np.clip((wt@shifts)/np.maximum(.5,wt.sum(2,keepdims=True)),-rad,rad).astype(np.float32)
+    dx_full=cv2.resize(grid[:,:,0],(w,h),interpolation=cv2.INTER_CUBIC)
+    dy_full=cv2.resize(grid[:,:,1],(w,h),interpolation=cv2.INTER_CUBIC)
+    map_x=(np.arange(w,dtype=np.float32)[None,:]+dx_full).astype(np.float32)
+    map_y=(np.arange(h,dtype=np.float32)[:,None]+dy_full).astype(np.float32)
+    return cv2.remap(im_rgb,map_x,map_y,interpolation=cv2.INTER_CUBIC,
+                     borderMode=cv2.BORDER_CONSTANT,borderValue=(255,255,255))
+
+
 def synthesize_virtual_blank(aligned_pages):
-    """Bright consensus on a common canvas, after normalizing paper brightness."""
+    """Sharp persistent-print consensus after local sub-pixel alignment and brightness normalization."""
     if len(aligned_pages)<MIN_SAMPLES:raise ValueError('黑笔答案卷至少需要 5 张已对齐的学生卷')
     shape=aligned_pages[0].shape
     if any(im.shape!=shape for im in aligned_pages):raise ValueError('学生卷与参考图像的对齐尺寸不同')
+    ref=aligned_pages[0]
+    refined=[ref]+[_local_align_to_ref(ref,im) for im in aligned_pages[1:]]
     gains=[]
-    for im in aligned_pages:
+    for im in refined:
         # A white margin occupies a large area. A percentile resists dark scans
         # and keeps black printed pixels dark.
         light=max(1,float(np.percentile(cv2.cvtColor(im,cv2.COLOR_RGB2GRAY),95)))
         gains.append(255/light)
+    n=len(refined)
+    # Persistent printed ink aligns across >=72% of sheets after local refinement;
+    # keep those pixels at crisp median darkness while erasing handwriting at p85.
+    min_votes=max(3,int(np.ceil(n*.72)))
     # Avoid a stack of full-size float images when scanning at 300 DPI.
     out=np.empty(shape,dtype=np.uint8)
     for y in range(0,shape[0],96):
-        stack=[np.minimum(255,np.rint(im[y:y+96].astype(np.float32)*gain)).astype(np.uint8)
-               for im,gain in zip(aligned_pages,gains)]
-        out[y:y+96]=np.percentile(np.stack(stack),85,axis=0).round().astype(np.uint8)
+        stack=np.stack([np.minimum(255,np.rint(im[y:y+96].astype(np.float32)*gain)).astype(np.uint8)
+                        for im,gain in zip(refined,gains)],axis=0)
+        gray_stack=.299*stack[...,0]+.587*stack[...,1]+.114*stack[...,2]
+        is_print=(gray_stack<195).sum(axis=0)>=min_votes
+        p50=np.percentile(stack,50,axis=0)
+        p85=np.percentile(stack,85,axis=0)
+        out[y:y+96]=np.clip(np.rint(np.where(is_print[...,None],p50,p85)),0,255).astype(np.uint8)
     return out
 
 
@@ -315,20 +373,22 @@ def build_layout(questions,pages,samples,progress):
 
 
 def aligned_samples(project,batch_id=None):
-    """Gather five distinct, independently aligned student pages per side."""
+    """Gather up to TARGET_SAMPLES distinct, well-aligned student pages per side (min MIN_SAMPLES)."""
     from core.scan_alignment import prepare_submission
     pages=project['blank']
     needed={side for side,p in enumerate(pages,1)
             if not (p.get('teacher_layout') in ('colour','consensus') and p.get('clean_reference'))}
-    result={side:[] for side in needed}
-    if not needed:return result
+    candidates={side:[] for side in needed}
+    if not needed:return {}
     subs=project.get('submissions',[])
-    if len(subs)<MIN_SAMPLES:return result
+    if len(subs)<MIN_SAMPLES:return {side:[] for side in needed}
     seen={side:set() for side in needed}
     from core.image_store import image_base64_hash
     saved={r['submission']:r for r in project.get('runs',[]) if not r.get('comparison_only')
            and r.get('coordinate_space')=='template'}
     shapes={side:decode(pages[side-1]).shape for side in needed}
+    basis_hashes={side:image_base64_hash(pages[side-1]) for side in needed}
+    pool_limit=TARGET_SAMPLES+3
     for index,sub in enumerate(subs):
         if not needed:break
         if sub.get('excluded') or (batch_id and sub.get('batch_id')!=batch_id):continue
@@ -337,17 +397,29 @@ def aligned_samples(project,batch_id=None):
         if not sides:continue
         run=saved.get(index,{})
         cache=run.get('review_pages',{})
-        if any(str(s) not in cache or not run.get('registrations',{}).get(str(s),{}).get('alignment_checked') or
-               run.get('registrations',{}).get(str(s),{}).get('print_frame') for s in sides):
-            try:cache={str(side):view for side,(view,_) in prepare_submission(pages,sub,[]).items()}
+        regs=run.get('registrations',{})
+        if any(str(s) not in cache or not regs.get(str(s),{}).get('alignment_checked') or
+               regs.get(str(s),{}).get('print_frame') for s in sides):
+            try:
+                prep=prepare_submission(pages,sub,[])
+                cache={str(side):view for side,(view,_) in prep.items()}
+                regs={str(side):reg for side,(_,reg) in prep.items()}
             except (ValueError,cv2.error):continue
         for side in sides:
             im=decode(cache[str(side)])
             if im.shape==shapes[side]:
-                result[side].append(im)
-                seen[side].add(image_base64_hash(sub['pages'][sub['mapping'].index(side)]))
-        needed={side for side in needed if len(result[side])<MIN_SAMPLES}
+                digest=image_base64_hash(sub['pages'][sub['mapping'].index(side)])
+                reg=regs.get(str(side),{})
+                err=float(reg.get('heldout_p95_px',reg.get('residual_px',0.0)) or 0.0)
+                is_basis=digest==basis_hashes[side]
+                candidates[side].append((0 if is_basis else 1,err,len(candidates[side]),im))
+                seen[side].add(digest)
+        needed={side for side in needed if len(candidates[side])<pool_limit}
         if not needed:break
+    result={}
+    for side,items in candidates.items():
+        items.sort(key=lambda t:(t[0],t[1],t[2]))
+        result[side]=[im for _,_,_,im in items[:TARGET_SAMPLES]]
     return result
 
 
@@ -372,6 +444,8 @@ def validate_template_layout_before_batch(project,pages,questions):
     for q in questions:
         box=q.get('write_box')
         if not reliable_question(q):flag(q,'书写区尚未可靠定位')
+        if q.get('vision_candidate') and q.get('layout_source')!='manual' and not q.get('layout_confirmed'):
+            flag(q,'本地题框与视觉复核位置不同，请核对后确认')
         if q.get('native_binding_conflict') and q.get('layout_source')!='manual':flag(q,'与印刷题号或题组不符')
         if not valid_box(box):
             flag(q,'缺少有效书写框')

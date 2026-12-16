@@ -318,6 +318,7 @@ class TemplateEditor(tk.Toplevel):
             self.q[key] = b
             self.q.pop('read_region', None)
             self.q['layout_source'] = 'manual'
+            self.q.pop('auto_layout_note', None)
             if key == 'write_box':
                 self.q.pop('choice_slot_box',None)
                 self.q.pop('ink_row_y',None)
@@ -328,6 +329,7 @@ class TemplateEditor(tk.Toplevel):
             self.q[key] = b
             self.q.pop('read_region', None)
             self.q['layout_source'] = 'manual'
+            self.q.pop('auto_layout_note', None)
             if key == 'write_box':
                 self.q.pop('choice_slot_box',None)
                 self.q.pop('ink_row_y',None)
@@ -365,6 +367,8 @@ class TemplateEditor(tk.Toplevel):
             messagebox.showinfo('还需设置', '请调整这一题的书写区；题号可由AI识别，无需手工框选。', parent=self)
             return
         q['layout_confirmed'] = True
+        if not q.get('native_multi_review') and not q.get('native_binding_conflict'):
+            q.pop('auto_layout_note', None)
         if self.index < len(self.qs) - 1:
             self.pick.current(self.index + 1)
             self.choose()

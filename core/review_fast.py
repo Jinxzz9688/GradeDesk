@@ -10,7 +10,7 @@ from core import theme
 from core.batching import latest_runs
 from core.layout import review_issue
 from core.image_store import cached_rgb
-from core.marks import valid_box
+from core.marks import DECIDED, valid_box, wrong_symbol
 from core.print_geometry import physical_box
 
 
@@ -101,11 +101,31 @@ def _reading_text(run,row,original):
     return f'初判  {rendering(first)}\n复判  {rendering(second)}'+result
 
 
+def read_crop(project,images,run,row,question):
+    sub=project['submissions'][run['submission']]
+    side=row['page']
+    aligned=run.get('review_pages',{}).get(str(side))
+    page=aligned or sub['pages'][sub['mapping'].index(side)]
+    rect,target=crop_boxes(run,row,question,bool(aligned))
+    if rect is None:return None
+    key=id(page)
+    entry=images.get(key)
+    if entry is None:
+        entry=(page,cached_rgb(page))
+        images[key]=entry
+        while len(images)>6:images.popitem(last=False)
+    else:images.move_to_end(key)
+    image=entry[1]
+    w,h=image.size
+    x,y=math.floor(rect[0]*w),math.floor(rect[1]*h)
+    crop=image.crop((x,y,math.ceil(rect[2]*w),math.ceil(rect[3]*h)))
+    return crop,target,(x,y,w,h),row
+
 class FastReviewWindow(tk.Toplevel):
     def __init__(self,pane,items):
         super().__init__(pane.app.root)
         self.pane=pane;self.app=pane.app;self.queue=IssueQueue(items)
-        self.images=OrderedDict();self.current_crop=None
+        self.images=OrderedDict();self.current_crop=None;self.crop_rect=None
         self.questions={q['id']:q for q in self.app.project['questions']}
         self.originals={}
         self.title('疑点快刷');self.geometry('1000x650');self.minsize(750,500)
@@ -128,14 +148,14 @@ class FastReviewWindow(tk.Toplevel):
         scroll.pack(side='right',fill='y');self.notes.pack(side='left',fill='both',expand=True)
         actions=ttk.Frame(side);actions.pack(fill='x',pady=(8,0))
         self.decision_buttons=[]
-        for i,(label,action) in enumerate((('✓ 正确 (1)','correct'),('○ 错误 (2)','incorrect'),
+        for i,(label,action) in enumerate((('✓ 正确 (1)','correct'),(wrong_symbol(self.app.mark_options)+' 错误 (2)','incorrect'),
                                            ('未作答 (3)','blank'),('✓/ 半对 (4)','partial'),('跳过 (空格)','skip'))):
             actions.columnconfigure(i%2,weight=1)
             button=ttk.Button(actions,text=label,style='Primary.TButton' if i==0 else 'TButton',
                               command=lambda a=action:self.dispatch(a))
             button.grid(row=i//2,column=i%2,sticky='ew',padx=2,pady=3)
             self.decision_buttons.append(button)
-        self.position=ttk.Button(side,text='仅确认批注位置',command=lambda:self.dispatch('position'))
+        self.position=ttk.Button(side,text='保留原判分并确认位置 (Enter)',command=lambda:self.dispatch('position'))
         self.position.pack(fill='x',pady=3)
         self.undo_button=ttk.Button(side,text='撤销 (Ctrl+Z)',command=lambda:self.dispatch('undo'))
         self.undo_button.pack(fill='x',pady=3)
@@ -144,7 +164,8 @@ class FastReviewWindow(tk.Toplevel):
         self.preview=tk.Canvas(body,bg=theme.CANVAS_BG,highlightthickness=0,takefocus=True)
         self.preview.pack(side='left',fill='both',expand=True)
         self.preview.bind('<Configure>',lambda _:self.draw_crop())
-        for key,action in (('1','correct'),('2','incorrect'),('3','blank'),('4','partial'),('<space>','skip'),('<Control-z>','undo')):
+        self.preview.bind('<Button-1>',self.click_crop)
+        for key,action in (('1','correct'),('2','incorrect'),('3','blank'),('4','partial'),('<space>','skip'),('<Return>','position'),('<Control-z>','undo')):
             self.bind(key,lambda _,a=action:self.dispatch(a))
         self.bind('<Escape>',lambda _:self.close())
         self.protocol('WM_DELETE_WINDOW',self.close)
@@ -167,28 +188,23 @@ class FastReviewWindow(tk.Toplevel):
         return 'break'
 
     def load_crop(self,run,row,question):
-        sub=self.app.project['submissions'][run['submission']]
-        side=row['page']
-        aligned=run.get('review_pages',{}).get(str(side))
-        page=aligned or sub['pages'][sub['mapping'].index(side)]
-        rect,target=crop_boxes(run,row,question,bool(aligned))
-        if rect is None:return None
-        key=id(page)
-        entry=self.images.get(key)
-        if entry is None:
-            entry=(page,cached_rgb(page))
-            self.images[key]=entry
-            while len(self.images)>6:self.images.popitem(last=False)
-        else:self.images.move_to_end(key)
-        image=entry[1]
-        w,h=image.size
-        x,y=math.floor(rect[0]*w),math.floor(rect[1]*h)
-        crop=image.crop((x,y,math.ceil(rect[2]*w),math.ceil(rect[3]*h)))
-        return crop,target,(x,y,w,h),row
+        return read_crop(self.app.project,self.images,run,row,question)
+
+    def click_crop(self,e):
+        if not self.queue.current or not self.crop_rect:return
+        left,top,size_w,size_h,factor,x,y,iw,ih=self.crop_rect
+        if not (left<=e.x<=left+size_w and top<=e.y<=top+size_h):return
+        px=(x+(e.x-left)/factor)/iw
+        py=(y+(e.y-top)/factor)/ih
+        run,row=self.queue.current
+        if self.pane.place_card_position(run,row,px,py):
+            if not review_issue(row):self.queue.advance()
+            self.render()
 
     def draw_crop(self):
         can=self.preview
         can.delete('all')
+        self.crop_rect=None
         w,h=can.winfo_width(),can.winfo_height()
         if self.current_crop is None:
             message='当前批次的疑点已全部核对' if not self.queue.current else '此题未保存可靠的局部位置，请展开整卷查看'
@@ -204,10 +220,11 @@ class FastReviewWindow(tk.Toplevel):
             draw.rectangle(((bx*iw-x)*factor,(by*ih-y)*factor,
                             (bu*iw-x)*factor,(bv*ih-y)*factor),outline=color,width=2)
         if valid_box(target):outline(target,theme.ACCENT_HOVER)
-        if row.get('geometry_review') and not row.get('position_pending') and valid_box(row.get('mark_box')):
-            outline(row['mark_box'],theme.INK_PENDING)
+        if not row.get('position_pending') and valid_box(row.get('mark_box')):
+            outline(row['mark_box'],theme.INK_PENDING if row.get('geometry_review') else theme.ACCENT)
         self.photo=ImageTk.PhotoImage(enlarged)
         can.create_image(w/2,h/2,image=self.photo)
+        self.crop_rect=(w/2-size[0]/2,h/2-size[1]/2,size[0],size[1],factor,x,y,iw,ih)
 
     def render(self):
         item=self.queue.current
@@ -231,15 +248,27 @@ class FastReviewWindow(tk.Toplevel):
             text=_reading_text(run,row,originals.get(row['id']))
             reasons=[row.get('reason'),row.get('note'),row.get('mapping_note') or row.get('geometry_note')]
             for value in dict.fromkeys(v for v in reasons if v):text+='\n\n'+value
-            if row.get('position_pending') or row.get('geometry_review'):
-                text+='\n\n判分与批注位置分别确认。'
+            if row.get('position_pending'):
+                text+=('\n\n判分已出：按 Enter 直接按题框默认落点通过，或点图中新答案位置一步完成。'
+                       if row.get('verdict') in DECIDED else '\n\n按 1/2/3/4 可直接判分并自动落点；也可先点图中保留答案位置再判分。')
+            elif row.get('geometry_review'):
+                text+='\n\n按 Enter 或 1/2/3/4 可一步确认；点图中任意位置可直接改落点。'
             try:self.current_crop=self.load_crop(run,row,q)
             except (IndexError,KeyError,OSError,ValueError):pass
-            has_position=(bool(self.current_crop) and row.get('geometry_review') and
-                          self.pane._can_confirm_position(row))
+            can_auto_place=(row.get('verdict') in DECIDED and (
+                self.pane._can_confirm_position(row) or valid_box(q.get('write_box')) or valid_box(q.get('number_bbox'))))
+            has_position=bool(self.current_crop) and (row.get('geometry_review') or row.get('position_pending')) and can_auto_place
+            if has_position:
+                verdict_name={'correct':'正确 ✓','incorrect':'错误 '+wrong_symbol(self.app.mark_options),'partial':'半对 ✓/'}.get(row.get('verdict'),'原判分')
+                pos_label=(f'自动落点并确认「{verdict_name}」 (Enter)' if row.get('position_pending')
+                           else f'确认「{verdict_name}」与当前位置 (Enter)')
+                self.position.configure(text=pos_label,style='Primary.TButton')
+            else:
+                self.position.configure(text='保留原判分并确认位置 (Enter)',style='TButton')
         else:
             self.identity.set('已全部核对');self.answer.set('—')
-            self.app.status.set('当前批次的疑点已全部核对。')
+            self.app.status.set('当前批次的疑点已全部核对，无争议题已自动通过，可直接到第 5 步打印或导出。')
+            self.position.configure(text='保留原判分并确认位置 (Enter)',style='TButton')
         self.notes.configure(state='normal');self.notes.delete('1.0','end')
         self.notes.insert('1.0',text);self.notes.configure(state='disabled')
         for i,button in enumerate(self.decision_buttons):

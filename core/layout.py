@@ -31,14 +31,21 @@ def choice_mark_box(center,paper,ink=None):
 def answer_needs_review(r):
     if r.get('verdict')=='needs_review':return True
     if r.get('teacher_verdict') and r.get('reviewed'):return False
-    if r.get('revision_state') in ('replaced','ambiguous') and not valid_box(r.get('final_answer_bbox')):
+    if r.get('revision_state')=='ambiguous' and not valid_box(r.get('final_answer_bbox')):
         return True
+    if r.get('revision_state')=='replaced' and not valid_box(r.get('final_answer_bbox')):
+        # Only hold a replaced rewrite when the answer itself is not clearly decided.
+        if r.get('verdict') not in DECIDED or r.get('uncertain') or not (r.get('transcription') or '').strip():
+            return True
     return bool(r.get('is_blank') and (r.get('ink_state')=='ink' or
                                       valid_box(r.get('ink_bbox')) or valid_box(r.get('final_answer_bbox'))))
 
 
 def can_use_safe_mark(r,q):
     """An established answer can use a template mark despite local position noise."""
+    from core.answer_location import reliable_question
+    if q.get('auto_layout_note') and not reliable_question(q):
+        return False
     return (r.get('verdict') in DECIDED and r.get('uncertain') is False
             and valid_box(q.get('write_box')) and not answer_needs_review(r)
             and not any(r.get(k) for k in ('manual_mark','teacher_verdict','reviewed','crop_suspect',
@@ -48,8 +55,9 @@ def can_use_safe_mark(r,q):
 
 def place_safe_mark(r,q,paper):
     if not can_use_safe_mark(r,q):return False
-    if ((r.get('ink_core_fraction') or 0)<.8 and
-        r.get('ink_review_reason') not in ('ownership','scan_quality')):
+    # If the answer is already clearly decided (not blank with conflicting ink),
+    # place cleanly inside the question's slot without requiring manual position review.
+    if r.get('is_blank') and (r.get('ink_state')=='ink' or valid_box(r.get('ink_bbox'))):
         return False
 
     core=q['write_box']
@@ -82,6 +90,12 @@ def place_mark(r,q,paper):
     r.pop('template_mark_fallback',None)
     r.setdefault('check_style',variant(r['id']))
     if r.get('revision_state') in ('replaced','ambiguous') and not valid_box(final):
+        # If the answer is clearly decided (not ambiguous) and has no conflicting evidence,
+        # place a safe mark inside the question box instead of forcing pointless position confirmation.
+        if (r.get('revision_state')=='replaced' and r.get('verdict') in DECIDED
+                and r.get('uncertain') is False and (r.get('transcription') or '').strip()
+                and place_safe_mark(r,q,paper)):
+            return r
         r.update(mark_box=None,position_pending=True,geometry_review=True,
                  geometry_note='请选择这题，再点击改写后保留的答案')
         return r
@@ -179,7 +193,6 @@ def output_issue(r):
     if (r.get('position_pending') or r.get('geometry_review') or
             ('mark_box' in r and not valid_box(r['mark_box']))):return '位置待确认'
     if answer_needs_review(r) or r.get('verdict') not in DECIDED:return '答案待判断'
-    if not r.get('reviewed'):return '已有判分，尚未通过'
     return None
 
 def calibration_valid(project,bid,side):

@@ -31,12 +31,96 @@ def label_number(q):
 def glyph_runs(gray,box):
     """Horizontal spans of actual ink in a single OCR row, in page fractions."""
     h,w=gray.shape
-    x,y,u,v=int(box[0]*w),int(box[1]*h),min(w,int(box[2]*w)+1),min(h,int(box[3]*h)+1)
+    x,y,u,v=max(0,int(box[0]*w)),max(0,int(box[1]*h)),min(w,int(box[2]*w)+1),min(h,int(box[3]*h)+1)
+    if u<=x or v<=y:return []
     mask=(gray[y:v,x:u]<190)
     if not mask.size:return []
     col=np.count_nonzero(mask,axis=0)>=2
     edges=np.flatnonzero(np.diff(np.r_[False,col,False]))
     return [(float((x+a)/w),float((x+b)/w)) for a,b in zip(edges[::2],edges[1::2])]
+
+
+def _tight_ink_box(gray,x0,y0,x1,y1):
+    h,w=gray.shape
+    ix0,iy0=max(0,int(x0*w)),max(0,int(y0*h))
+    ix1,iy1=min(w,int(np.ceil(x1*w))),min(h,int(np.ceil(y1*h)))
+    if ix1<=ix0 or iy1<=iy0:return None
+    yy,xx=np.nonzero(gray[iy0:iy1,ix0:ix1]<190)
+    if len(xx)<4:return None
+    box=[max(0.0,(ix0+int(xx.min()))/w-.002),max(0.0,(iy0+int(yy.min()))/h-.002),
+         min(1.0,(ix0+int(xx.max())+1)/w+.002),min(1.0,(iy0+int(yy.max())+1)/h+.002)]
+    return box if valid_box(box) and .004<=box[2]-box[0]<=.048 and .005<=box[3]-box[1]<=.042 else None
+
+
+def _cluster_runs(runs,from_right=False,max_gap=.0055,max_width=.026):
+    if not runs:return None
+    ordered=list(reversed(runs)) if from_right else list(runs)
+    lo,hi=ordered[0]
+    first_is_dot=(hi-lo)<=.006
+    for a,b in ordered[1:]:
+        gap=(lo-b) if from_right else (a-hi)
+        if from_right:
+            # Join a rightmost trailing period "." to its digit on the left,
+            # but stop before a previous sentence's trailing period (e.g. "horse. 2.").
+            if not first_is_dot and (b-a)<=.005 and gap>.003:break
+            limit=.010 if first_is_dot else max_gap
+            first_is_dot=False
+        else:
+            # Going left-to-right: allow joining a digit to its period ".", then stop.
+            limit=.006 if (b-a)<=.005 else max_gap
+        new_lo,new_hi=min(lo,a),max(hi,b)
+        if gap>limit or new_hi-new_lo>max_width:break
+        lo,hi=new_lo,new_hi
+        if not from_right and (b-a)<=.005 and (hi-lo)>=.008:break
+    return lo,hi
+
+
+def measure_number_bbox(gray,label,prompt_box,write_box,*,bracket=False,prompt_text='',after_x=None):
+    """Measure a tight printed question-number box directly from blank template ink."""
+    if gray is None or not valid_box(write_box):return None
+    p=prompt_box if valid_box(prompt_box) else write_box
+    py0,py1=p[1],p[3]
+    wy0,wy1=write_box[1],write_box[3]
+    # Use the inner vertical band of the printed prompt row so adjacent underlines
+    # or enclosing box borders at the top/bottom edge never bridge glyph runs.
+    ph=max(.008,py1-py0)
+    band_y0=min(py1-.002,py0+.18*ph)
+    band_y1=max(band_y0+.004,py1-.12*ph)
+    tight_y0=max(0.0,py0+.08*ph)
+    tight_y1=min(1.0,py1-.02*ph)
+    cand=None
+    if bracket:
+        start=(after_x if after_x is not None else write_box[2])+.0015
+        runs=glyph_runs(gray,[start,band_y0,min(1.0,start+.042),band_y1])
+        # If write_box stopped before the right ')', skip the thin ')' stroke first.
+        if after_x is None and len(runs)>=2 and runs[0][0]-write_box[2]<.006 and runs[0][1]-runs[0][0]<=.009 and runs[1][0]-runs[0][1]>=.002:
+            if not (prompt_box and write_box[2]>=prompt_box[0]+.004):
+                runs=runs[1:]
+        span=_cluster_runs(runs,from_right=False)
+        if span:cand=_tight_ink_box(gray,span[0],tight_y0,span[1],tight_y1)
+    else:
+        same_row=abs((py0+py1)/2-(wy0+wy1)/2)<max(.016,ph*1.1)
+        if same_row and write_box[0]>p[0]-.008:
+            # Inline blank after question number: e.g. "There 1. ______" or "4. ______"
+            left_end=write_box[0]-.0015
+            runs=glyph_runs(gray,[max(0.0,left_end-.042),band_y0,left_end,band_y1])
+            span=_cluster_runs(runs,from_right=True)
+            if span:cand=_tight_ink_box(gray,span[0],tight_y0,span[1],tight_y1)
+        if cand is None and valid_box(prompt_box):
+            num=str(label or '').strip()
+            at_end=bool(num and re.search(r'(?<!\d)'+re.escape(num)+r'\s*[.．、]?\s*$',prompt_text.strip()))
+            if at_end:
+                runs=glyph_runs(gray,[max(p[0],p[2]-.040),band_y0,min(1.0,p[2]+.002),band_y1])
+                span=_cluster_runs(runs,from_right=True)
+            else:
+                runs=glyph_runs(gray,[max(0.0,p[0]-.002),band_y0,min(p[2],p[0]+.040),band_y1])
+                span=_cluster_runs(runs,from_right=False)
+            if span:cand=_tight_ink_box(gray,span[0],tight_y0,span[1],tight_y1)
+    if not valid_box(cand):return None
+    inter=max(0.0,min(cand[2],write_box[2])-max(cand[0],write_box[0]))*max(0.0,min(cand[3],write_box[3])-max(cand[1],write_box[1]))
+    union=(cand[2]-cand[0])*(cand[3]-cand[1])+(write_box[2]-write_box[0])*(write_box[3]-write_box[1])-inter
+    if union>0 and inter/union>.25:return None
+    return cand
 
 
 def ocr_short_field(q,row,gray,peers):
@@ -129,6 +213,8 @@ def locate_short_rows(questions,page,rows):
             if SHORT.search(q.get('type','')):q['choice_slot_box']=b[:]
             q.pop('auto_layout_note',None)
         else:q['auto_layout_note']='已找到印刷题干；未测到明确答题符号，位置是候选'
+        num_box=measure_number_bbox(gray,label,p,b,bracket=(source=='ocr_parentheses_v096' and b[0]<p[0]+.04),prompt_text=row['text'])
+        if valid_box(num_box):q['number_bbox']=num_box
         used.add(i)
     return questions
 
