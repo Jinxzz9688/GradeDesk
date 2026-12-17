@@ -29,7 +29,7 @@ def pairing_dialog(app,batch,classroom,*,auto_open=False):
     auto_used=False
     dirty=False
     task=(id(app.project),batch['id'])
-    win=tk.Toplevel(app.root);win.title('配对学生名单');win.geometry('890x600');win.transient(app.root)
+    win=tk.Toplevel(app.root);win.title('配对学生名单');win.geometry(f'{min(1140,win.winfo_screenwidth()-36)}x{min(850,win.winfo_screenheight()-96)}');win.transient(app.root)
     body=ttk.Frame(win,padding=14);body.pack(fill='both',expand=True)
     ttk.Label(body,text=classroom['name']+' · 配对学生名单',style='Title.TLabel').pack(anchor='w')
     ttk.Label(body,text='待确认的卷头排在前面。确认后可归档学情。也可以先标记缺交，再按学号顺序配对。',
@@ -45,12 +45,20 @@ def pairing_dialog(app,batch,classroom,*,auto_open=False):
                  values=['仅补配未绑定试卷','重新识别全部未锁定试卷']).pack(side='left')
     online=tk.BooleanVar(value=app.project.get("settings",{}).get("roster_online",True))
     ttk.Checkbutton(options,text='联网识别卷头（取消即离线）',variable=online).pack(side='left',padx=6)
+    footer=ttk.Frame(body);footer.pack(side='bottom',before=body.pack_slaves()[0],fill='x')
+    detail=ttk.Frame(body,padding=(0,5));detail.pack(side='bottom',fill='x')
     table=app.tree(body,['paper','match','status'],['原纸编号','配对学生','状态'],[230,280,130])
     table.tag_configure('pending',foreground=theme.GOLD_TEXT)
     table.tag_configure('matched',foreground=theme.ACCENT_HOVER)
-    detail=ttk.Frame(body,padding=(0,5));detail.pack(fill='x')
+    table.configure(height=5)
     preview=ttk.Label(detail,text='选择待确认试卷即可查看卷头');preview.pack(anchor='w')
-    shortcuts=ttk.Frame(detail);shortcuts.pack(fill='x')
+    strip=tk.Canvas(detail,height=92,highlightthickness=0)
+    scroll=ttk.Scrollbar(detail,orient='vertical',command=strip.yview)
+    scroll.pack(side='right',fill='y');strip.pack(fill='x',expand=True)
+    strip.configure(yscrollcommand=scroll.set)
+    shortcuts=ttk.Frame(strip)
+    strip.create_window(0,0,anchor='nw',window=shortcuts)
+    shortcuts.bind('<Configure>',lambda _:strip.configure(scrollregion=strip.bbox('all')))
     by_index=dict(entries)
     status=tk.StringVar()
     def refresh():
@@ -116,17 +124,32 @@ def pairing_dialog(app,batch,classroom,*,auto_open=False):
             from PIL import Image, ImageTk
             from core.geometry import decode
             image=Image.fromarray(decode(header))
-            width=min(760,image.width*2)
+            width=min(860,max(300,win.winfo_width()-60) if win.winfo_width()>1 else 760,image.width*2)
             height=min(140,round(image.height*width/image.width))
             width=round(image.width*height/image.height)
             if width>0 and height>0:
                 preview.image=ImageTk.PhotoImage(image.resize((width,height)))
                 preview.configure(image=preview.image,text='')
-        for sid,score in sub.get('student_candidates',()):
-            if sid not in by_id or sid in missing:continue
-            ttk.Button(shortcuts,text=f'{by_id[sid]["name"]}（{score}）',
-                       command=lambda student=sid:assign(student_id=student)).pack(side='left',padx=(0,4))
+        available=[s for s in students if s['id'] not in missing and s['id'] not in chosen.values()]
+        def quick(sid):
+            assign(student_id=sid)
+            for k in papers:
+                if not chosen.get(k) and k not in manual and by_index[k].get('student_match_status')!='skipped':
+                    table.selection_set(str(k));table.see(str(k));break
+        preferred=[sid for sid,_ in sub.get('student_candidates',())]
+        available.sort(key=lambda s:preferred.index(s['id']) if s['id'] in preferred else len(preferred))
+        strip.yview_moveto(0)
+        from tkinter import font
+        cell=max(156,font.nametofont('TkDefaultFont').measure('姓名学号示例')+78)
+        cols=max(1,(strip.winfo_width() if strip.winfo_width()>1 else 730)//cell)
+        for j,s in enumerate(available):
+            button=ttk.Button(shortcuts,text=f"{s.get('number','')} · {s['name']}",
+                              command=lambda sid=s['id']:quick(sid))
+            button.configure(width=11)
+            button.grid(row=j//cols,column=j%cols,padx=2,pady=1,sticky='ew')
+            button.bind('<MouseWheel>',lambda e:strip.yview_scroll(-1 if e.delta>0 else 1,'units'))
 
+    strip.bind('<Configure>',lambda e:show_header())
     def complete():
         if not win.winfo_exists():return
         for i,sub in entries:
@@ -154,7 +177,7 @@ def pairing_dialog(app,batch,classroom,*,auto_open=False):
     ttk.Button(tools,text='改配选中卷',command=assign).pack(side='left',padx=4)
     ttk.Button(tools,text='跳过选中卷',command=lambda:assign(False)).pack(side='left')
     ttk.Button(tools,text='按学号顺序配对',command=auto).pack(side='right')
-    footer=ttk.Frame(body);footer.pack(fill='x')
+
     ttk.Label(footer,textvariable=status).pack(side='left')
     def commit():
         try:app.save_student_pairing(batch,entries,by_id,chosen,missing,confirmed=set(manual))
@@ -162,6 +185,7 @@ def pairing_dialog(app,batch,classroom,*,auto_open=False):
         win.destroy()
     ttk.Button(footer,text='确认配对',style='Primary.TButton',command=commit).pack(side='right')
     refresh()
+    if table.get_children():table.selection_set(table.get_children()[0])
     if students[0]['id'] in missing:flag.configure(text='取消缺交')
     win.grab_set()
     if auto_open:auto_button.focus_set()

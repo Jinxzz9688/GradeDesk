@@ -6,6 +6,9 @@ from PIL import Image
 from core.marks import CHECK_VERDICTS, DECIDED, init_mark,check_points,partial_slash_points,valid_box
 
 PROVIDERS = {
+ '智谱 GLM 视觉': ('https://open.bigmodel.cn/api/paas/v4','glm-4.6v-flash'),
+ '月之暗面 Kimi 视觉': ('https://api.moonshot.cn/v1','kimi-k2.5'),
+ '百度千帆 文心视觉': ('https://qianfan.baidubce.com/v2','ernie-4.5-vl-28b-a3b'),
  'Doubao Seed 2.0 mini': ('https://ark.cn-beijing.volces.com/api/v3','doubao-seed-2-0-mini-260428'),
  'Doubao Seed 2.0 lite': ('https://ark.cn-beijing.volces.com/api/v3','doubao-seed-2-0-lite-260428'),
  'DeepSeek（可编辑模型ID）': ('https://api.deepseek.com','deepseek-flash'),
@@ -13,6 +16,8 @@ PROVIDERS = {
  'Qwen3.7 Flash（百炼）': ('https://dashscope.aliyuncs.com/compatible-mode/v1','qwen3.7-flash'),
  'Qwen3.8 Flash（百炼）': ('https://dashscope.aliyuncs.com/compatible-mode/v1','qwen3.8-flash'),
  'OpenAI GPT（可编辑模型ID）': ('https://api.openai.com/v1','gpt-6-luna'),
+ '硅基流动 SiliconFlow 视觉': ('https://api.siliconflow.cn/v1','Qwen/Qwen2.5-VL-72B-Instruct'),
+ 'OpenRouter 视觉（可编辑模型ID）': ('https://openrouter.ai/api/v1','google/gemini-2.5-flash'),
  '自定义 OpenAI兼容接口': ('https://example.com/v1','填写模型ID')
 }
 PROVIDERS = dict(sorted(PROVIDERS.items(),key=lambda item:0 if item[0].startswith('Qwen') else 1))
@@ -196,6 +201,8 @@ def _call_model_network(config,prompt,pages):
  body={'model':config['model'],'messages':[{'role':'system','content':config.get('_system_prompt',SYSTEM)},{'role':'user','content':content}],**request_options(config)}
  if body['stream']:body['stream_options']={'include_usage':True}
  provider=config.get('provider','')
+ if provider in ('智谱 GLM 视觉','月之暗面 Kimi 视觉'):
+  body['thinking']={'type':'disabled'}
  if provider.startswith('DeepSeek'):body['thinking']={'type':'disabled'}
  if provider.startswith('Doubao Seed'):body['thinking']={'type':'disabled'};body['response_format']={'type':'json_object'}
  if provider.startswith('OpenAI GPT'):
@@ -277,7 +284,7 @@ def grade(config,questions,pages,record_callback=lambda r:None):
  return results
 
 def draw_overlay_pages(doc,results,mapping,width,height,dx=0,dy=0,backgrounds=None,calibration=None,projection=None,marks=None):
- from core.marks import mark_options,cross_lines
+ from core.marks import mark_options,cross_lines,symbol_box
  from core.print_calibration import command_point
  from core.print_reframe import project_point
  style_options=mark_options(marks)
@@ -296,7 +303,7 @@ def draw_overlay_pages(doc,results,mapping,width,height,dx=0,dy=0,backgrounds=No
   for r in results:
    if r['page']!=pno:continue
    init_mark(r)
-   b=r['mark_box'];box=[b[0]*width,b[1]*height,b[2]*width,b[3]*height]
+   b=symbol_box(r['mark_box'],r['verdict'],style_options);box=[b[0]*width,b[1]*height,b[2]*width,b[3]*height]
    def point(x,y):
     if projection is not None:
      x,y=project_point(x/width,y/height,projection)
@@ -312,7 +319,7 @@ def draw_overlay_pages(doc,results,mapping,width,height,dx=0,dy=0,backgrounds=No
     for a,b in cross_lines(box):
      pg.draw_line(pdf_point(*a),pdf_point(*b),color=(1,0,0),width=.43*mm,lineCap=1)
    elif r['verdict'] in CHECK_VERDICTS:
-    style=r.get('check_style','轻快勾')
+    style=style_options.get('tick') or r.get('check_style','轻快勾')
     paths=[check_points(style,box)]
     if r['verdict']=='partial':paths.append(partial_slash_points(style,box))
     for pts in paths:

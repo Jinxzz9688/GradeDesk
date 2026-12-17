@@ -26,7 +26,7 @@ from core.grading_modes import MODE_LABELS, MODE_HELP, FLASH_URL, RELAY_URL, OFF
 ROOT=Path(__file__).resolve().parent
 class App(Workflow):
  def __init__(self,root):
-  self.root=root;root.title('纸羽 · GradeDesk 2.0 Beta 6')
+  self.root=root;root.title('纸羽 · GradeDesk 2.0 Beta 10 · 本地试用')
   dpi=root.winfo_fpixels('1i')
   width=min(theme.dpi_pixels(1380,dpi),root.winfo_screenwidth()-36)
   height=min(theme.dpi_pixels(900,dpi),root.winfo_screenheight()-82)
@@ -52,6 +52,9 @@ class App(Workflow):
   self.grading_mode=tk.StringVar(value='fast');self.legacy_grade=tk.BooleanVar(value=False)
   self.mode_flash_key=tk.StringVar();self.mode_relay_key=tk.StringVar();self.mode_relay_url=tk.StringVar(value=RELAY_URL)
   self.mode_connection=tk.StringVar(value=OFFICIAL)
+  from core.grading_modes import route_choices,AUTO_ROUTE
+  saved=self.local_preferences.grade_routes()
+  self.grade_routes={k:v for k,v in saved.items() if k in ('stage0','stage1','stage2') and isinstance(v,str)}
   self.review_connections={};self.last_review_provider=review_preset
   self.call_limit=tk.StringVar(value='自动');self.token_limit=tk.StringVar(value='5000000')
   self.parallel_limit=tk.StringVar(value='自动')
@@ -258,7 +261,13 @@ class App(Workflow):
    relay=self.mode_relay_key.get().strip()
    if not relay and self.rev_url.get().strip().rstrip('/')==url.rstrip('/') and self.rev_provider.get().startswith('OpenAI GPT'):
     relay=self.rev_key.get().strip()
-   c,reviewer,scope=mode_connections(grader,flash,url,relay,self.grading_mode.get(),official=self.mode_connection.get()==OFFICIAL)
+   from core.stage_models import apply as apply_stages
+   official=self.mode_connection.get()==OFFICIAL
+   custom=official and bool(self.grade_routes)
+   count=3 if self.grading_mode.get()=='precise' else 2
+   external=custom and all(' · ' in self.grade_routes.get('stage'+str(i),'') for i in range(count))
+   c,reviewer,scope=mode_connections(grader,flash,url,relay,self.grading_mode.get(),official=official,external=external)
+   if custom:apply_stages(self,c,reviewer,flash)
    from core.grading_modes import choice_profile
    return choice_profile(c,reviewer,self.project.get('questions',[])),reviewer,scope
   validate_connection(grader,'批改模型')
@@ -396,28 +405,21 @@ class App(Workflow):
      self.batch_progress_text.set(f'本次 {completed+failed}/{total} 份 · 已出结果 {completed} 份 · 失败 {failed} 份')
     elif ev[0]=='failed_submission':self.project['submissions'][ev[1]]['last_error']=ev[2]
     elif ev[0]=='partial_run':
+     from core.review_journal import record as journal
+     if not ev[1].get('comparison_only'):journal(self,ev[1],ev[1]['results'])
      self.project['runs'].append(ev[1])
      if not ev[1].get('comparison_only'):
       self.project['submissions'][ev[1]['submission']].pop('last_error',None)
       # Update Step 4 run selector live so the teacher can review completed sheets during grading.
       if hasattr(self,'runbox') and hasattr(self,'reviewpane'):
-       active_run=self.reviewpane.run
-       vals=[];self.review_run_indices=[]
-       for j,r in enumerate(self.project['runs']):
-        if r.get('comparison_only'):continue
-        s=self.project['submissions'][r['submission']]
-        vals.append(f"#{j+1} {s.get('name','')} ({r.get('model','')})")
-        self.review_run_indices.append(j)
-       self.runbox['values']=vals
-       if active_run is None and self.review_run_indices:
-        self.select_run_index(self.review_run_indices[-1]);self.refresh_results()
-       elif active_run is not None:
-        idx=next((k for k,j in enumerate(self.review_run_indices) if self.project['runs'][j] is active_run),None)
-        if idx is not None:self.runbox.current(idx)
+       self.refresh_paper_picker()
+       if self.reviewpane.run is not self.get_run():self.refresh_results()
      try:self.checkpoint()
      except Exception as e:self.cancel_batch=True;messagebox.showerror('自动保存失败',str(e)+'；当前份结束后停止，请手动保存')
     elif ev[0]=='updated_run':
      self.project['runs'][ev[1]]=ev[2]
+     self.refresh_paper_picker()
+     if self.reviewpane.run is not self.get_run():self.refresh_results()
      try:self.checkpoint()
      except Exception as e:self.cancel_batch=True;messagebox.showerror('自动保存失败',str(e)+'；当前份结束后停止，请手动保存')
     elif ev[0]=='error':
@@ -486,7 +488,7 @@ class App(Workflow):
     advanced.pack(fill='x',before=footer);toggle.configure(text='高级选项 ▴')
   toggle=ttk.Button(footer,text='高级选项 ▾',command=toggle_advanced);toggle.pack(side='left')
   ttk.Checkbutton(advanced,text='此卷为教师填写的答案卷，只提取现有答案',variable=self.teacher_answers).pack(anchor='w')
-  ttk.Checkbutton(advanced,text='百炼 Qwen4-Max 分面定位，Flash 核对分歧（另计费）',variable=self.vision_layout).pack(anchor='w')
+  ttk.Checkbutton(advanced,text='百炼 Qwen4-Max 原框定位（另计费）',variable=self.vision_layout).pack(anchor='w')
   ttk.Label(advanced,text='识别要求（可选）').pack(anchor='w',pady=(8,2))
   self.instructions=tk.Text(advanced,height=3,wrap='word');self.instructions.pack(fill='x')
   self.instructions.insert('1.0','自动识别题型。区分各份练习。资料不足必须提示。不要利用教师已有批改作为标准答案。')
@@ -802,10 +804,9 @@ class App(Workflow):
    prompt+='\n最高优先级任务：这些试题已由教师填写答案。逐题忠实提取教师填写/勾选/连线的答案，严禁自行解题替换。空白或辨认不清则answer为空且needs_context=true，说明原因。rubric记录可执行评分规则，不写“待确认”。若开放题有教师手写的选项范围旁注，列出范围并说明提及其中任一且语义合理即判对，范围外具体物品判错。示例答案不要求逐字一致。'
   layout_key=self.layout_key(c)
   def job():
-   from core.vision_layout import generate,reconcile
+   from core.vision_layout import generate,primary_layout
    obj=prefetched or generate(c,layout_key,prompt,answer_pages,n,self.record,lambda text:self.events.put(('progress',text)))
    work=obj.pop('_vision_work',None)
-   from core.auto_layout import auto_layout
    from core.pdf_reference import apply_native_pages
    from core.table_slots import split_comparison_rows
    obj['questions']=map_answer_geometry(obj['questions'],p)
@@ -813,11 +814,9 @@ class App(Workflow):
    if not teacher:
     obj['questions']=apply_native_pages(obj['questions'],p)
     obj['questions'],_=split_comparison_rows(obj['questions'],p[:n],progress)
-   obj['questions'],obj['layout_report']=auto_layout(obj['questions'],p,progress,
-    teacher_answer_source=teacher,teacher_samples=aligned_samples(project) if teacher else None)
-   if work:
-    summary=reconcile(obj['questions'],work,self.record,progress)
-    obj['notes']=(obj.get('notes') or '')+'\n'+summary
+   obj['questions'],obj['layout_report'],summary=primary_layout(obj['questions'],p,work,progress,
+    teacher,aligned_samples(project) if teacher else None)
+   if summary:obj['notes']=(obj.get('notes') or '')+'\n'+summary
    self.events.put(('ocr_cache',[x.get('local_ocr') for x in p[:n]]))
    return obj
   def done(obj):
@@ -837,7 +836,7 @@ class App(Workflow):
     for page in self.project['blank']:
      if page.get('paper_reference') or page.get('report_teacher_sheet'):continue
      page['clean_reference']={k:v for k,v in page.items() if k!='clean_reference'}
-   self.invalidate();self.refresh();self.checkpoint()
+   self.invalidate();self.refresh();self.prompt_layout();self.checkpoint()
    if self.tabs.index('current')==0:self.tabs.select(1)
   self.worker(job,done,answer_task=True)
  def invalidate(self):
@@ -856,7 +855,7 @@ class App(Workflow):
    ('只用 Qwen4-Max 校对题框（保留答案，付费）',self.recheck_vision),
    ('教师裁定并确认选中题',self.override_answers),('新增漏识别小题',self.add_question),
    ('删除选中题',self.delete_question),('查看模型答案草稿',self.drafts),
-   ('当前扫描用作空白试题',self.use_current_clean_scan),('重新校对题框并整页查看（本地）',self.show_layout_overview),
+   ('当前扫描用作空白试题',self.use_current_clean_scan),('整页查看题框（保留 Max 原框）',self.show_layout_overview),
    ('用干净 PDF 自动定位',self.import_clean_reference),('用当前模型重识别模板区域',self.redetect_layout)])
   more.pack(side='right')
   footer=ttk.Frame(f);footer.pack(side='bottom',fill='x',pady=(10,0))
@@ -917,24 +916,31 @@ class App(Workflow):
   inputs=self.answer_pages(templates)[:len(templates)]
   if templates[0].get('answer_mode'):
    if not preview(self.root,inputs,len(inputs)):return
-  elif not messagebox.askyesno('校对题框','将按面发送试题给百炼 Qwen4-Max，分歧交 Flash 核对，可能计费。请确认已去除个人信息。'):return
+  elif not messagebox.askyesno('校对题框','将按面发送试题给百炼 Qwen4-Max，直接采用匹配的书写框，可能计费。请确认已去除个人信息。'):return
   qs=copy.deepcopy(self.project['questions'])
   progress=lambda text:self.events.put(('progress',text))
   def job():
-   work=_locate(client,inputs,self.record,progress)
-   return reconcile(qs,(client,work),self.record,progress)
+   client['_cache']={}
+   client['_cache_write']=None
+   work=_locate(client,inputs,self.record,progress,qs)
+   return reconcile(qs,(client,work),self.record,progress,templates,refresh_auto=True)
   def done(summary):
-   if qs!=self.project['questions'] and messagebox.askyesno('校对结果',summary+'\n应用候选框并查看整页？参考答案及人工确认框保持不变。'):
+   if qs!=self.project['questions'] and messagebox.askyesno('校对结果',summary+'\n应用候选框并查看整页？参考答案和手动调整框保留，已确认的自动框会重新定位。'):
     self.project['questions']=qs
     self.invalidate();self.refresh();self.checkpoint()
-   else:self.status.set(summary)
-   self.page_picker(layout_previews(self.project))
+    self.prompt_layout()
+   else:
+    self.status.set(summary)
+    if qs==self.project['questions']:messagebox.showinfo('定位结果',summary+'。未匹配的题目保留原框，请检查。')
   self.worker(job,done)
  def show_layout_overview(self):
   if self.locked() or not self.project['blank']:return
   from core.pdf_reference import layout_previews
   from core.auto_layout import auto_layout
   from core.teacher_layout import aligned_samples, detects_coloured_answers, is_teacher_page
+  if any(q.get('layout_source')=='qwen4_direct' for q in self.project['questions']):
+   self.page_picker(layout_previews(self.project))
+   return
   qs=copy.deepcopy(self.project['questions']);pages=copy.deepcopy(self.project['blank'])
   project={**self.project,'blank':pages}
   def job():
@@ -965,7 +971,7 @@ class App(Workflow):
      if 'image' in page:target['image']=page['image']
     target.update({k:page[k] for k in ('local_ocr','native_fields','teacher_layout','clean_reference','report_teacher_sheet','student_consensus','name') if k in page})
     if teacher:target.pop('paper_reference',None)
-   self.project['auto_layout_report']=report;self.refresh();self.checkpoint();self.page_picker(layout_previews(self.project))
+   self.project['auto_layout_report']=report;self.refresh();self.checkpoint();self.prompt_layout()
   self.worker(job,done)
  def use_current_clean_scan(self):
   if self.locked() or not self.project['blank']:return
@@ -973,7 +979,7 @@ class App(Workflow):
   if any(p.get('reference_kind')==STUDENT_REFERENCE for p in self.project['blank']):
    messagebox.showinfo('已按原卷定位','此模板已按学生原卷纸面定位，不需要再设为空白扫描。');return
   if self.project.get('teacher_answer_source') or any(p.get('teacher_layout') for p in self.project['blank']):
-   messagebox.showinfo('教师答案卷','请用「重新校对题框并整页查看（本地）」生成虚拟空白底图。');return
+   messagebox.showinfo('教师答案卷','请用「整页查看题框（保留 Max 原框）」生成虚拟空白底图。');return
   if not messagebox.askyesno('使用当前题目页','确认当前题目页没有教师或学生手写答案？将直接作为空白参考，不需要PDF原文件。'):return
   pages=self.project['blank'];paper=self.paper_size()
   try:
@@ -1000,8 +1006,7 @@ class App(Workflow):
    for page,ref in zip(self.project['blank'],result['clean_reference']):
     if not page.get('paper_reference'):page['clean_reference']=ref
    self.invalidate();self.refresh();self.checkpoint()
-   from core.pdf_reference import layout_previews
-   self.page_picker(layout_previews(self.project))
+   self.prompt_layout()
   self.worker(lambda:attach_reference(snapshot,path,lambda msg:self.events.put(('progress',msg))),done)
  def redetect_layout(self,ids=None,working_questions=None):
   if self.locked() or not self.project['questions']:return False
@@ -1162,6 +1167,8 @@ class App(Workflow):
   if self.project.get('teacher_answer_source') or any(map(is_teacher_page,pages)):
    issues=validate_template_layout_before_batch(self.project,pages,qs)
    if issues:self.show_layout_block(issues);return
+  from core.layout_approval import approved
+  if not approved(self.project):self.template_editor();return
   try:c,reviewer,scope=self.grade_connections()
   except ValueError as e:messagebox.showerror('检查模型设置',str(e));return
   audit=f'审核：{reviewer["model"]}（{SCOPES[scope]}）' if reviewer else '原模型复读疑点'
@@ -1205,6 +1212,18 @@ class App(Workflow):
    win.destroy()
   ttk.Button(opts,text='完成',command=apply).grid(row=3,column=1,sticky='e',pady=(12,0))
   win.grab_set();win.focus_set()
+ def refresh_paper_picker(self):
+  from core.batching import review_entries,corner_marks
+  entries=review_entries(self.project)
+  active=self.reviewpane.run
+  self.review_run_indices=[i for i,_ in entries]
+  self.runbox['values']=[label for _,label in entries]
+  if not entries:
+   self.runvar.set('');return
+  runs=self.project['runs']
+  for i,_ in entries:corner_marks(self.project,runs[i])
+  selected=next((j for j,(i,_) in enumerate(entries) if active and runs[i]['submission']==active['submission']),0)
+  self.runbox.current(selected)
  def get_run(self):
   i=self.runbox.current()
   if not 0<=i<len(self.review_run_indices):return None
@@ -1337,15 +1356,10 @@ class App(Workflow):
    self.repair_teacher.pack(side='right',padx=6)
   else:self.repair_teacher.pack_forget()
   for i,s in enumerate(self.project['submissions']):self.stree.insert('','end',iid=str(i),values=(s['name'],self.paper_class_label(s,classes.get(s.get('batch_id'))),len(s['pages']),paper_status(s)))
-  self.review_run_indices=[i for i,r in enumerate(self.project['runs']) if not r.get('comparison_only')]
-  self.runbox['values']=[f'{i+1} | {self.project["submissions"][r["submission"]]["name"]} | {r["model"]}'+
-                        (f' → {r["auto_review_model"]}' if r.get('dual_review') else '')+f' | {r["time"]}'
-                        for i in self.review_run_indices for r in (self.project['runs'][i],)]
+  self.refresh_paper_picker()
   if selected and self.stree.exists(selected[0]):self.stree.selection_set(selected)
   elif self.stree.get_children():self.stree.selection_set(self.stree.get_children()[0])
   self.refresh_batch_class()
-  if self.review_run_indices:self.runbox.current(min(runindex,len(self.review_run_indices)-1) if runindex>=0 else len(self.review_run_indices)-1)
-  else:self.runvar.set('')
   self.refresh_results();self.compare();self.refresh_print_batches()
   self.shell.refresh_title();self.shell.refresh_navigation()
  def save(self):

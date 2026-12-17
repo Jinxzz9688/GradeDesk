@@ -40,15 +40,16 @@ def _calibrate_size(app,paper):
     box.pack()
     printer=cfg.get('printer_name') or '未配置打印机'
     ttk.Label(box,text=f'{printer}  ·  {paper[0]:g} × {paper[1]:g} mm  ·  实际大小 100%',style='Title.TLabel').pack(anchor='w')
-    ttk.Label(box,text='请使用与作业相同的纸型和进纸方式。更换设备或纸型后请重新校准。\n正反面分别测量，每次用一张干净纸，避免背面透印。').pack(pady=10,anchor='w')
+    ttk.Label(box,text='请使用与作业相同的纸型和进纸方式。更换设备或纸型后请重新校准。\n默认校准一次，正背面共用。只有背面试印仍偏时才需要单独校准。').pack(pady=10,anchor='w')
     side=tk.IntVar(value=1)
     row=ttk.Frame(box);row.pack(fill='x')
-    for i,name in [(1,'正面'),(2,'背面')]:ttk.Radiobutton(row,text=name,variable=side,value=i).pack(side='left')
+    for i,name in [(1,'正面（默认两面共用）'),(2,'背面单独校准（可选）')]:ttk.Radiobutton(row,text=name,variable=side,value=i).pack(side='left')
     status=tk.StringVar()
     def refresh(*_):
-        from core.print_calibration import saved_calibration
-        val=saved_calibration(app.device_settings(),side.get(),paper)
-        status.set(f'当前偏差（毫米）  上方 X/Y {val[0]:g}, {val[1]:g}    下方 X/Y {val[2]:g}, {val[3]:g}'+details(val,paper) if val else '该面尚未校准')
+        from core.print_calibration import calibration_source
+        source,val=calibration_source(app.device_settings(),side.get(),paper)
+        label='本面实测' if source==side.get() else ('沿用正面校准' if source==1 else '沿用背面校准')
+        status.set(f'{label} · 当前偏差（毫米）  上方 X/Y {val[0]:g}, {val[1]:g}    下方 X/Y {val[2]:g}, {val[3]:g}'+details(val,paper) if val else '该面尚未校准')
     side.trace_add('write',refresh)
     refresh()
     ttk.Label(box,textvariable=status).pack(anchor='w',pady=8)
@@ -97,7 +98,7 @@ def _calibrate_size(app,paper):
         for label,fn in items:ttk.Button(line,text=label,command=fn).pack(side='left',padx=4)
     def reset():
         if app.locked():return
-        if messagebox.askyesno('清除','清除所选纸型该面自动校准及当前同尺寸项目的手动校准？',parent=win):
+        if messagebox.askyesno('清除','清除本面校准？若另一面有校准记录，将自动沿用。',parent=win):
             store(side.get(),None);refresh()
     ttk.Label(box,text='③ 保存后，在打印与讲评中选择「仅试印第一张」核对。').pack(anchor='w',pady=12)
     ttk.Button(box,text='清除该面校准',command=reset).pack(side='left')

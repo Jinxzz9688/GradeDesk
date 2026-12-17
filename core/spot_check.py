@@ -11,7 +11,7 @@ def ungraded(project,bid):
     from core.scan_size import scan_problem
     done=latest_runs(project,bid)
     return [i for i,sub in enumerate(project['submissions'])
-            if sub.get('batch_id')==bid and not sub.get('excluded') and i not in done
+            if sub.get('batch_id')==bid and not sub.get('excluded') and not sub.get('teacher_scored') and i not in done
             and not scan_problem(sub.get('pages',[]))]
 
 

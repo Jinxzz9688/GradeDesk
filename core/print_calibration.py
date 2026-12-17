@@ -46,7 +46,7 @@ def command_point(x,y,paper,shifts):
     return sent_x,sent_y
 
 
-def saved_calibration(settings,side,paper):
+def _face_calibration(settings,side,paper):
     data=settings.get('print_geometry',{}).get(str(side),{})
     if data.get('paper')!=list(paper) or data.get('printer')!=settings.get('printer_name',''):
         from core.paper_setup import profile
@@ -54,3 +54,15 @@ def saved_calibration(settings,side,paper):
     shifts=data.get('shifts')
     if not isinstance(shifts,list) or len(shifts)!=4:return None
     return output_calibration(*shifts,paper)
+
+
+def calibration_source(settings,side,paper):
+    """Only fall back when no matching face-specific calibration exists."""
+    for face in (side,3-side) if side in (1,2) else (side,):
+        shifts=_face_calibration(settings,face,paper)
+        if shifts is not None:return face,shifts
+    return None,None
+
+
+def saved_calibration(settings,side,paper):
+    return calibration_source(settings,side,paper)[1]

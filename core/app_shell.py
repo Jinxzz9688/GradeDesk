@@ -198,19 +198,24 @@ class AppShell:
         footer.winfo_children()[0].configure(wraplength=max(110,width-315))
 
     def refresh_recent(self):
-        rows=read_recent_projects(self.recent_path)
+        from core.app_state import history
+        rows=history(self.recent_path)
         if rows==self._recent_display:return
         self._recent_display=rows
         for child in self.recent_list.winfo_children():child.destroy()
-        if not rows:
-            ttk.Label(self.recent_list,text='还没有最近项目',style='Mode.TLabel').pack(anchor='w',pady=8)
-        for row in rows:
-            display=row['name'] if len(row['name'])<=32 else row['name'][:31]+'…'
-            link=ttk.Button(self.recent_list,text=display,style='Compact.TButton',
-                            command=lambda path=row['path']:self.app.open_project(path))
-            link.pack(side='top',fill='x',pady=2)
-            if row['saved_at']:
-                link.configure(text=f"{display}   ·   保存于 {row['saved_at']}")
+        tree=ttk.Treeview(self.recent_list,columns=('class','time'),show='tree headings',height=5,selectmode='browse')
+        tree.column('#0',width=0,stretch=False)
+        tree.heading('class',text='班级与作业（点击打开）')
+        tree.heading('time',text='保存时间')
+        tree.column('time',width=165,stretch=False)
+        bar=ttk.Scrollbar(self.recent_list,command=tree.yview)
+        tree.configure(yscrollcommand=bar.set)
+        bar.pack(side='right',fill='y');tree.pack(fill='both',expand=True)
+        for i,row in enumerate(rows):tree.insert('','end',iid=str(i),values=(row['name'],row['saved_at']))
+        def click(e):
+            item=tree.identify_row(e.y)
+            if item and tree.identify_region(e.x,e.y)=='cell':self.app.open_project(rows[int(item)]['path'])
+        tree.bind('<ButtonRelease-1>',click)
 
     def remember(self,path):
         try:remember_project(self.recent_path,path)

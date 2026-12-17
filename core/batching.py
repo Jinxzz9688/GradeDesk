@@ -11,6 +11,16 @@ def pairing_columns(fronts, backs, reverse=False):
     return front, back[::-1] if reverse else back
 
 
+def append_duplex_pdf(pending, pages):
+    """Append ordered pairs without reversing or filling unrelated vacancies."""
+    if not pages or len(pages)%2:
+        raise ValueError(f'双面作业共 {len(pages)} 页。请保留空白背面，按正、背交替提供偶数页。')
+    fronts,backs=pairing_columns(pending['fronts'],pending['backs'],pending['reverse'])
+    if any((f is None)!=(b is None) for f,b in zip(fronts,backs)):
+        raise ValueError('已有未配对的单面页，请先补齐或移除，再追加双面作业。')
+    pending.update(fronts=fronts+pages[::2],backs=backs+pages[1::2],reverse=False)
+
+
 def append_scan_pages(slots, pages):
     """Fill vacated slots in feed order without shifting scanned pages."""
     fresh=iter(pages)
@@ -111,6 +121,57 @@ def print_plan(project,batch_id,side,reverse=False,require_calibration=True):
             if require_calibration and i==indices[-1] and not calibration_valid(project,batch_id,side):raise ValueError(f'第{side}面全部题通过后，还需确认首份打印位置。请在第4步选首份，再从「更多工具」确认首份此面打印位置。')
         else:
             raise ValueError('旧版结果使用扫描坐标，请重新批改此批次以使用固定模板打印')
-        plans.append({'batch_id':batch_id,'paper_id':s.get('id') or i,'submission':i,'student':s['name'],'sheet_no':numbers[i],'page':side,'rows':copy.deepcopy(rows),
+        output_rows=copy.deepcopy(rows)
+        corner_marks(project,run,output_rows)
+        plans.append({'batch_id':batch_id,'paper_id':s.get('id') or i,'submission':i,'student':s['name'],'sheet_no':numbers[i],'page':side,'rows':output_rows,
                       'scan':s['pages'][s['mapping'].index(side)],'projection':projection})
     return list(reversed(plans)) if reverse else plans
+
+
+def review_entries(project):
+    """Newest active result per physical paper, never worker completion order."""
+    subs=project['submissions']
+    current={r['submission']:i for i,r in enumerate(project['runs'])
+             if not r.get('comparison_only') and r.get('revision')==project['revision']}
+    names={b['id']:b.get('name','') for b in project.get('batches',[])}
+    counts={}
+    entries=[]
+    for i,s in enumerate(subs):
+        bid=s.get('batch_id')
+        n=counts[bid]=counts.get(bid,0)+1
+        if s.get('excluded') or i not in current:continue
+        idx=current[i]
+        mode=project['runs'][idx].get('grading_mode','')
+        mode={'fast':'快速','precise':'精确','economy':'经济'}.get(mode,mode)
+        entries.append((idx,f"原纸 {n:03d} · {names.get(bid) or s.get('name','')} · {mode}"))
+    return entries
+
+
+def corner_marks(project,run,rows=None):
+    """Visible symbols use the approved answer field, never the handwriting bbox."""
+    if run.get('coordinate_space')!='template' or run.get('revision')!=project.get('revision'):return
+    from core.print_geometry import physical_box
+    width,height=project.get('settings',{}).get('paper',[195,270])
+    questions={q['id']:q for q in project.get('questions',[])}
+    for row in run['results'] if rows is None else rows:
+        q=questions.get(row.get('id'))
+        if not q or q.get('page')!=row['page'] or row.get('position_pending'):continue
+        box=q.get('write_box')
+        if not valid_box(box):continue
+        reg=run.get('registrations',{}).get(str(row['page']),{})
+        # Converted historical results may still reference the pre-migration template.
+        if reg.get('reframed_saved_results') and not row.get('corner_target'):continue
+        frame=reg.get('print_frame')
+        if frame:
+            box=physical_box(box,frame)
+            if not valid_box(box):continue
+        x,y,u,v=box
+        target=[max(x,u-5.2/width),max(y,v-4.2/height),u,v]
+        ellipse=row.get('verdict')=='incorrect' and row['page'] not in project.get('legacy_corner_pages',[])
+        if ellipse:target=list(box)
+        if row.get('corner_target')==target and row.get('manual_mark'):continue
+        if row.get('manual_mark') and valid_box(row.get('mark_box')):
+            row.setdefault('previous_manual_box',row['mark_box'][:])
+            row.pop('manual_mark',None)
+        row.update(mark_box=target,corner_target=target[:],mark_target='答题框' if ellipse else '题框右下角',
+                   geometry_note='错题圈贴合答题框' if ellipse else '批注固定在本题答题框右下角')

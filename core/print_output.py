@@ -190,3 +190,30 @@ def write_print_probe(paper,folder):
         prepare_print_pdf(doc,paper)
         doc.save(path)
     return path
+
+
+def driver_order_path():
+    return default_print_dir().parent/'driver_order.json'
+
+
+def driver_order(printer):
+    try:
+        data=json.loads(driver_order_path().read_text('utf-8-sig'))
+    except FileNotFoundError:return False
+    return data.get(printer.strip().casefold()) is True
+
+
+def remember_driver_order(printer,enabled):
+    from core.project_store import write_json_atomic
+    path=driver_order_path()
+    try:data=json.loads(path.read_text('utf-8-sig'))
+    except FileNotFoundError:data={}
+    key=printer.strip().casefold()
+    if data.get(key,False)==enabled:return
+    data[key]=bool(enabled)
+    write_json_atomic(path,data)
+
+
+def spool_plan(physical,mode,compensate):
+    """Invert the selected subset exactly once for last-page-first simplex drivers."""
+    return physical[::-1] if mode=='simplex' and compensate else list(physical)

@@ -7,7 +7,7 @@ import re
 
 STEPS = ('导入试题', '核对答案', '扫卷批改', '核对疑点', '打印与讲评')
 NOT_STARTED, WORKING, DONE = '未开始', '进行中', '已完成'
-RECENT_LIMIT = 5
+RECENT_LIMIT = 200
 
 
 def _recent_path(value):
@@ -72,6 +72,8 @@ def new_assignment_path(folder, project):
     title=re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', Path(source).stem).strip(' .')[:50] or '作业'
     timestamp=datetime.now().strftime('%Y-%m-%d %H%M')
     identifier=project_id(project)
+    rooms=class_names(project)
+    if rooms:title=rooms+' '+title
     return Path(folder)/f'{timestamp} {title} [{identifier[:12]}].gradedesk.json'
 
 
@@ -100,3 +102,32 @@ def compute_step_states(project):
         DONE if review_done and active_faces and active_faces<=finished else WORKING if review_done else NOT_STARTED,
     )
     return {'states':states,'pending_review':pending}
+
+def class_names(project):
+    names=dict.fromkeys(str(b.get('classroom',{}).get('name','')).strip() for b in project.get('batches',[]))
+    return re.sub(r'[<>:"/\\|?*]', '_','、'.join(n if n.endswith('班') else n+'班' for n in names if n))
+
+def history(index):
+    from functools import lru_cache
+    rows=read_recent_projects(index)
+    folder=Path(index).parent/'作业'
+    seen={os.path.normcase(r['path']) for r in rows}
+    try:
+        for p in sorted(folder.glob('*.gradedesk.json'),key=lambda p:p.stat().st_mtime,reverse=True):
+            if os.path.normcase(str(p)) not in seen:
+                rows.append(dict(path=str(p),name=project_name(p),saved_at=datetime.fromtimestamp(p.stat().st_mtime).strftime('%Y-%m-%d %H:%M')))
+    except OSError:pass
+    for r in rows:
+        p=Path(r['path'])
+        try:
+            stat=p.stat()
+            if stat.st_size<12000000:
+                title=_history_title(p,stat.st_mtime_ns)
+                if title and title not in r['name']:r['name']=title+' · '+r['name']
+        except (OSError,ValueError,AttributeError,TypeError):pass
+    return rows
+
+from functools import lru_cache
+@lru_cache(maxsize=300)
+def _history_title(p,stamp):
+    return class_names(json.loads(p.read_text(encoding='utf-8-sig')))

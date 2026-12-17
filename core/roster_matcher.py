@@ -28,14 +28,21 @@ def _normal(value):
 
 
 def _number(value):
-    digits=''.join(c for c in _normal(value) if c in '0123456789')
+    text=_normal(value)
+    label=re.search(r'(?:学号|座号|考号|no\.?|#)\s*[:：]?\s*(\d+)',text)
+    if label:text=label[1]
+    elif re.search(r'班|年级|日期',text):return ''
+    digits=''.join(c for c in text if c in '0123456789')
     return (digits.lstrip('0') or '0') if digits else ''
 
 
 def _name(value):
     text=_normal(value)
+    text=re.split(r'姓名|名字',text)[-1]
+    text=re.sub(r'^班级[:：]?\s*','',text)
+    text=re.split(r'学号|座号|考号|班级|no\.|#',text)[0].strip(' ，,。.;；')
     text=re.sub(r'^(?:姓名|名字|学生|班级)\s*[:：]?\s*','',text)
-    text=re.sub(r'[0-9]+(?:号)?$','',text)
+    text=re.sub(r'[0-9]+\s*(?:号)?$','',text)
     return re.sub(r'[\s·•._\-:,，。、;；!！?？()（）\[\]【】]+','',text)
 
 
@@ -176,17 +183,33 @@ def match_roster(readings, students, reserved=()):
     result={}
     fallback={}
     fixed=set(reserved)
+    exact_counts=Counter(_name(r.get('raw_name')) for r in readings.values())
+    # Reserve all unique number claims before resolving duplicates, in either input order.
+    claimed={next(iter(ids)) for ids in hits.values() if len(ids)==1}
+    def collision(k):
+        ids=hits[k]
+        return bool(numbers[k]) and (same_number[numbers[k]]>1 or
+                any(same_student[s]>1 or s in reserved for s in ids))
+    by_name={}
+    for k,r in readings.items():
+        name=_name(r.get('raw_name'))
+        ids=[s for s,v in roster_names.items() if v==name]
+        if (collision(k) and name and exact_counts[name]==1 and len(ids)==1
+                and ids[0] not in reserved and r.get('name_confidence')!='low'):
+            by_name[k]=ids[0]
     for key,reading in readings.items():
         name=_name(reading.get('raw_name'))
         sid=next(iter(hits[key])) if len(hits[key])==1 else None
         state='pending'
         exact={sid_ for sid_,value in roster_names.items() if name and value==name}
-        if numbers[key] and (same_number[numbers[key]]>1 or (sid and (same_student[sid]>1 or sid in reserved))):
-            # Break a number collision when this paper's exact name points to a DIFFERENT open student
-            # (e.g. student/OCR miswrote someone else's seat number), not a possible duplicate sheet.
-            exact_sid=next(iter(exact)) if len(exact)==1 else None
-            if exact_sid and exact_sid not in fixed and exact_sid not in hits[key]:
-                sid=exact_sid;state='matched';fixed.add(sid)
+        if collision(key):
+            candidate=by_name.get(key)
+            others=[k for k in readings if k!=key and
+                    (numbers[k]==numbers[key] or hits[k]&hits[key])]
+            complete=bool(others) and all(k in by_name and by_name[k] not in claimed for k in others)
+            if (candidate is not None and candidate not in fixed and
+                    (candidate not in claimed or (candidate==sid and complete))):
+                sid=candidate;state='matched';fixed.add(sid)
             else:
                 state='number_conflict'
         elif sid:
@@ -263,7 +286,7 @@ def local_read(header):
     return result
 
 
-def read_headers(entries, template, questions, aligned, *, local_ocr=local_read, remote=None, record=lambda _:None):
+def read_headers(entries, template, questions, aligned, *, local_ocr=local_read, remote=None, record=lambda _:None, students=(), reserved=()):
     from core import engine
     from core.privacy import diagnostics
 
@@ -271,35 +294,58 @@ def read_headers(entries, template, questions, aligned, *, local_ocr=local_read,
         # Named crops and raw OCR outputs are never written to the project cache or audit.
         remote = {k:v for k,v in remote.items() if not k.startswith('_')}
         init_request_runtime(remote)
-    def one(entry):
+    def one(entry, retry=False):
         key,sub = entry
         try:
-            header = roster_front(template,sub,questions,aligned.get(key))
+            if retry:
+                from core.geometry import decode,encode
+                image=decode(sub)
+                header=encode(cv2.resize(image,None,fx=1.5,fy=1.5,interpolation=cv2.INTER_CUBIC),'卷头复读')
+            else:
+                header = roster_front(template,sub,questions,aligned.get(key))
         except (ValueError, OSError, cv2.error):
             return key,({},None)
         reading=None
         if remote is not None:
             try:
                 raw,log = engine.call_model({**remote,'_system_prompt':_HEADER_PROMPT,'stream':False},
-                                            '抄录卷头学号／座号与姓名。',[header])
+                                            '先逐字辨认手写姓名，再单独读学号。不要抄班级或日期。' if retry else '抄录卷头学号／座号与姓名。',[header])
                 clean, = diagnostics([log])['records']
                 with remote['_request_lock']:
                     record({**clean,'stage':'名单识别'})
                 data=engine.parse_json(raw,log)
+                if isinstance(data,dict) and type(data.get('raw_student_no')) is int:
+                    data['raw_student_no']=str(data['raw_student_no'])
                 if isinstance(data,dict) and any(isinstance(data.get(k),str) and data[k].strip()
                                                   for k in ('raw_name','raw_student_no')):
                     reading={k:data[k] for k in ('raw_name','raw_student_no','confidence','name_confidence','number_confidence')
                              if isinstance(data.get(k),str) and len(data[k])<=32}
             except (ValueError,OSError,SpendingStop):
                 pass
-        if reading is None:
+        if reading is None and not retry:
             try:
                 reading=local_ocr(header) or {}
             except (RuntimeError,ValueError,OSError,ImportError,cv2.error):
                 reading={}
         return key,(reading,header)
     with ThreadPoolExecutor(max_workers=6,thread_name_prefix='gradedesk-roster') as pool:
-        return dict(pool.map(one,entries))
+        data=dict(pool.map(one,entries))
+        if not students or remote is None:return data
+        initial=match_roster({k:r for k,(r,_) in data.items()},students,reserved)
+        pending=[(k,h) for k,(r,h) in data.items() if h and initial[k]['status'] in ('number_conflict','pending','unnamed')]
+        names=Counter(_name(s['name']) for s in students)
+        for k,(r,_) in pool.map(lambda entry:one(entry,True),pending):
+            if not r:continue
+            prev,header=data[k]
+            name=_name(r.get('raw_name'))
+            old=_name(prev.get('raw_name'))
+            if (not name or names[name]!=1 or (r.get('name_confidence') or r.get('confidence'))!='high'
+                    or (names[old] and old!=name)):continue
+            # A fresh number cannot silently override an earlier conflict.
+            retry_hits=_number_hits(_number(r.get('raw_student_no')),students)
+            if retry_hits and not any(s['id'] in retry_hits and _name(s['name'])==name for s in students):continue
+            data[k]=({**prev,'raw_name':name,'name_confidence':'high'},header)
+        return data
 
 
 def pairing_locked(sub):
@@ -321,7 +367,8 @@ def apply_roster_results(project,batch,classroom,readings,*,refresh_unlocked=Fal
     ids = {i for i,_ in selected}
     students = {s['id']:s for s in classroom['students']}
     reserved = {s['student_id'] for i,s in entries if i not in ids and s.get('student_id')}
-    reserved.update(batch.get('absent_student_ids',()))
+    late=bool(selected) and all(s.get('late_submission') for _,s in selected)
+    if not late:reserved.update(batch.get('absent_student_ids',()))
     matches = match_roster({i:readings[i] for i,_ in selected},list(students.values()),reserved)
     for i,sub in selected:
         match = matches[i]
@@ -330,4 +377,39 @@ def apply_roster_results(project,batch,classroom,readings,*,refresh_unlocked=Fal
         sub.update(student_match_status=match['status'],student_candidates=match['candidates'])
         if sid := match['student_id']:
             sub.update(student_id=sid,student_name=students[sid]['name'],student_binding_locked=False)
+    if late:
+        bound={s.get('student_id') for _,s in selected}
+        batch['absent_student_ids']=[k for k in batch.get('absent_student_ids',[]) if k not in bound]
     return matches
+
+
+def switch_class(project,batch,selected):
+    import copy
+    previous=copy.deepcopy(batch)
+    entries=[s for s in project['submissions'] if s.get('batch_id')==batch['id']]
+    def key(s):
+        return str(s.get('id',''))
+    saved=[{k:s[k] for k in PAIR_FIELDS if k in s} for s in entries]
+    def restore(s,data):
+        for k in PAIR_FIELDS:s.pop(k,None)
+        s.update(data)
+    def rollback():
+        batch.clear();batch.update(previous)
+        for s,data in zip(entries,saved):restore(s,data)
+    cache=batch.setdefault('class_pairings',{})
+    before=batch.get('classroom',{}).get('id')
+    if before and (any(saved) or batch.get('absent_student_ids')):
+        cache[before]=dict(papers={key(s):info for s,info in zip(entries,saved) if s.get('id')},missing=batch.get('absent_student_ids',[]))
+    batch['pair_epoch']=batch.get('pair_epoch',0)+1
+    batch.pop('classroom',None)
+    if selected:batch['classroom']={k:selected[k] for k in ('id','name')}
+    cached=cache.get((selected or {}).get('id'),{})
+    valid={s['id']:s for s in (selected or {}).get('students',[])}
+    batch['absent_student_ids']=[i for i in cached.get('missing',[]) if i in valid]
+    for s in entries:
+        data=cached.get('papers',{}).get(key(s),{}).copy()
+        if data.get('student_id'):
+            if data['student_id'] not in valid:data={}
+            else:data['student_name']=valid[data['student_id']]['name']
+        restore(s,data)
+    return bool(cached),rollback

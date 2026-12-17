@@ -22,6 +22,10 @@ def clear_deduction(row):
             and not row.get('model_request_failed') and not row.get('ink_review_reason') and not row.get('other_choice_box'))
 
 
+def rev_risk(row):
+    return any(row.get(k) for k in ('revision_state','crop_suspect','source_location_conflict',
+                                     'model_request_failed','uncertain','ink_review_reason'))
+
 def review_plan(rows,questions,*,prior=(),scope='issues',independent=False,guarded=False):
     """Only send rows a new reading may resolve; never override a teacher."""
     byid={q['id']:q for q in questions}
@@ -31,11 +35,13 @@ def review_plan(rows,questions,*,prior=(),scope='issues',independent=False,guard
         q=byid.get(r['id'])
         pair=bool(r.get('other_choice_box'))
         unresolved_revision=r.get('revision_state') in ('replaced','ambiguous','cancelled') and not valid_box(r.get('final_answer_bbox'))
+        risk_check=scope=='risk' and (r.get('verdict') in ('incorrect','partial')
+                    or (q and has_choice_rubric(q)) or rev_risk(r))
         proposed_deduction=guarded and r.get('verdict')=='incorrect' and not r.get('is_blank') and not clear_deduction(r)
         if (not q or not q.get('confirmed') or q.get('needs_context') or q.get('native_multi_review')
                 or r.get('tf_status') or r.get('revision_expert') in ('resolved','ambiguous') or r.get('glyph_expert') or r.get('teacher_verdict') or r.get('manual_mark') or r.get('reviewed')
                 or (r.get('auto_review') and not independent)
-                or (scope!='all' and not review_issue(r) and not unresolved_revision and not pair and not proposed_deduction
+                or (scope!='all' and not risk_check and not review_issue(r) and not unresolved_revision and not pair and not proposed_deduction
                     and not deduction_requires_review(r,q)) or not valid_box(q.get('write_box'))):
             continue
         previous=old.get(r['id'])
@@ -64,6 +70,8 @@ def review_plan(rows,questions,*,prior=(),scope='issues',independent=False,guard
 
 def _text(r,q=None):
     raw=r.get('transcription') or ''
+    import re
+    if re.fullmatch(r'[①-⑳㉑-㉟㊱-㊿\s]+',raw):return ''.join(raw.split())
     if q and has_choice_rubric(q):return single_letter(raw) or raw.strip().casefold()
     norm=' '.join(unicodedata.normalize('NFKC',raw).split())
     spec=spelling_spec(q) if q else None
@@ -272,6 +280,15 @@ def _recheck_completed(config,initial,questions,templates,submission,paper,recor
 
 
 def grade_with_review(config,questions,templates,submission,paper,record,progress=lambda _:None,*,reviewer=None,scope='issues',only_ids=None,prepared=None):
+    if config.get('_card_judge'):
+        from core.card_judge import judge_pending
+        fast=dict(config,_grading_mode='fast')
+        fast.pop('_card_judge')
+        fast.pop('_tie_breaker',None)
+        run=grade_with_review(fast,questions,templates,submission,paper,record,progress,
+                              reviewer=reviewer,scope='issues',only_ids=only_ids,prepared=prepared)
+        return judge_pending(config,run,questions,paper,record,progress)
+
     """Two stages for a sheet: normal grading, then targeted rereading."""
     from core.pipeline import grade_template
     from core.scan_alignment import prepare_submission

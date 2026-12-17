@@ -7,8 +7,24 @@ SCORES={'correct':1.0,'partial':0.5,'incorrect':0.0}
 def mark_options(value=None):
     """Only rendering is configurable. Never edit the grade or template coordinates."""
     value=value if isinstance(value,dict) else {}
-    return {'wrong':'cross' if value.get('wrong')=='cross' else 'circle',
+    opts={'wrong':'cross' if value.get('wrong')=='cross' else 'circle',
             'hide_correct':value.get('hide_correct') is True}
+
+    for key in ('check_pct','wrong_pct'):
+        pct=value.get(key)
+        if type(pct) is int and 50<=pct<=150 and pct!=100:opts[key]=pct
+    if value.get('tick') in tuple(STYLES):opts['tick']=value['tick']
+    return opts
+
+def symbol_box(box,verdict,options):
+    if verdict not in DECIDED:return box
+    factor=options.get('wrong_pct' if verdict=='incorrect' else 'check_pct',100)/100
+    if factor==1:return box
+    x,y,u,v=box
+    if verdict in CHECK_VERDICTS:return [u-(u-x)*factor,v-(v-y)*factor,u,v]
+    dx=(u-x)*(factor-1)/2
+    dy=(v-y)*(factor-1)/2
+    return [x-dx,y-dy,u+dx,v+dy]
 
 def wrong_symbol(options):
     return '×' if mark_options(options)['wrong']=='cross' else '○'

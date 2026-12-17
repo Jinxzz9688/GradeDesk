@@ -16,7 +16,7 @@ class TemplateEditor(tk.Toplevel):
     def __init__(self, app, questions=None):
         super().__init__(app.root)
         self.app = app
-        self.title('整页调整题目书写区（点击框选中，拖动移动，拖右下角缩放）')
+        self.title('批改前请确认所有页的题框 · 拖动调整位置，拖右下角调整大小 · 关闭窗口不代表确认')
         self.geometry('1160x820')
         self.grab_set()
         self.qs = __import__('core.layout', fromlist=['seed_layout']).seed_layout(
@@ -52,7 +52,7 @@ class TemplateEditor(tk.Toplevel):
 
         ttk.Label(
             self,
-            text='绿框=当前选中题的书写区（蓝虚线=扩展识别区）；橙框=同页其他题。直接点击任意框即可切换并拖动调整；在空白处拖曳可为当前题重画新框。',
+            text='绿框=当前选中题的书写区（蓝虚线=初始搜索区，批改时按每份卷的差分笔迹调整）；橙框=同页其他题。直接点击任意框即可切换并拖动调整；在空白处拖曳可为当前题重画新框。',
             wraplength=1100
         ).pack(fill='x', padx=8)
 
@@ -63,7 +63,7 @@ class TemplateEditor(tk.Toplevel):
         ttk.Button(controls,text='适合整页',command=lambda:self.set_zoom('page')).pack(side='left')
         ttk.Button(controls,text='适合宽度',command=lambda:self.set_zoom('width')).pack(side='left',padx=4)
         ttk.Label(controls,text='Ctrl + 滚轮缩放 · 中键拖动卷面').pack(side='left',padx=7)
-        ttk.Button(controls,text='保存题框并关闭',command=self.save).pack(side='right',padx=6)
+        ttk.Button(controls,text='确认全部题框并保存',style='Primary.TButton',command=self.save).pack(side='right',padx=6)
         options,_=maintenance_menu(controls,[
             ('按表格线校准本组（免费）',self.snap),('撤销最近校准',self.undo),
             ('只重识别本组（付费）',self.redetect_group),('应用本组识别范围…',self.padding_dialog),
@@ -211,7 +211,8 @@ class TemplateEditor(tk.Toplevel):
                     self.can.create_rectangle(x2 - 5, y2 - 5, x2 + 5, y2 + 5, fill=theme.SELECTION, outline='white')
                     self.can.create_text(b[0] * self.w, max(10, b[1] * self.h - 10), text=f"{self.q.get('label','')} ({self.q.get('id','')})", anchor='w', fill=theme.SELECTION, font=('', 9, 'bold'))
         if valid_box(self.q.get('write_box')):
-            b = read_box(self.q)
+            from core.answer_location import reading_window
+            b = reading_window(self.q,{},self.page_questions(),search=True)
             self.can.create_rectangle(b[0] * self.w, b[1] * self.h, b[2] * self.w, b[3] * self.h, outline=theme.READ_REGION, dash=(5, 4), width=1.5)
 
     def redetect_group(self):
@@ -376,8 +377,41 @@ class TemplateEditor(tk.Toplevel):
             messagebox.showinfo('完成', '所有题已浏览，请保存模板。', parent=self)
 
     def save(self):
-        self.app.project['questions'] = self.qs
-        self.app.invalidate()
+        project=self.app.project
+        from core.layout_approval import approve
+        if not self.qs or any(not valid_box(q.get('write_box')) for q in self.qs):
+            messagebox.showinfo('题框不完整','请先为缺少书写区的题目补画题框。',parent=self)
+            return
+        for q in self.qs:
+            q['layout_confirmed']=True
+            if not q.get('native_multi_review') and not q.get('native_binding_conflict'):
+                q.pop('auto_layout_note',None)
+        if geometry_only(project['questions'], self.qs):
+            from core.batching import corner_marks,review_entries
+            moved=any(a.get('write_box')!=b.get('write_box') or a.get('number_bbox')!=b.get('number_bbox')
+                      for a,b in zip(project['questions'],self.qs))
+            project['questions']=self.qs
+            for i,_ in (review_entries(project) if moved else ()):
+                corner_marks(project,project['runs'][i])
+            self.app.shell.set_dirty(True)
+            self.app.status.set('已保留原判分并更新批注位置。若原来读错了答题区，请核对相关题目。')
+        else:
+            project['questions']=self.qs
+            self.app.invalidate()
+        approve(project)
         self.app.refresh()
         self.app.checkpoint()
+        self.app.status.set('已确认全部题框，可核对参考答案或继续批改。')
         self.destroy()
+
+
+def geometry_only(previous, current):
+    # A move or resize affects presentation, not the recorded grade.
+    spatial={'write_box','number_bbox','anchor','read_region','layout_source',
+             'layout_confirmed','auto_layout_note','choice_slot_box','ink_row_y'}
+    def content(q):
+        return {k:v for k,v in q.items() if k not in spatial}
+    return len(previous)==len(current) and all(
+        content(a)==content(b) and
+        (a.get('write_box')==b.get('write_box') or valid_box(b.get('write_box')))
+        for a,b in zip(previous,current))

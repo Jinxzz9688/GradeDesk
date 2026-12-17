@@ -66,11 +66,39 @@ def prepare_print_pdf(doc,paper):
                      '<< /PrintScaling /None /Duplex /Simplex /NumCopies 1 >>')
 
 
+def verified_scan_trim(template,reg,paper):
+    """Accept minor edge trimming only on registered, same-scale teacher scans."""
+    if (not template.get('report_teacher_sheet') or template.get('native_fields')
+            or not reg.get('alignment_checked') or not reg.get('accepted')
+            or reg.get('mode')=='ai_local' or reg.get('print_frame')):
+        return False
+    size=template.get('pdf_mm')
+    source=reg.get('source_size')
+    target=reg.get('target_size')
+    if not all(isinstance(v,(list,tuple)) and len(v)==2 and all(
+            isinstance(x,(float,int)) and math.isfinite(x) and x>0 for x in v)
+            for v in (paper,size,source,target)):return False
+    # One dimension must still match. Do not silently scale a different paper format.
+    def close(actual):
+        delta=[abs(a-b) for a,b in zip(actual,paper)]
+        return min(delta)<=1 and all(d<=min(3,b*.015) for d,b in zip(delta,paper))
+    if not close(size):return False
+    dpi=[25.4*n/mm for n,mm in zip(source,size)]
+    if abs(dpi[0]/dpi[1]-1)>.005:return False
+    return close([n*25.4/d for n,d in zip(target,dpi)])
+
+
 def check_print_frame(run,template,side,paper):
     frame=run.get('registrations',{}).get(str(side),{}).get('print_frame')
     if frame and frame.get('paper_mm')!=list(paper):
         raise ValueError('打印纸型与批改时的实际纸面不同，请恢复原纸型或重新批改')
     if not frame and needs_paper_frame(template,paper):
-        if run.get('registrations',{}).get(str(side),{}).get('alignment_checked'):
+        reg=run.get('registrations',{}).get(str(side),{})
+        if run.get('coordinate_space')=='template' and verified_scan_trim(template,reg,paper):
+            return
+        if template.get('report_teacher_sheet') and template.get('pdf_mm'):
+            w,h=template['pdf_mm']
+            raise ValueError(f'第{side}面教师卷扫描尺寸 {w:.1f} × {h:.1f} mm，所选纸型 {paper[0]:g} × {paper[1]:g} mm。请核对纸型和裁边，或用学生原卷重新对齐套印。')
+        if reg.get('alignment_checked'):
             raise ValueError('电子模板与实际打印纸尺寸不同。要套印，请在第1步用同批空白原卷或「电子 PDF ＋ 学生原卷」确定实际纸面。')
         raise ValueError('这一面的原模板与实际纸型不同；旧批注未映射到实际纸面。请用新版重新批改后再导出。')

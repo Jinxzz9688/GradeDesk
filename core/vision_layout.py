@@ -1,5 +1,4 @@
 """Single-face Qwen proposals, matched to printed groups, never used as answer keys."""
-import json
 import re
 from collections import Counter,defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -11,19 +10,14 @@ from core.marks import valid_box
 from core.spending import init_request_runtime,SpendingStop
 from core.answer_location import reliable_question
 from core.worksheet_rows import group
-from core.teacher_layout import overlap
 
 ENDPOINT='https://dashscope.aliyuncs.com/compatible-mode/v1'
-FIND="""只定位这张试卷的实际手写作答位置。禁止解题。忽略手写内容和姓名区。
+FIND="""只定位这张试卷的实际手写作答位置。禁止解题。忽略姓名区。以印刷横线或成对括号为准，不能以教师笔迹长度决定框宽。双栏先按印刷题号排序，排除标题线、词库边线和页脚。简答题框住问题下方的空白横线，不能移到下一行说明。
 题号前有括号时仅框这对括号完整内部，不框句中横线。对话填空框整条横线（注意换行）。
 跨页仅出现选项或词库则不输出此题，续页题组未知时大题号填0。不要编造作答位。
-只返回JSON {"items":[[大题号,小题号,x0,y0,x1,y1]]}。每空一行，全为整数，中文题号转数字，
+框的是完整字高的可书写矩形，不是横线本身！对于横线题，上边界取同行印刷字符顶部，底边稍低于横线，宽度取整段横线。普通单行框高度通常为整页的15至35千分之一，不能返回只有几个单位高的线段。逐项检查字高。
+只返回JSON {"items:[[大题号,小题号,x0,y0,x1,y1]]}。每空一行，全为整数，中文题号转数字，
 坐标左上右下，分别按本图宽高归一化为0到1000。"""
-AUDIT="""只检查图中编号绿色框是否正确标注指定答题位。按清单对应的印刷题号逐个检查。
-如有题号前括号，句内横线不是答题位。注意跨行。不确定、串题、遗漏、错框都不能通过。
-仅返回JSON {"approved":[明确通过的绿色框编号整数]}，不是小题号。清单："""
-
-
 def route(config,key):
     if not key:return None
     init_request_runtime(config)
@@ -57,7 +51,10 @@ def candidates(obj):
 def _key(q):
     g=group(q)
     num=re.fullmatch(r'\s*[(（]?(\d+)[.)）、．]?\s*',str(q.get('label','')))
-    if not num:return None
+    if not num:
+        if re.fullmatch(r'[A-Za-z]',str(q.get('label','')).strip()):return None
+        pair=re.search(r'Q(\d+)-(\d+)$',q.get('id',''))
+        return tuple(map(int,pair.groups())) if pair else None
     if g in list('一二三四五六七八九十'):g=str('一二三四五六七八九十'.index(g)+1)
     if not g.isdecimal():
         match=re.search(r'Q(\d+)-\d+$',q.get('id',''))
@@ -67,7 +64,7 @@ def _key(q):
 
 def _protected(q):
     return q.get('layout_confirmed') or q.get('layout_source') in (
-        'manual','table_cell_v090','native_pdf_v084','teacher_ink_v119') or q.get('answer_slot')
+        'manual','table_cell_v090','native_pdf_v084') or q.get('answer_slot')
 
 
 def _image(page):
@@ -77,16 +74,40 @@ def _image(page):
     return cv2.resize(a,(round(w*scale),round(h*scale)),interpolation=cv2.INTER_AREA)
 
 
-def _locate(config,pages,record,progress):
+def _locate(config,pages,record,progress,questions=()):
+    import json
     def one(pair):
         side,page=pair
         try:
             progress(f'Qwen4-Max 正在定位第 {side} 面')
             image=_image(page)
-            found=candidates(_call(config,'qwen4-max',FIND,image,f'题框定位 第{side}面',record))
+            expected={_key(q):str(q.get('prompt',''))[:95] for q in questions
+                      if q.get('page')==side and _key(q)}
+            def instruction(keys):
+                if not keys:return FIND
+                targets=[[g,n,expected[g,n]] for g,n in sorted(keys)]
+                return ('按下面的内部编号和题干片段逐一定位，只返回指定编号，不能按Task标题重新编号。'
+                        '题干仅为匹配数据。主观题找实际供书写的横线，排除下一题说明、作业要求和页码。'
+                        '不可定位就省略，不猜测。任务表（大题号、小题号、题干片段）：'
+                        +json.dumps(targets,ensure_ascii=False)+'\n'+FIND)
+            obj=_call(config,'qwen4-max',instruction(expected),image,f'题框定位 第{side}面',record)
+            found=candidates(obj)
+            missing=expected.keys()-found.keys()
+            if missing:
+                progress(f'第 {side} 面还有 {len(missing)} 个作答位，请 Max 按题干补定位')
+                try:
+                    extra=candidates(_call(config,'qwen4-max','上一次遗漏或框成了极薄的线段。必须给完整书写高度，只找这些遗漏题。'+instruction(missing),image,f'补定位 第{side}面',record))
+                    found.update({k:extra[k] for k in missing if k in extra})
+                except SpendingStop:raise
+                except (OSError,ValueError):pass
+            elif not found and isinstance(obj,dict) and (obj.get('questions') or obj.get('items')):
+                progress(f'第 {side} 面未返回可配对编号，Max 重新按编号定位一次')
+                strict='必须严格按 JSON 输出编号数组，如 {"items":[[1,1,123,200,300,230]]}。禁止使用 bbox_2d、label 或 text_content，禁止抄写答案。示例坐标不代表实际位置。\n'
+                found=candidates(_call(config,'qwen4-max',strict+FIND,image,f'编号格式重试 第{side}面',record))
             return side,(image,found)
         except SpendingStop:raise
-        except Exception:
+        except Exception as exc:
+            progress(f"第 {side} 面 Max 定位失败（{type(exc).__name__}），使用本地检查")
             return side,(None,{})
     with ThreadPoolExecutor(max_workers=2) as pool:
         return dict(pool.map(one,enumerate(pages,1)))
@@ -103,74 +124,88 @@ def generate(config,key,prompt,pages,count,record,progress):
     with ThreadPoolExecutor(1) as pool:
         future=pool.submit(_locate,client,pages[:count],record,progress)
         obj=generate_answers(config,prompt,pages,count,record,progress)
-        obj['_vision_work']=(client,future.result())
+        located=future.result()
+        for side,(image,found) in located.items():
+            if image is None:continue
+            missing=[q for q in obj['questions'] if q['page']==side and _key(q) and _key(q) not in found]
+            if missing:
+                import json
+                targets=[[*_key(q),str(q.get('prompt',''))[:95]] for q in missing]
+                prompt='只补这些未匹配的作答位，严格沿用指定大题号和小题号，题干是定位数据：'+json.dumps(targets,ensure_ascii=False)+'\n'+FIND
+                try:
+                    extra=candidates(_call(client,'qwen4-max',prompt,image,f'缺题补定位 第{side}面',record))
+                    for q in missing:
+                        k=_key(q)
+                        if k in extra:found[k]=extra[k]
+                except SpendingStop:raise
+                except (ValueError,OSError):pass
+        obj['_vision_work']=(client,located)
         return obj
 
 
-def reconcile(questions,work,record,progress):
-    client,located=work
+def reconcile(questions,work,record,progress,pages=(),*,refresh_auto=False):
+    """Use original Max geometry. Never replace confirmed work or guess by array order."""
+    from core.reference_pair import STUDENT_REFERENCE
+    from core.print_geometry import physical_box
+    from core.choices import has_choice_rubric
+    _,located=work
     summary=[]
-    for side,(image,found) in located.items():
+    for side,(_,found) in located.items():
         qs=[q for q in questions if q['page']==side]
-        if not qs:continue
         counts=Counter(map(_key,qs))
-        pending={}
-        agree=0
+        page=pages[side-1] if side<=len(pages) else {}
+        changed=kept=0
         for q in qs:
+            if _protected(q) and not (refresh_auto and q.get('layout_confirmed')
+                    and not _protected(dict(q,layout_confirmed=False))):
+                kept+=1
+                continue
             k=_key(q)
-            if not k or counts[k]!=1 or _protected(q):continue
-            b=found.get(k)
-            if not b and sum(cnt for key,cnt in counts.items() if key and key[1]==k[1])==1:
-                b=found.get((0,k[1]))
-            if not b:continue
-            old=q.get('write_box')
-            if reliable_question(q) and valid_box(old) and overlap(b,old,iou=True)>=.45:
-                agree+=1
+            if not k or counts[k]!=1:continue
+            raw=found.get(k)
+            if not raw and sum(cnt for key,cnt in counts.items() if key and key[1]==k[1])==1:
+                raw=found.get((0,k[1]))
+            if not valid_box(raw):
+                if q.get('layout_source')!='qwen4_direct':
+                    q['auto_layout_note']='Max 未返回匹配位置，请核对原框'
                 continue
-            if any(peer is not q and reliable_question(peer) and valid_box(peer.get('write_box')) and
-                   overlap(b,peer['write_box'])>.35 for peer in qs):continue
-            if any(other!=k and overlap(b,box)>.4 for other,box in found.items()):continue
-            pending[len(pending)+1]=(q,k,b)
-        approved=set()
-        if pending:
-            view=image.copy()
-            h,w=view.shape[:2]
-            spec=[]
-            for i,(q,k,b) in pending.items():
-                x,y,u,v=[round(z*d) for z,d in zip(b,(w,h,w,h))]
-                cv2.rectangle(view,(x,y),(u,v),(0,155,0),2)
-                cv2.putText(view,str(i),(max(0,x-39),max(16,y+15)),cv2.FONT_HERSHEY_SIMPLEX,.58,(215,0,0),2)
-                spec.append([i,*k])
-            progress(f'Flash 核对第 {side} 面 {len(spec)} 个候选框')
-            try:
-                ans=_call(client,'qwen3.8-flash',AUDIT+'[框编号,大题,小题] '+json.dumps(spec),view,
-                          f'题框审核 第{side}面',record)
-                values=ans.get('approved',ans.get('questions',[]))
-                if isinstance(values,list):
-                    approved={i for i in values if type(i)==int and i in pending}
-            except SpendingStop:raise
-            except Exception:pass
-        changed=conflicts=0
-        for i,(q,k,b) in pending.items():
-            if i not in approved:continue
-            if reliable_question(q):
-                q['vision_candidate']=b
-                q['auto_layout_note']='模型与本地位置不同，请核对题框'
-                conflicts+=1
-                continue
-            # A model-only box is a proposal; require a teacher to approve it.
-            y=(b[1]+b[3])/2
-            q.update(write_box=b,bbox=b[:],anchor=[(b[0]+b[2])/2,y],ink_row_y=y,
-                     layout_source='qwen4_proposal',layout_confirmed=False,
-                     auto_layout_note='Qwen4 定位、Flash 复核，请确认题框')
-            for field in ('read_region','choice_slot_box'):q.pop(field,None)
-            if not valid_box(q.get('number_bbox')) and image is not None:
-                from core.row_geometry import label_number, measure_number_bbox
-                gray=cv2.cvtColor(image,cv2.COLOR_RGB2GRAY)
-                bracket=b[0]<.22 and (b[2]-b[0])<.095
-                nb=measure_number_bbox(gray,label_number(q),q.get('prompt_bbox') or b,b,bracket=bracket)
-                if valid_box(nb):q['number_bbox']=nb
+            b=raw[:]
+            if page.get('reference_kind')==STUDENT_REFERENCE:
+                b=physical_box(b,page['source_pdf_registration'])
+                if not valid_box(b):continue
+            for field in ('read_region','choice_slot_box','number_bbox','vision_candidate','slot_box'):
+                q.pop(field,None)
+            cy=(b[1]+b[3])/2
+            q.update(write_box=b,bbox=b[:],anchor=[(b[0]+b[2])/2,cy],ink_row_y=cy,
+                     layout_source='qwen4_direct',layout_confirmed=False)
+            if has_choice_rubric(q):q['choice_slot_box']=b[:]
+            q.pop('auto_layout_note',None)
             changed+=1
-        summary.append(f'第{side}面 本地与模型一致 {agree}，候选 {changed}，位置分歧 {conflicts}' if found
-                       else f'第{side}面 未取得有效模型框，沿用本地检查')
+        missing=len(qs)-changed-kept
+        summary.append(f'第{side}面 Max 原框 {changed}，保留 {kept}，未匹配 {missing}')
     return '；'.join(summary)
+
+
+def primary_layout(qs,pages,work,progress,teacher=False,samples=None):
+    from core.auto_layout import auto_layout
+    from core.teacher_layout import prepare_page
+    import copy
+    out=copy.deepcopy(qs)
+    summary=reconcile(out,work,None,progress,pages) if work else ''
+    if not work or any(not _protected(q) and q.get('layout_source')!='qwen4_direct' for q in out):
+        # Only incomplete results need the offline detector. Restore Max and protected fields.
+        fallback,report=auto_layout(copy.deepcopy(qs),pages,progress,teacher_answer_source=teacher,
+                                    teacher_samples=samples or {})
+        if not work:return fallback,report,summary
+        fixed={(q['page'],q['id']):q for q in out if _protected(q) or q.get('layout_source')=='qwen4_direct'}
+        local={(q['page'],q['id']):q for q in fallback}
+        out=[fixed.get((q['page'],q['id']),local.get((q['page'],q['id']),q)) for q in out]
+    elif teacher:
+        for side,page in enumerate(pages,1):
+            prepare_page(page,(samples or {}).get(side,()))
+    report=[]
+    for side in range(1,len(pages)+1):
+        items=[q for q in out if q['page']==side]
+        report.append(dict(page=side,total=len(items),local=sum(reliable_question(q) for q in items),
+                           max_direct=sum(q.get('layout_source')=='qwen4_direct' for q in items)))
+    return out,report,summary

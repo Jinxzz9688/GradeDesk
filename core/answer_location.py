@@ -4,7 +4,7 @@ from math import isfinite
 from core.marks import valid_box
 from core.regions import limit_horizontal,read_box
 
-TRUSTED_LAYOUT={'native_pdf_v084','ocr_lines_v085','local_structure_v086',
+TRUSTED_LAYOUT={'qwen4_direct','native_pdf_v084','ocr_lines_v085','local_structure_v086',
                 'table_cell_v090','manual','ocr_print_anchor_v095','ocr_parentheses_v096','teacher_ink_v119'}
 
 
@@ -28,7 +28,7 @@ def union_box(a,b):
     return [min(a[0],b[0]),min(a[1],b[1]),max(a[2],b[2]),max(a[3],b[3])]
 
 
-def reading_window(q,evidence,peers=()):
+def reading_window(q,evidence,peers=(),*,search=False):
     """Read through the full owned ink, even if it extends past the template."""
     short=q.get('choice_slot_box')
     if valid_box(short):
@@ -38,6 +38,12 @@ def reading_window(q,evidence,peers=()):
     core=q['write_box']
     base=union_box(base,core)
     base[0]=min(base[0],max(0,core[0]-.085))
+    if search and reliable_question(q) and not q.get('answer_slot'):
+        # The search envelope is wider than the crop; only difference pixels
+        # assigned to this row will be used to grow a student's read window.
+        span=min(.18,max(.12,1.2*(core[2]-core[0])))
+        base[0]=min(base[0],max(0,core[0]-span))
+        base[2]=max(base[2],min(1,core[2]+span))
     ink=evidence.get('ink_bbox')
     if (evidence.get('ink_state')=='ink' or evidence.get('ink_review_reason')=='minor_overlap') and valid_box(ink):
         wide=[max(0,ink[0]-.007),max(0,ink[1]-.005),

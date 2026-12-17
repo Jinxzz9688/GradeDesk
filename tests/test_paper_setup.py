@@ -75,3 +75,27 @@ class TestPaper(unittest.TestCase):
   ws.recv.return_value='@|@请等待汉王扫描仪完成上次扫描!'
   with self.assertRaisesRegex(ValueError,'上次扫描'):_device(ws)
   self.assertEqual(ws.send.call_count,1)
+
+class SharedCalibration(unittest.TestCase):
+ def test_shared_and_override(self):
+  from core.print_calibration import saved_calibration
+  with tempfile.TemporaryDirectory() as folder,patch('core.paper_setup.default_print_dir',return_value=Path(folder)):
+   s=dict(printer_name='p',scanner_profile='s')
+   paper=[195,270]
+   a=[1,1,1,2,.008,.0002]
+   profile(s,1,paper,a)
+   self.assertEqual(saved_calibration(s,2,paper),a)
+   for other in (dict(s,printer_name='p2'),dict(s,scanner_profile='other')):
+    self.assertIsNone(saved_calibration(other,2,paper))
+   self.assertIsNone(saved_calibration(s,2,[210,297]))
+   b=[0,0,0,0]
+   profile(s,2,paper,b)
+   self.assertEqual(saved_calibration(s,2,paper),b)
+   profile(s,2,paper,None)
+   self.assertEqual(saved_calibration(s,2,paper),a)
+   profile(s,1,paper,None)
+   profile(s,2,paper,b)
+   self.assertEqual(saved_calibration(s,1,paper),b)
+   s['print_geometry']={'1':dict(paper=paper,printer='p',shifts=a[:4])}
+   self.assertEqual(saved_calibration(s,1,paper),a[:4])
+   self.assertEqual(saved_calibration(s,2,paper),b)

@@ -37,8 +37,11 @@ def mode_cards(parent,app):
         cards.append((mode,card,radio,description))
     def refresh(*_):
         for mode,card,radio,label in cards:
+            official=app.mode_connection.get()==OFFICIAL
+            label.configure(text=('初批后复批疑点' if mode=='fast' else '快速批改后，再用审核模型处理疑点') if official else MODE_HELP[mode])
             style='SelectedMode' if mode==app.grading_mode.get() and not app.legacy_grade.get() else 'Mode'
             card.configure(style=style+'.TFrame');radio.configure(style=style+'.TRadiobutton');label.configure(style=style+'.TLabel')
+    app.mode_connection.trace_add('write',refresh)
     app.grading_mode.trace_add('write',refresh)
     app.legacy_grade.trace_add('write',refresh)
     refresh()

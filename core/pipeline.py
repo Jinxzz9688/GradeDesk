@@ -120,6 +120,17 @@ def review_read_floor(run):
     return bounds
 
 
+def full_word_window(q,peers,owned):
+    # A narrow local component can end halfway through a word. Include the
+    # approved line and room for the last letters before testing the edge.
+    from core.regions import limit_horizontal
+    from core.answer_location import union_box
+    slot=q['write_box']
+    base=union_box(slot,owned)
+    window=focused_window(q,padded(base,.065,.005),peers,{})
+    return limit_horizontal(q,peers,slot,union_box(window,base))
+
+
 def extend_review_crop(box,q,floor,other=None):
     from core.answer_location import union_box
     boxes=[b for b in (box,q.get('write_box'),floor,other) if valid_box(b)]
@@ -240,7 +251,8 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
         projected=template.get('reference_kind')==STUDENT_REFERENCE
         frame=(paper_frames or {}).get(page_no) if not physical else None
         frame_warning=None
-        if needs_paper_frame(template,paper) and frame is None:
+        from core.print_geometry import verified_scan_trim
+        if needs_paper_frame(template,paper) and frame is None and not verified_scan_trim(template,reg,paper):
             frame_warning='电子模板与打印纸尺寸不同；当前结果按电子模板审核，需要同尺寸实物空白模板才能确认套印。'
         review_pages[str(page_no)]=aligned
         if frame is not None:
@@ -297,16 +309,20 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
         parallel=bool(config.get('_parallel_grade_groups') and aligned is not None)
         # A compact objective response can fit more options per network request.
         choice_only=guided and physical and regular and all(has_choice_rubric(q) for q in regular)
+        from core.grading_modes import group_route
         page_groups=[]
         for items,strict,size in ((regular,False,10 if choice_only and not review_modes else group_size),
                                   (literal,True,group_size)):
             sections={}
             for q in items:
-                sections.setdefault(q.get('group') if parallel else None,[]).append(q)
+                model=group_route(config,strict,q) if config.get('_adaptive_stage') else None
+                sections.setdefault((q.get('group') if parallel else None,model),[]).append(q)
             for section in sections.values():
                 page_groups.extend((section[i:i+size],strict) for i in range(0,len(section),size))
 
         def grade_group(group,strict,start,config):
+            if config.get('_adaptive_stage'):
+                config=dict(config,model=group_route(config,strict,group[0]))
             group_results=[]
             windows={q['id']:spelling_window(q,ink.get(q['id'],{})) for q in group} if strict else {}
             crop_mode=aligned is not None and (strict or all(valid_box(q.get('write_box')) for q in group))
@@ -367,6 +383,22 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     if ink_only:
                         b=padded(owned,.006,.005)
                         ink_only_ids.add(key)
+                    if (strict and q.get('layout_source')=='qwen4_direct' and valid_box(owned)
+                            and e.get('ink_state')=='ink' and key not in competing
+                            and key not in rewrite_ids and mode not in ('rewrite','arbiter')
+                            and not neighbor_owns(owned,q,peers,ink)):
+                        wide=full_word_window(q,peers,owned)
+                        # Pixel ownership can omit entire word endings. Read the
+                        # original line within neighboring row midpoints instead.
+                        b=wide
+                        ink_only=False
+                        ink_only_ids.discard(key)
+                    if (valid_box(owned) and e.get('ink_state')=='ink'
+                            and not q.get('answer_slot') and not has_choice_rubric(q)
+                            and not neighbor_owns(owned,q,peers,ink)):
+                        from core.regions import limit_horizontal
+                        from core.answer_location import union_box
+                        b=limit_horizontal(q,peers,q['write_box'],union_box(b,padded(owned,.009,.003)))
                     extended_ink=False
                     if guided and strict and review_modes is None:
                         grown,edge=crop_with_guard(a,ref,q,peers,ink,b,edge_ink=True)
@@ -387,6 +419,9 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     x1=min(w,max(x0+1,math.ceil(b[2]*w) if review_modes is not None else int(b[2]*w+pad)))
                     y1=min(h,max(y0+1,math.ceil(b[3]*h) if review_modes is not None else int(b[3]*h+pad)))
                     rects[q['id']]=[x0/w,y0/h,x1/w,y1/h];wb=q['write_box']
+                    if key in crop_risks and not ink_only:
+                        from core.evidence17 import clear_edges
+                        if clear_edges(a,ref,rects[key],e):crop_risks.discard(key)
                     desc=descs[len(images)]
                     def in_crop(box):
                         return [(box[0]*w-x0)/(x1-x0),(box[1]*h-y0)/(y1-y0),
@@ -412,6 +447,12 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     if (strict or mode=='glyph') and pixels.shape[0]<80:
                         factor=min(3,80/pixels.shape[0])
                         pixels=cv2.resize(pixels,None,fx=factor,fy=factor,interpolation=cv2.INTER_CUBIC)
+                    if (review_modes is not None and strict and key in dense and not cropped_ink
+                            and mode!='arbiter' and e.get('ink_state')=='ink' and valid_box(owned)
+                            and not neighbor_owns(owned,q,peers,ink)):
+                        # Keep the complete image, with the student-specific target in crop coordinates.
+                        hint=[max(0,min(1,z)) for z in in_crop(owned)]
+                        if valid_box(hint):desc['target_box_in_crop']=hint
                     if mode=='arbiter':
                         pixels,target=arbitration_target(pixels,rects[key],wb)
                         if target:desc['target_box_in_crop']=target
@@ -451,7 +492,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                        'answer_bbox 框实际转录的字，相对该小图归一化；空白填 null。'
                        '可能写出不存在的词，照抄字母即可。')
                 if dense.intersection(readable):
-                    coord+=' 密集填空必须为每个转录的词框住本图实际笔迹。禁止沿用其他图的答案或坐标。'
+                    coord+=' 密集填空的target_box_in_crop是本题手写提示区，读完整词尾及相邻改写，忽略上下行。每个answer_bbox只相对当前一张小图归一化到0至1，不得累计多图坐标。禁止沿用其他图的答案或坐标。'
                 if ink_only_ids:
                     coord+=' 标记为本题手写图的小图由程序按笔迹归属去掉了印刷字与邻题笔迹。'
             elif physical:
@@ -474,6 +515,8 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
             read_prompt=READ_LITERAL if strict else (engine.INK_READ_PROMPT if physical else engine.READ_PROMPT)
             if not strict and any(has_choice_rubric(q) for q in group):
                 read_prompt+=' 单字母选择题只辨认最终字母，大小写、非标准笔形不算不确定。区分印刷括号与手写 C（写窄时可像左括号）；有手写但无法读清，不要判空。无法区分字母或有多个未划去的选项才标 uncertain；不要把印刷选项抄进去。'
+            if strict and review_modes:
+                read_prompt+=' 划改后请读完本行整个词组。横线末端、目标框右侧的同一行续写仍属于本题；不要在第一个完整单词处停止。排除邻行、相邻空格与印刷文字。'
             revision_rules=READ_REVISIONS+(CHOICE_REVISION_RULE if not strict else '')
             prompt=read_prompt+'\n最高优先级坐标规则：'+coord+slot_rule+'\n'+revision_rules+'\n只返回这些ID，每题恰好一次：'+json.dumps(descs,ensure_ascii=False)
             compact_group=(teacher_choices and config.get('_grading_mode')=='fast' and crop_mode and descs and not slot_rule
@@ -570,10 +613,14 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                 elif (q['id'] in dense and not kind and (t.get('transcription') or '').strip()
                         and not owns_transcription(candidate,q,peers,ink,a,ref)):
                     fallback=isolated_transcription_anchor(q,rect,peers,ink,a,ref,ink_only=q['id'] in ink_only_ids) if candidate is None and review_modes is not None else None
+                    if fallback is None and review_modes is not None and not t.get('uncertain') and not t.get('is_blank'):
+                        from core.evidence17 import anchored_read
+                        fallback=anchored_read(q,rect,peers,ink,a,ref,candidate)
                     if fallback is not None:
-                        t['answer_bbox']=[(v-rect[i%2])/(rect[i%2+2]-rect[i%2]) for i,v in enumerate(fallback)]
+                        t["answer_bbox"]=[(v-rect[i%2])/(rect[i%2+2]-rect[i%2]) for i,v in enumerate(fallback)]
                         t['local_transcription_anchor']=True
                     else:
+                        t['rejected_read']=dict(text=t.get('transcription'),box=candidate)
                         t.update(transcription='',literal_chars=[],uncertain=True,is_blank=False,answer_bbox=None,local_transcription_rejected=True,
                                  note='转录没有本题笔迹位置支持，交给复读核对')
                 if kind=='in_place':
@@ -685,6 +732,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                 r={**t,**v,'id':q['id'],'label':q['label'],'page':page_no,'reviewed':False,'geometry_review':False}
                 if t['uncertain'] or (t.get('is_blank') is True and v['verdict'] in CHECK_VERDICTS):r['verdict']='needs_review'
                 bb=t.get('answer_bbox');r['source_answer_bbox']=copy.deepcopy(bb)
+                if t.get('rejected_read'):r['rejected_read']=t['rejected_read']
                 r['read_box']=copy.deepcopy(rects.get(q['id']))
                 if review_modes is not None:r['review_read_box']=r['read_box']
                 r['is_blank']=t.get('is_blank') is True and not (strict and r['verdict']=='needs_review')
@@ -810,6 +858,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                 if q['id'] in request_failures:
                     r.update(model_request_failed=True,verdict='needs_review',reason='模型请求没有完成，可继续处理此题')
                 place_mark(r,mark_q,paper)
+                if config.get("_adaptive_stage"):r["read_model"]=config["model"]
                 group_results.append(r)
             return group_results
 

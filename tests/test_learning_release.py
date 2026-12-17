@@ -65,7 +65,7 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual((profile['url'],profile['key']),(FLASH_URL,'one-key'))
                 validate_connection(profile,'官方连接')
             self.assertNotEqual(g['model'],r['model'])
-            self.assertEqual(scope,'issues')
+            self.assertEqual(scope,'risk' if mode=='precise' else 'issues')
 
     def test_pairing_skips_absence_keeps_manual_and_anonymous(self):
         roster=[{'id':k,'number':n,'name':k} for k,n in [('c','10'),('a','01'),('b','2'),('d','11'),('e','')]]

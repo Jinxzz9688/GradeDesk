@@ -340,6 +340,20 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
                                          avoid=exclude,margin=True,same_row=True)) or c.place_rate(label,box,rate_color,avoid=exclude):
                         total_inline+=1
                     else:left.setdefault(key,{})['rate']=rate
+            # Keep coloured text on the question even if the original ink occupies its slot.
+            for item in samples:
+                key=item['ordinal']
+                if key not in left:continue
+                target=slots[key] or anchor(c,item['question'],('number_bbox','prompt_bbox'))
+                if not target:continue
+                for kind,value in left.pop(key).items():
+                    size=9 if kind=='answer' else 7
+                    width=c.font.text_length(value,fontsize=size)
+                    x=max(4,min(target.x0 if kind=='answer' else target.x1+2,w-width-4))
+                    y=target.y1-1 if kind=='answer' else target.y0-2
+                    for n,line in enumerate(wrap(value,c.font,size,w-8)):
+                        c.text(max(4,min(x,w-c.font.text_length(line,fontsize=size)-4)),max(size,min(h-5,y+n*(size+1))),line,size,answer_color if kind=='answer' else rate_color)
+                    total_inline+=1
             overflow.extend((i,left[i['ordinal']]) for i in samples if i['ordinal'] in left)
             footer=f'第 {side}/{len(templates)} 页'
             if opts.rates and (stats.get('name','全部批次')!='全部批次' or (opts.summary and any(

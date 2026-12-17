@@ -79,7 +79,7 @@ def analyze_ink(reference,student,questions,registration=None,*,capture_ids=()):
         qid=q['id'];evidence[qid]={'ink_bbox':None,'ink_state':'unavailable'}
         if valid_box(q.get('write_box')):
             choice=q.get('choice_slot_box')
-            core=_rect(choice if valid_box(choice) else q['write_box'],w,h);read=_rect(reading_window(q,{},questions),w,h)
+            core=_rect(choice if valid_box(choice) else q['write_box'],w,h);read=_rect(reading_window(q,{},questions,search=True),w,h)
             # Always include the core when a legacy custom read region is smaller.
             read=(min(core[0],read[0]),min(core[1],read[1]),max(core[2],read[2]),max(core[3],read[3]))
             if q.get('answer_slot'):read=(core[0],read[1],core[2],read[3])
@@ -223,11 +223,24 @@ def analyze_ink(reference,student,questions,registration=None,*,capture_ids=()):
                     min(c[3],m[3])-max(c[1],m[1])>=max(2,min(c[3]-c[1],m[3]-m[1])*.22) and
                     max(0,m[0]-c[2],c[0]-m[2])<=max(8,1.25*height)
                     for m in main))
-            if main:components=[c for c in components if connected_to_answer(c)]
+            if main:
+                kept=[c for c in components if connected_to_answer(c)]
+                if qid in trusted and qid not in slots and not valid_box(byid[qid].get('choice_slot_box')):
+                    # Follow successive aligned letters, including a separated rewrite.
+                    pending=[c for c in components if c not in kept]
+                    while pending:
+                        added=[c for c in pending if c[3]-c[1]<=height*1.8 and any(
+                            min(c[3],m[3])-max(c[1],m[1])>=max(2,.3*min(c[3]-c[1],m[3]-m[1]))
+                            and max(0,m[0]-c[2],c[0]-m[2])<=1.6*height for m in kept)]
+                        if not added:break
+                        kept.extend(added)
+                        pending=[c for c in pending if c not in added]
+                components=kept
             assigned[qid]=components
         if components:
             box=[min(b[0] for b in components)/w,min(b[1] for b in components)/h,
                  max(b[2] for b in components)/w,max(b[3] for b in components)/h]
+            if not any(c[5] for c in components):evidence[qid]['ink_recovered']=True
             total=sum(b[4] for b in components)
             density=total/max(1,(u-x)*(v-y))
             core_fraction=sum(b[5] for b in components)/total

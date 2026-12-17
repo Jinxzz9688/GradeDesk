@@ -14,7 +14,7 @@ def retry_ids(run, questions, mapping):
     actual={r['id']:r for r in run['results']}
     return (expected-actual.keys())|{k for k,r in actual.items() if k in expected and not hand_checked(r)
             and (review_issue(r) or r.get('model_request_failed') or r.get('auto_review')=='incomplete'
-                 or run.get('dual_review',{}).get('items',{}).get(k,{}).get('state')=='missing')}
+                 or (not (r.get('card_judge') or {}).get('accepted') and run.get('dual_review',{}).get('items',{}).get(k,{}).get('state')=='missing'))}
 
 
 def select_work(project, batch_id, questions, mode, *, selected=None, full=False):
@@ -26,6 +26,7 @@ def select_work(project, batch_id, questions, mode, *, selected=None, full=False
     for index,sub in enumerate(project['submissions']):
         if sub.get('batch_id')!=batch_id or sub.get('excluded') or (selected is not None and index!=selected):
             continue
+        if sub.get('teacher_scored'):continue
         old=latest.get(index)
         if old is None:
             yield index,None,None
@@ -117,7 +118,8 @@ def replay_spelling(run,questions,targets,paper):
         q=byid[key]
         spec=spelling_spec(q)
         saved=firsts.get(key)
-        if not spec or not saved:continue
+        if not saved:continue
+        if not spec:continue
 
         def with_partial(read):
             isolated=(valid_box(read.get('answer_bbox') or read.get('ink_bbox')) and
@@ -141,9 +143,39 @@ def replay_spelling(run,questions,targets,paper):
             arbiter=(run.get('precision_review',{}).get('model') or {}).get('model')
             result,state=reconcile_tie(result,first,second,with_partial(third),q,
                                       arbiter_model=arbiter,initial_model=run.get('model'))
+        if result.get('spacing_confirmed'):place_mark(result,q,paper)
         if state in ('resolved','agreed') and not review_issue(result):
             run['results'][index]=result
             resolved.add(key)
     if resolved and 'auto_review_summary' in run:
         run['auto_review_summary']['remaining']=sum(bool(review_issue(r)) for r in run['results'])
     return resolved
+
+
+def replay_scores(run,questions,targets,paper):
+    from core.dual_review import _merge
+    from core.marks import valid_box
+    if run.get('coordinate_space')!='template':return set()
+    byid={q['id']:q for q in questions}
+    items=run.get('dual_review',{}).get('items',{})
+    done=set()
+    for row in run['results']:
+        key=row['id']
+        entry=items.get(key,{})
+        if (key not in targets or key not in byid or hand_checked(row) or not review_issue(row)
+            or any(row.get(k) for k in ('manual_mark','tf_status','glyph_expert','revision_expert','other_choice_box'))
+            or key in run.get('precision_review',{}).get('items',{}) or entry.get('recovery')
+            or not entry.get('first') or not entry.get('second')):continue
+        result,state=_merge(entry['first'],entry['second'],byid[key])
+        if not (result.get('score_basis') or result.get('spacing_confirmed')):continue
+        place_mark(result,byid[key],paper)
+        if review_issue(result) or not valid_box(result.get('mark_box')):continue
+        for k in ('revision_state','revision','model_request_failed','rejected_read','final_answer_bbox',
+                  'source_answer_bbox','answer_bbox','ink_bbox','position_pending','geometry_review','mapping_note','uncertain','note'):
+            row.pop(k,None)
+        row.update(result,reviewed=True)
+        entry['state']=state
+        done.add(key)
+    if done and 'auto_review_summary' in run:
+        run['auto_review_summary']['remaining']=sum(review_issue(r) for r in run['results'])
+    return done

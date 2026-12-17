@@ -16,23 +16,49 @@ def _compact_jpeg(page):
     return buf.getvalue()
 
 
-def export(project,bid,paper,path,*,marks=None,progress=None):
-    runs=latest_runs(project,bid)
+def sheets(project,bid,numbers='',current=None):
+    from core.paper_setup import select_sheets
+    batch=[(i,s) for i,s in enumerate(project['submissions']) if s.get('batch_id')==bid]
+    plan=[dict(sheet_no=n,index=i,sub=sub) for n,(i,sub) in enumerate(batch,1)
+          if not sub.get('excluded') and (current is None or current['submission']==i)]
+    if not plan:raise ValueError('没有可导出的作业，请检查批次和排除状态')
+    return select_sheets(plan,numbers)
+
+
+def export(project,bid,paper,path,*,marks=None,progress=None,annotated=True,numbers='',current=None):
+    from core.image_store import pdf_image_bytes
+    items=sheets(project,bid,numbers,current)
+    runs={}
+    if annotated:
+        if current is not None:
+            if current.get('revision')!=project.get('revision'):
+                raise ValueError('答案已变更，请先重新批改')
+            runs={current['submission']:current}
+        else:runs=latest_runs(project,bid)
     path=Path(path)
-    items=[(i,sub) for i,sub in enumerate(project['submissions'])
-           if not sub.get('excluded') and sub.get('batch_id')==bid]
     total=len(items)
+    label='带批注' if annotated else '原卷'
     with fitz.open() as doc:
-        for order,(index,sub) in enumerate(items,1):
-            if progress:progress(f'正在导出带原卷批改 PDF（{order}/{total} 份）')
+        for order,item in enumerate(items,1):
+            index,sub=item['index'],item['sub']
+            name=f"第 {item['sheet_no']:03d} 份"
+            if progress:progress(f'正在导出{label} PDF（{order}/{total} 份）')
             run=runs.get(index,{})
-            if run.get('coordinate_space')!='template':
-                raise ValueError(sub['name']+' 请先完成批改')
-            for side in sub['mapping']:
+            if annotated and run.get('coordinate_space')!='template':
+                raise ValueError(name+'尚未完成批改。也可以选择不带批注的原卷。')
+            mapping=sub.get('mapping') or []
+            if not mapping or (not annotated and len(mapping)!=len(sub.get('pages',[]))):
+                raise ValueError(name+'缺少原卷或页序信息，请检查导入与配对')
+            for idx,side in enumerate(mapping):
+                if not annotated:
+                    raw=pdf_image_bytes(sub['pages'][idx])
+                    page=doc.new_page(width=paper[0]*72/25.4,height=paper[1]*72/25.4)
+                    page.insert_image(page.rect,stream=raw,keep_proportion=True)
+                    continue
                 page=run.get('review_pages',{}).get(str(side))
                 rows=[r for r in run['results'] if r['page']==side]
                 if not page or not rows or any(output_issue(r) for r in rows):
-                    raise ValueError(f"{sub['name']} 第 {side} 面需要核对或补齐对齐图")
+                    raise ValueError(f"{name}第 {side} 面需要核对或补齐对齐图，也可先导出不带批注的原卷")
                 draw_overlay_pages(doc,copy.deepcopy(rows),[side],*paper,backgrounds=[_compact_jpeg(page)],marks=marks)
         if not len(doc):raise ValueError('没有可导出的作业')
         with tempfile.NamedTemporaryFile(dir=path.parent,delete=False,suffix='.pdf') as f:

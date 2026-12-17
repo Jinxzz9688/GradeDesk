@@ -74,6 +74,13 @@ class LocalPreferences:
         from core.project_store import write_json_atomic
         write_json_atomic(self.path,{**_read_dict(self.path),**changes})
 
+    def grade_routes(self):
+        value=_read_dict(self.path).get('grade_routes',{})
+        return value if isinstance(value,dict) else {}
+
+    def save_grade_routes(self,routes):
+        self._update(grade_routes=routes)
+
     def save_devices(self,settings):
         stored=_complete_devices(_read_dict(self.path).get('devices'))
         devices={**self.devices,**stored,**_complete_devices(settings)}

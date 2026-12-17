@@ -3,8 +3,8 @@ from core.marks import valid_box
 
 MODE_LABELS={'fast':'快速批改','precise':'精确批改'}
 MODE_HELP={
-    'fast':'百炼官方的普通选择题用 Flash 初读。T/F 判断题优先用 Plus 或已配置的高精度模型，疑点再独立复读。',
-    'precise':'T/F 判断题优先用高精度模型。普通题仍用仲裁模型核对可解决的分歧。',
+    'fast':'初判 → 疑点复读。判断题独立选用强模型。',
+    'precise':'初判 → 全面复读 → 疑难仲裁。耗时和费用较高。',
 }
 FLASH_URL='https://dashscope.aliyuncs.com/compatible-mode/v1'
 RELAY_URL='https://api.lingsuan.si/v1'
@@ -21,7 +21,37 @@ def with_official_fallback(reviewer,qwen_key,*,model='qwen3.7-plus'):
     return {**reviewer,'timeout_seconds':min(22,limit),'_review_fallback':backup}
 
 
-def connections(base,qwen_key,relay_url,relay_key,mode,*,official=False):
+# Choices are ordered by stage. Credentials and provider URLs never come from the UI labels.
+QWEN_MODELS=('qwen3.8-flash','qwen3.7-flash','qwen3.7-plus','qwen3.8-max','qwen4-max')
+DEFAULT_ROUTES={'fast':('qwen3.8-flash','qwen3.7-plus'),
+                'precise':('qwen3.8-flash','qwen3.7-plus','qwen3.8-max')}
+
+AUTO_ROUTE='自动按题型分流（推荐）'
+
+CARD_ROUTES={'快速后终审 · '+m:m for m in QWEN_MODELS[2:]}
+def route_choices(mode):
+    return [AUTO_ROUTE,*(CARD_ROUTES if mode=='precise' else ()),*route_options(mode)]
+
+def group_route(config,strict,q):
+    """Return a stage-local model without copying the shared request runtime."""
+    if not config.get('_adaptive_stage'):
+        return config['model']
+    from core.choices import has_choice_rubric
+    stage=config['_adaptive_stage']
+    if not strict and not has_choice_rubric(q):
+        return 'qwen3.7-plus' if stage=='first' else 'qwen3.8-max'
+    if stage=='review':
+        return 'qwen3.7-plus'
+    return config['model']
+
+def route_options(mode):
+    from itertools import permutations
+    default=DEFAULT_ROUTES[mode]
+    def label(route):
+        return ' → '.join(m.removeprefix('qwen').replace('-',' ').title() for m in route)
+    return {label(route):route for route in (default,*permutations(QWEN_MODELS,len(default)))}
+
+def connections(base,qwen_key,relay_url,relay_key,mode,*,official=False,selection=None,external=False):
     from core.dual_review import validate_connection
     from core.spending import init_request_runtime
 
@@ -37,22 +67,46 @@ def connections(base,qwen_key,relay_url,relay_key,mode,*,official=False):
     else:
         reviewer={'provider':'OpenAI GPT（可编辑模型ID）','url':relay_url,'key':relay_key,
                   'model':'gpt-6-luna','stream':False,'timeout_seconds':min(75,base['timeout_seconds'])}
-    validate_connection(grader,'千问百炼');validate_connection(reviewer,'百炼复核' if official else 'Luna / Terra')
+    if official:
+        judge=CARD_ROUTES.get(selection) if mode=='precise' else None
+        if judge:selection=AUTO_ROUTE
+        options=route_options(mode)
+        if selection and selection!=AUTO_ROUTE and selection not in options:raise ValueError('请重新选择千问模型组合')
+        route=options.get(selection,DEFAULT_ROUTES[mode])
+        grader.update(model=route[0],provider='Qwen（百炼官方）')
+        reviewer.update(model=route[1])
+        if not selection or selection==AUTO_ROUTE:
+            grader.update(_adaptive_stage='first',tf_primary_model='qwen3.8-max',
+                          tf_secondary_model='qwen3.7-plus')
+            reviewer.update(_adaptive_stage='review',model='qwen3.7-plus')
+        if mode=='fast' and all('flash' in m for m in route):
+            grader['tf_primary_model']='qwen3.8-max'
+        if 'max' in route[0]:grader['timeout_seconds']=min(100,base['timeout_seconds'])
+    if not external:
+        validate_connection(grader,'千问百炼')
+        validate_connection(reviewer,'百炼复核' if official else 'Luna / Terra')
     from core.api_pool import concurrency, parse_keys
     key_count=len({(profile['url'].rstrip('/'),key) for profile in (grader,reviewer) for key in parse_keys(profile['key'])})
     grader.update(_pool_key_count=key_count,grading_max_workers=concurrency(key_count,base.get('parallel_limit',0)))
     if mode=='precise':
-        breaker={**reviewer,'model':'qwen3.8-max' if official else 'gpt-6.1-terra'}
+        breaker={**reviewer,'model':route[2] if official else 'gpt-6.1-terra'}
+        breaker.pop('_adaptive_stage',None)
+        if official and grader.get('_adaptive_stage'):
+            grader['_card_judge']=True
+            breaker['model']=judge or 'qwen3.8-max'
         grader['_tie_breaker']=breaker if official else with_official_fallback(breaker,qwen_key,model='qwen3.8-max')
     if not official:reviewer=with_official_fallback(reviewer,qwen_key)
-    return init_request_runtime(grader),reviewer,'issues'
+    scope='issues'
+    if mode=='precise':
+        scope='risk' if grader.get('_adaptive_stage') else 'all'
+    return init_request_runtime(grader),reviewer,scope
 
 
 def choice_profile(grader,reviewer,questions):
     from core.choices import has_choice_rubric
     if (grader.get('_grading_mode') and reviewer and reviewer.get('url')==FLASH_URL
         and grader.get('url')==FLASH_URL and questions and all(has_choice_rubric(q) for q in questions)):
-        return {**grader,'model':'qwen3.7-flash','provider':'Qwen3.7 Flash（百炼）','_parallel_choice_pages':True}
+        return {**grader,'_parallel_choice_pages':True}
     return grader
 
 

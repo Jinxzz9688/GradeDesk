@@ -65,7 +65,7 @@ class RecentProjectTests(unittest.TestCase):
             target=root/'作业 3.gradedesk.json'
             remember_project(index,root/'.'/target.name)
             items=read_recent_projects(index)
-            self.assertEqual([r['name'] for r in items],['作业 3','作业 6','作业 5','作业 4','作业 2'])
+            self.assertEqual([r['name'] for r in items],['作业 3','作业 6','作业 5','作业 4','作业 2','作业 1','作业 0'])
             self.assertTrue(items[0]['saved_at'])
             self.assertEqual(items[0]['path'],str(target.resolve()))
 

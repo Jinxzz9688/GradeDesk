@@ -157,17 +157,17 @@ class ReportTests(unittest.TestCase):
             self.assertGreater(second['origin'][1],page.rect.height*437/760)
             for s in long:self.assertLess(s['bbox'][2],page.rect.width*.49)
 
-    def test_dense_template_keeps_ink_and_moves_overflow_to_appendix(self):
+    def test_dense_template_keeps_answers_on_original_page(self):
         template=encode(np.zeros((760,550,3),np.uint8))
         opts=ReportOptions(corner='right')
         data,detail=report_pdf([template],self.stats,(195,270),opts)
-        self.assertGreaterEqual(detail['appendix'],2)
+        self.assertEqual(detail['appendix'],0)
         with fitz.open(stream=data,filetype='pdf') as doc:
             self.assertIn('全卷汇总',doc[0].get_text())
-            self.assertNotIn('Orange',doc[0].get_text())
+            self.assertEqual(len(doc),1)
             self.assertTrue(doc[0].get_images())
-            self.assertIn('Orange',doc[1].get_text())
-            self.assertIn('66.7%',doc[1].get_text())
+            self.assertIn('Orange',doc[0].get_text())
+            self.assertIn('66.7%',doc[0].get_text())
         with self.assertRaisesRegex(ValueError,'教师填答卷'):
             base_image({**self.template,'report_teacher_sheet':True})
         with self.assertRaisesRegex(ValueError,'至少'):

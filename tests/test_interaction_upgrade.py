@@ -46,6 +46,9 @@ class PrivacyAndPrintTests(unittest.TestCase):
                write_box=[.2,.3,.5,.4],bbox=[.2,.3,.5,.4])
         project=new_project()
         project.update(submissions=[dict(batch_id='b',mapping=[1])],layout_engine_version=86)
+        from core.layout_approval import approve
+        project['questions']=[q]
+        approve(project)
         for path in (None,'saved.gradedesk.json'):
             pane=SimpleNamespace(project=project,path=path,checkpoint=Mock(),save=Mock(),
                                  grade_connections=lambda:({'_grading_mode':'fast'},None,'issues'),

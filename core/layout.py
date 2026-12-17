@@ -117,6 +117,8 @@ def place_mark(r,q,paper):
         if candidate:r['candidate_source']='printed_anchor'
     printed_number=next((box for box in (r.get('print_number_bbox'),q.get('number_bbox'),
                          r.get('template_number_bbox')) if valid_box(box)),None)
+    if r.get('is_blank') and not valid_box(printed_number) and valid_box(q.get('write_box')):
+        printed_number=q['write_box']
     if r.get('answer_slot') and r.get('is_blank') and valid_box(slot):
         r['position_pending']=not valid_box(slot)
         if valid_box(slot):

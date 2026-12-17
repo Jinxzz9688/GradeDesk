@@ -407,9 +407,9 @@ class ConsensusReviewFixTests(unittest.TestCase):
         work = ({'model': 'qwen3.8-flash'}, {1: (img, {(1, 1): [0.12, 0.20, 0.18, 0.24]})})
         with patch('core.vision_layout._call', return_value={'approved': [1]}) as mock_call:
             summary = reconcile(qs, work, lambda r: None, lambda s: None)
-        mock_call.assert_called_once()
-        self.assertEqual(qs[0]['layout_source'], 'qwen4_proposal')
-        self.assertIn('候选 1', summary)
+        mock_call.assert_not_called()
+        self.assertEqual(qs[0]['layout_source'], 'qwen4_direct')
+        self.assertIn('原框 1', summary)
 
     def test_continuous_numbering_roster_fuzzy_fast_review_position_and_parallel_lock(self):
         from core.worksheet_rows import locate_rows

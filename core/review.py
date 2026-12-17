@@ -9,10 +9,12 @@ from core.marks import *
 from core.geometry import check_box
 from core.image_store import cached_rgb
 from core.layout import place_mark, review_issue, output_issue, approve_clear, choice_mark_box
-from core.batching import reanchor, offset_for, latest_runs
+from core.batching import reanchor, offset_for, latest_runs, corner_marks
 from core.view_zoom import bind_navigation, bounded_zoom, page_raster_size, resize_centered, viewport
 from core.reposition import rebuild_printed_layout,relocate_pending,repair_run_preview
 
+
+from core.marks import symbol_box
 
 def display_marks(pane):
     return mark_options(getattr(getattr(pane,'app',None),'mark_options',None))
@@ -41,6 +43,15 @@ def review_snapshot(pane,row):
 
 
 def commit_review_edit(pane,run,row,before,*,rollback=False):
+    if before and row.get('teacher_verdict'):
+        old=before[0]
+        fields=('verdict','transcription','is_blank')
+        if any(old.get(k)!=row.get(k) for k in fields):
+            import time
+            row.setdefault('correction_log',[]).append(dict(
+                time=time.strftime('%Y-%m-%d %H:%M:%S'),
+                before={k:old.get(k) for k in fields+('reason','crop_suspect','note')},
+                after={k:row.get(k) for k in fields}))
     if run is getattr(pane,'run',None) or run is None:
         saved=pane.save_edits(row)
     else:
@@ -51,6 +62,9 @@ def commit_review_edit(pane,run,row,before,*,rollback=False):
         else:
             pane.history.append((pane.app.project,run,row,before))
         pane.update_review_tools()
+    if saved and before and (before[0].get('review_sample') or review_issue(before[0])):
+        from core.review_journal import record
+        record(pane.app,run,[row],'teacher',before[0])
     return saved
 
 
@@ -99,6 +113,7 @@ class ReviewPane(ttk.Frame):
         self.undo_button.pack(side='left',padx=(0,4))
         from core.grading_ui import action_menu
         tools,menu=action_menu(actions,'更多工具',[
+            ('本项目改判统计…',self.correction_summary),
             ('调整题号与错题批注…',lambda:number_adjust.show(self)),
             ('批改符号…',app.mark_settings),
             ('抽查本批改写与 T/F…',self.spot_check),
@@ -106,7 +121,9 @@ class ReviewPane(ttk.Frame):
             ('重新定位本份（本地）',self.relocate),('重算全批位置（本地）',lambda:self.relocate(True)),
             ('设定整批偏移（mm）',app.batch_offset),('确认首份此面打印位置',app.confirm_alignment),
             ('纸张尺寸与补偿…',app.paper_settings),
-            ('导出单份预览 PDF',lambda:app.export_pdf(True)),('导出单份批注 PDF',lambda:app.export_pdf(False))])
+            ('导出本份 PDF · 原卷 + 批注',lambda:app.export_graded(self.run,True) if self.run else None),
+            ('导出本份 PDF · 原卷（不带批注）',lambda:app.export_graded(self.run,False) if self.run else None),
+            ('套印预览 PDF',lambda:app.export_pdf(True)),('仅批注 PDF（套印用）',lambda:app.export_pdf(False))])
         tools.pack(side='right')
         shift=tk.Menu(menu,tearoff=False);menu.add_cascade(label='微调整批当前面',menu=shift)
         for label,x,y in [('左移',-.002,0),('右移',.002,0),('上移',0,-.002),('下移',0,.002)]:
@@ -250,6 +267,9 @@ class ReviewPane(ttk.Frame):
             row.clear();row.update(after)
             return None
         self.history.pop()
+        if after.get('review_sample'):
+            from core.review_journal import record
+            record(self.app,run,[row],'undo',after)
         if show:
             self.focus_issue(run,row,scroll=run is not self.run or self.page_index!=self.sub()['mapping'].index(row['page']))
             self.adjusted_position=row if before[1] else None
@@ -274,6 +294,18 @@ class ReviewPane(ttk.Frame):
         n=len(trial_remaining(self.app.project,self.run))
         self.resume_btn.configure(text=f'继续批剩余 {n} 份' if n else '本批无未批作业',state='normal' if n else 'disabled')
         self.trial_panel.pack(before=self.review_body,fill='x')
+
+    def correction_summary(self):
+        from collections import Counter
+        counts=Counter()
+        for run in self.app.project.get('runs',[]):
+            for row in run.get('results',[]):
+                for change in row.get('correction_log',[]):
+                    pair=(change['before']['verdict'],change['after']['verdict'])
+                    names={'correct':'正确','partial':'半对','incorrect':'错误','needs_review':'待复核'}
+                    label=' → '.join(names.get(v,str(v)) for v in pair) if pair[0]!=pair[1] else '修正转录或空白状态'
+                    counts[label]+=1
+        messagebox.showinfo('本项目改判统计','\n'.join(f'{k}  {v} 次' for k,v in counts.most_common()) or '暂无教师改判记录。')
 
     def open_fast_review(self):
         if not self.allowed():return
@@ -318,6 +350,7 @@ class ReviewPane(ttk.Frame):
             row['verdict']=target_verdict
             ReviewPane._auto_place_fallback(self,row)
         self._apply_verdict(row,target_verdict,'' if is_blank else row.get('transcription',''),is_blank)
+        if hasattr(self.app,'project'):corner_marks(self.app.project,run,[row])
         return commit_review_edit(self,run,row,before,rollback=True)
 
     def confirm_card_position(self,run,row):
@@ -383,6 +416,7 @@ class ReviewPane(ttk.Frame):
             qs = {q['id']: q for q in self.app.project['questions']}
             if run['revision']==self.app.project['revision']:
                 repair_run_preview(run,qs.values(),self.app.paper_size())
+                corner_marks(self.app.project,run)
             for r in run['results']:
                 init_mark(r, qs.get(r['id']))
         if draw:self.draw()
@@ -484,7 +518,7 @@ class ReviewPane(ttk.Frame):
         if not candidates:
             messagebox.showinfo('复核状态', '当前批次没有待核对的疑点，无争议题已自动通过，可直接到第 5 步打印或导出。')
             return
-        candidates.sort(key=lambda item:not review_issue(item[2]))
+        candidates.sort(key=lambda item:(not review_issue(item[2]),item[1]['submission'],item[2]['page']))
         current = next((i for i, (_, run, r) in enumerate(candidates) if run is self.run and r is self.selected), -1 if direction==1 else 0)
         index, run, r = candidates[(current + direction) % len(candidates)]
         self.focus_issue(run,r,index=index)
@@ -607,13 +641,15 @@ class ReviewPane(ttk.Frame):
         box=review_mark_pixels(r['mark_box'],self.w,self.h,ox,oy)
         color=theme.INK_PENDING if review_issue(r) else theme.INK_RED
         options=display_marks(self)
+        base_box=box
+        box=symbol_box(box,r['verdict'],options)
         if r['verdict']=='correct' and options['hide_correct'] and not review_issue(r):
             pass  # Allow selection and movement, suppress only completed ticks.
         elif r['verdict']=='incorrect' and options['wrong']=='cross':
             for i,(a,b) in enumerate(cross_lines(box)):
                 self.can.create_line(*a,*b,fill=color,width=2.2,capstyle='round',tags=(*ink_tags,tag+f'_cross{i}'))
         elif r['verdict'] in CHECK_VERDICTS:
-            style=r.get('check_style') or variant(r['id'])
+            style=options.get('tick') or r.get('check_style') or variant(r['id'])
             paths=[check_points(style,box)]
             if r['verdict']=='partial':paths.append(partial_slash_points(style,box))
             for pts in paths:
@@ -626,6 +662,7 @@ class ReviewPane(ttk.Frame):
         else:
             self.can.create_oval(*box,outline=color,width=2.2,tags=ink_tags)
         if r is self.selected:
+            box=base_box
             self.can.create_rectangle(*box,outline=theme.SELECTION,dash=(3,2),width=1.5,tags=(*tags,tag+'_outline'))
             x,y=box[2:]
             self.can.create_rectangle(x-5,y-5,x+5,y+5,fill=theme.SELECTION,outline='white',tags=(*tags,tag+'_handle'))
@@ -636,9 +673,11 @@ class ReviewPane(ttk.Frame):
     def resize_mark(self,row,previous,ox,oy):
         tag=f'mark_{id(row)}'
         box=review_mark_pixels(row['mark_box'],self.w,self.h,ox,oy)
+        base_box=box
+        box=symbol_box(box,row['verdict'],display_marks(self))
         x,y,u,v=box
         if row['verdict'] in CHECK_VERDICTS:
-            l,t,r,b=review_mark_pixels(previous,self.w,self.h,ox,oy)
+            l,t,r,b=symbol_box(review_mark_pixels(previous,self.w,self.h,ox,oy),row['verdict'],display_marks(self))
             self.can.scale(tag+'_ink',l,t,(u-x)/(r-l),(v-y)/(b-t))
             self.can.move(tag+'_ink',x-l,y-t)
         elif row['verdict']=='incorrect' and display_marks(self)['wrong']=='cross':
@@ -648,7 +687,8 @@ class ReviewPane(ttk.Frame):
             self.can.coords(tag+'_ink',*box)
             if row['verdict']=='needs_review':
                 self.can.coords(tag+'_question',u+8,y)
-        self.can.coords(tag+'_outline',*box)
+        x,y,u,v=base_box
+        self.can.coords(tag+'_outline',*base_box)
         self.can.coords(tag+'_handle',u-5,v-5,u+5,v+5)
         self.can.coords(tag+'_label',x,max(10,y-10))
 
@@ -875,6 +915,8 @@ class ReviewPane(ttk.Frame):
                 if not short:
                     r['mark_box'] = [max(.003, cx - hw), max(.003, cy - hh), min(.997, cx + hw), min(.997, cy + hh)]
 
+        if getattr(self,'run',None) and hasattr(self.app,'project') and any(item is r for item in self.run.get('results',[])):
+            corner_marks(self.app.project,self.run,[r])
         location_pending=(bool(r.get('position_pending')) or not valid_box(r.get('mark_box')))
         r['geometry_review']=location_pending
         r['reviewed']=not location_pending

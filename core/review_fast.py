@@ -91,6 +91,7 @@ def crop_boxes(run,row,question,aligned):
 
 def _reading_text(run,row,original):
     item=run.get('dual_review',{}).get('items',{}).get(row['id']) or {}
+    from core.dual_review import read_status
     def rendering(value):
         text=value.get('transcription') or value.get('letter')
         if value.get('is_blank'):return '未作答'
@@ -98,7 +99,9 @@ def _reading_text(run,row,original):
     first=row.get('tf_reading') or item.get('first') or original or row
     second=row.get('tf_second') or item.get('second') or {}
     result='\n当前  半对 ✓/' if row.get('verdict')=='partial' else ''
-    return f'初判  {rendering(first)}\n复判  {rendering(second)}'+result
+    judge=row.get('card_judge') or {}
+    if judge:result+='\n终审建议  '+str(judge.get('reason') or '请核对原卷')
+    return f'初判 [{read_status(first)}] {rendering(first)}\n复判 [{read_status(second)}] {rendering(second)}'+result
 
 
 def read_crop(project,images,run,row,question):

@@ -129,7 +129,9 @@ def match_rows(questions,rows,lines):
 def auto_layout(questions,pages,progress=lambda s:None,*,teacher_answer_source=False,teacher_samples=None):
     from core.teacher_layout import build_layout, is_teacher_page
     if teacher_answer_source or any(map(is_teacher_page,pages)):
-        return build_layout(questions,pages,teacher_samples or {},progress)
+        from core.ruled_sheet import refine
+        result,report=build_layout(questions,pages,teacher_samples or {},progress)
+        return refine(result,pages,report)
     out=apply_native_pages(questions,pages)
     for q in out:
         if q.get('layout_source')=='ocr_lines_v085':q['layout_source']=None
@@ -169,7 +171,7 @@ def auto_layout(questions,pages,progress=lambda s:None,*,teacher_answer_source=F
                     or q.get('layout_confirmed') or valid_box(q.get('number_bbox'))
                     or not valid_box(q.get('write_box')) or not valid_box(q.get('prompt_bbox'))):
                 continue
-            if gray is None and page.get('image'):
+            if gray is None and (page.get('image') or page.get('image_ref')):
                 gray=cv2.cvtColor(decode(page),cv2.COLOR_RGB2GRAY)
             if gray is None:break
             bracket=q.get('layout_source')=='ocr_parentheses_v096'
@@ -181,4 +183,5 @@ def auto_layout(questions,pages,progress=lambda s:None,*,teacher_answer_source=F
     out=tighten_rows(expand_native_read_regions(out))
     for q in out:
         if 'ink_row_y' in q:q['ink_row_y']=ink_row_center(q)
-    return out,report
+    from core.ruled_sheet import refine
+    return refine(out,pages,report)

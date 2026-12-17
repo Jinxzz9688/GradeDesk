@@ -50,6 +50,9 @@ def detect(exe):
             entry='wia:'+name.strip()
             if name.strip() and not any(k==entry for k,_ in scanners):
                 scanners.append((entry,'进纸能力未知'))
+    if Path(r'C:\Program Files\Hanvon\WebScanner\WebScanner.exe').is_file():
+        from core.hanvon_webscan import PROFILE
+        scanners.insert(0,(PROFILE,'SDK · 彩色增强'))
     return scanners,printers
 
 
@@ -96,7 +99,8 @@ def picker(app,parent,values):
             if not (values['mfp'].get() or values['scanner' if label=='扫描仪' else 'printer'].get()):continue
             name=items[combo.current()-1][0]
             if label=='扫描仪':
-                if not Path(exe).is_file():
+                from core.hanvon_webscan import PROFILE
+                if name!=PROFILE and not Path(exe).is_file():
                     notices.append('需要 NAPS2 才能直连扫描仪。可先用厂商软件扫描，再导入 PDF 或图片。')
                     continue
                 selected.update(scanner_profile=name,scanner_exe=exe)

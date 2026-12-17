@@ -106,6 +106,32 @@ def clear_spelling_read(row):
     return not _COMPETITION.search(' '.join((str(row.get('note') or ''),reason,str(row.get('mapping_note') or ''))))
 
 
+def spacing_agreement(first,second,q):
+    """Only forgive segmentation when both readings independently match this key."""
+    spec=spelling_spec(q)
+    if not spec:return False
+    keys,sensitive=spec
+    def letters(value):
+        words=_clean(value)
+        if not re.fullmatch(r'[A-Za-z]+(?: [A-Za-z]+)*',words):return ''
+        compact=words.replace(' ','')
+        return compact if sensitive else compact.casefold()
+    readings=set()
+    for row in (first,second):
+        if (not clear_spelling_read(row) or row.get('uncertain') or row.get('rejected_read')
+                or row.get('geometry_review') or row.get('position_pending')):return False
+        raw=row.get('transcription','')
+        if not letters(raw):return False
+        readings.add(_clean(raw))
+        chars=row.get('literal_chars')
+        if chars is not None:
+            if not isinstance(chars,list) or not all(isinstance(c,str) for c in chars):return False
+            readings.add(_clean(''.join(chars)))
+    if len(readings)<2 and not (any(' ' in k for k in keys) and
+            all(r.get('reason','').startswith('字母完整，但词组间隔') for r in (first,second))):return False
+    values={letters(s) for s in readings}
+    return len(values)==1 and bool(values & {letters(k) for k in keys})
+
 def spelling_similarity(raw,keys):
     """Best normalized Levenshtein similarity to an acceptable reference."""
     raw=_clean(raw).replace(' ','').casefold()
@@ -165,6 +191,9 @@ def spelling_verdict(q,t,spec,isolated):
         verdict,reason='needs_review','参考答案或手写格式无法逐字核对，请核对原字迹'
     else:
         match=raw in keys if case_sensitive else raw.casefold() in [s.casefold() for s in keys]
+        if not match and any(' ' in ref and ref.replace(' ','').casefold()==raw.replace(' ','').casefold() for ref in keys):
+            return dict(id=q['id'],verdict='needs_review',reason='字母完整，但词组间隔不明确，请核对原图',
+                        suggested_answer=q['answer'],spelling_checked=True)
         verdict='correct' if match else 'incorrect'
         reason='逐字母核对一致' if match else f'实际写的是「{raw}」，拼写与可接受答案不符'
     return dict(id=q['id'],verdict=verdict,reason=reason,suggested_answer=q['answer'],
