@@ -14,7 +14,7 @@
 
 ## 教师下载与使用（Windows 64 位）
 
-**完整解压，双击运行，无需安装 Python。** [下载 Windows Beta 6 ZIP](https://github.com/edyeen/GradeDesk/releases/download/v2.0.0-beta.6/GradeDesk-2.0.0-beta.6-Windows-x64.zip) · [全部版本与更新说明](https://github.com/edyeen/GradeDesk/releases) · [教师操作指南](先读这里.md)
+**完整解压，双击运行，无需安装 Python。** [下载 Windows Beta 27 ZIP](https://github.com/edyeen/GradeDesk/releases/download/v2.0.0-beta.27/GradeDesk-2.0.0-beta.27-Windows-x64.zip) · [全部版本与更新说明](https://github.com/edyeen/GradeDesk/releases) · [教师操作指南](先读这里.md)
 
 GitHub 的「Code → Download ZIP」和「Source code」提供开发源码。普通使用请下载文件名带 Windows-x64 的压缩包。升级前请先保存项目，备份项目文件和同名的 `.assets` 文件夹。新版解压到新目录。
 
@@ -48,6 +48,14 @@ GitHub 的「Code → Download ZIP」和「Source code」提供开发源码。�
 - **已知局限**包括密集题框串位、划改后误读旧答案、T/F 混淆、照片透视变形和套印偏移。模型也可能自信地读错，疑点少不代表准确率高。速度和费用会随题型、网络和复读次数变化。
 - **下一步**优先完善整班批改前的单份试批预览、改写笔迹核验、按需复读提速和设备校准引导。长期希望与各科老师共建评分规则、匿名错例和原创题库。
 
+
+## Beta 27 更新
+
+- 第 3 步可一次导入正背交替的双面 PDF，也可使用支持双面进纸的扫描仪。请保留空白背面。
+- 日常只选快速或精确。打开「批次工具 → 初批、复批与审核模型」分别指定模型。其他品牌先在模型设置中填写支持读图的连接并测试。可选硅基流动、OpenRouter 等兼容接口，具体模型以服务商账号可用列表为准。
+- 精确模式默认在快速批改的疑点上追加终审。初判、复判都明确判错时，转录不同也可按错题结算。疑点快刷分别显示两次判定。
+- 「批次工具 → 本机复核统计」汇总疑点和教师处理结果。本机 review_history.sqlite3 保存题目、转录、判分、坐标和修改记录，原图仍在项目中。记录不自动上传或训练模型。请勿公开该文件，关闭软件后可在本地设置目录删除它清空统计。
+- 新增补交作业、成绩单及批注和原卷导出选项。首次套打请先用一张纸试印。
 
 ## Beta 6 更新
 
