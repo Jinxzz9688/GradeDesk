@@ -1,4 +1,5 @@
 """GradeDesk desktop tokens and optional Windows DPI setup."""
+import sys
 BG = '#F6F8FA'
 PANEL = '#FFFFFF'
 BORDER = '#E2E8F0'
@@ -27,8 +28,8 @@ INK_PENDING = '#dd8500'
 SELECTION = '#007EAA'
 READ_REGION = '#2474C8'
 
-FAMILY = 'Microsoft YaHei UI'
-MONO = 'Consolas'
+FAMILY = 'PingFang SC' if sys.platform == 'darwin' else 'Microsoft YaHei UI'
+MONO = 'Menlo' if sys.platform == 'darwin' else 'Consolas'
 BODY_PX = 14
 TITLE_PX = 18
 BUTTON_HEIGHT = 36

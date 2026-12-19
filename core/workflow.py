@@ -1,5 +1,5 @@
 """Desktop workflow: one-sheet batches, manual duplex, review and print manifests."""
-import base64, copy, csv, hashlib, io, json, os, sqlite3, tempfile, threading, time, uuid
+import base64, copy, csv, hashlib, io, json, os, shutil, sqlite3, sys, tempfile, threading, time, uuid
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk,filedialog,messagebox,simpledialog
@@ -12,6 +12,7 @@ from core.batching import (append_scan_pages,edit_pairing_page,latest_runs,offse
 from core.print_geometry import check_print_frame
 from core.template_ui import TemplateEditor
 from core.devices import scan,print_pdf
+from core.platform_utils import is_macos, open_path, open_print_settings
 from core.print_output import (write_face_pdf,default_print_dir,write_print_probe,
                                build_print_signature,remember_print_pdf,print_artifact,
                                print_position_confirmed,remember_print_position)
@@ -1357,7 +1358,7 @@ class Workflow:
         more,_=action_menu(top,'打印校准与高级导出',[
             ('打印测试纸 / 套印校准',self.print_calibration_dialog),
             ('用学生原卷重新对齐套印',self.print_reframe_dialog),
-            ('打印连接设置',self.printer_setup),('Windows 打印设置',self.windows_print_settings),
+            ('打印连接设置',self.printer_setup),('系统打印设置' if is_macos() else 'Windows 打印设置',self.windows_print_settings),
             ('记录人工确认打印完成',self.confirm_print),('导出整批批注、清单及统计',self.export_all_batch)])
         more.pack(side='right')
         ttk.Button(top,text='批注大小与样式',command=self.mark_settings).pack(side='right',padx=6)
@@ -1570,7 +1571,7 @@ class Workflow:
             if mode=='print' and not messagebox.askyesno('打印成绩单',f"将 {room['name']} 班成绩单打印至 {dev.get('printer_name','')}，请放一张空白纸。"):return
             path.write_bytes(render(self.project,batch,room,paper))
             if mode=='print':print_pdf(dev.get('print_exe',''),dev.get('printer_name',''),path,paper)
-            if mode=='preview':os.startfile(path)
+            if mode=='preview':open_path(path)
             self.status.set('成绩单已生成 · '+str(path))
         except (ValueError,OSError,RuntimeError,sqlite3.Error) as exc:messagebox.showerror('成绩单未完成',str(exc))
 
@@ -1645,8 +1646,8 @@ class Workflow:
                 (path,_,_),_=print_artifact(plan,side,paper,xy,default_print_dir(),correction)
                 return path
             def done(path):
-                if os.name=='nt':os.startfile(path)
-                else:messagebox.showinfo('批注PDF',str(path))
+                try:open_path(path)
+                except OSError:messagebox.showinfo('批注PDF',str(path))
             self.worker(job,done)
         except Exception as e:messagebox.showerror('暂不能查看',str(e))
 
@@ -1739,7 +1740,8 @@ class Workflow:
             bid=self.selected_batch();plan=self._face_plan(bid,side,require_calibration=False)
             s=self.device_settings()
             if not Path(s.get('print_exe','')).is_file() or not s.get('printer_name','').strip():
-                if messagebox.askyesno('检查本机打印连接','要配置 SumatraPDF 和 Windows 打印机吗？选择「否」可查看导出 PDF 和排查驱动的方法。'):
+                prompt='要配置本机 macOS 打印机吗？选择「否」可查看导出 PDF 和排查驱动的方法。' if is_macos() else '要配置 SumatraPDF 和 Windows 打印机吗？选择「否」可查看导出 PDF 和排查驱动的方法。'
+                if messagebox.askyesno('检查本机打印连接',prompt):
                     self.printer_setup()
                 else:
                     from core.device_help import show
@@ -1919,10 +1921,15 @@ class Workflow:
         ttk.Button(row,text='关闭',command=lambda:None if self.busy else w.destroy()).pack(side='right')
 
     def windows_print_settings(self):
+        if is_macos():
+            try:open_print_settings()
+            except OSError:
+                messagebox.showinfo('系统打印设置','请打开：系统设置 → 打印机与扫描仪。')
+            return
         if os.name!='nt':
             messagebox.showinfo('Windows 打印设置','请在 Windows 11 中打开：设置 → 蓝牙和设备 → 打印机和扫描仪。')
             return
-        try:os.startfile('ms-settings:printers')
+        try:open_print_settings()
         except OSError:
             messagebox.showinfo('Windows 打印设置','请从开始菜单打开：设置 → 蓝牙和设备 → 打印机和扫描仪。')
 
@@ -1965,12 +1972,13 @@ class Workflow:
                 if direct:
                     self.worker(lambda:print_pdf(device['print_exe'],device['printer_name'],path,paper),
                                 lambda _:messagebox.showinfo('测试任务已提交','核对第1张原纸是否印出A，并量十字中心位置。',parent=w) if w.winfo_exists() else None)
-                elif os.name=='nt':os.startfile(path)
-                else:messagebox.showinfo('测试 PDF',str(path),parent=w)
+                else:
+                    try:open_path(path)
+                    except OSError:messagebox.showinfo('测试 PDF',str(path),parent=w)
             except Exception as exc:messagebox.showerror('无法生成测试',str(exc),parent=w)
         ttk.Button(row,text='查看测试 PDF',command=lambda:probe(False)).pack(side='left',padx=(0,8))
         ttk.Button(row,text='直接打印两张测试纸',command=lambda:probe(True)).pack(side='left',padx=(0,8))
-        ttk.Button(row,text='打开 Windows 打印设置',command=self.windows_print_settings).pack(side='left')
+        ttk.Button(row,text='打开系统打印设置' if is_macos() else '打开 Windows 打印设置',command=self.windows_print_settings).pack(side='left')
         ttk.Label(body,text=f'正确的十字中心：距左边 {paper[0]/2:g} mm，距顶边分别 {inset(paper[1]):g} 和 {paper[1]-inset(paper[1]):g} mm。\n填实测偏差（实测减目标）：右、下填正数；左、上填负数。\n例如上十字离顶边 {inset(paper[1])-3:g} mm，上方 Y 填 −3。',justify='left').pack(anchor='w')
         selector=ttk.Frame(body);selector.pack(fill='x',pady=6)
         face=tk.StringVar(value='正面')
@@ -2209,7 +2217,8 @@ class Workflow:
                 device=self.device_settings(s)
                 exe,printer=device.get('print_exe',''),device.get('printer_name','')
                 if mode=='print' and (not Path(exe).is_file() or not printer.strip()):
-                    messagebox.showinfo('先设置打印机','先关闭本窗口，在第5步「打印连接设置」选择 SumatraPDF 和 Windows 打印机。',parent=win);return
+                    msg='先关闭本窗口，在第5步「打印连接设置」选择本机 macOS 打印机。' if is_macos() else '先关闭本窗口，在第5步「打印连接设置」选择 SumatraPDF 和 Windows 打印机。'
+                    messagebox.showinfo('先设置打印机',msg,parent=win);return
                 if mode=='export':
                     dest=filedialog.asksaveasfilename(parent=win,defaultextension='.pdf',initialfile='整份试题讲评卷.pdf',filetypes=[('PDF','*.pdf')])
                     if not dest:return
@@ -2235,8 +2244,8 @@ class Workflow:
                     if detail['paper']:summary+=f' 原卷纸型：{detail["paper"][0]:g} × {detail["paper"][1]:g} mm。'
                     result.set(('已提交到打印机。' if mode=='print' else '已生成。')+summary)
                     if mode=='preview':
-                        if os.name=='nt':os.startfile(path)
-                        else:messagebox.showinfo('预览PDF',str(path),parent=win)
+                        try:open_path(path)
+                        except OSError:messagebox.showinfo('预览PDF',str(path),parent=win)
                 def failed(error):
                     if win.winfo_exists():result.set('未完成：'+error)
                 self.worker(job,ready,on_error=failed)
@@ -2254,6 +2263,22 @@ class Workflow:
     def printer_setup(self):
         if self.locked():return
         settings=self.device_settings()
+        if is_macos():
+            exe=shutil.which('lp') or '/usr/bin/lp'
+            if not Path(exe).is_file():
+                messagebox.showerror('打印设备配置','未找到 macOS 系统打印命令 lp。可导出批注 PDF 后用「预览」按 100% 打印。');return
+            from core.discovery import detect
+            _,detected=detect('')
+            hint='填写 macOS 打印队列名称（终端运行 lpstat -e 可查看）。此连接供本机所有项目使用。'
+            if detected:
+                hint+='\n已检测到：'+'、'.join(n for n,_ in detected[:6])
+            default_name=settings.get('printer_name','') or (detected[0][0] if detected else '')
+            name=simpledialog.askstring('打印机名称',hint,initialvalue=default_name)
+            if not name or not name.strip():return
+            try:self.local_preferences.save_devices(dict(print_exe=exe,printer_name=name))
+            except OSError as exc:messagebox.showerror('无法保存到本机',str(exc));return
+            self.status.set('已保存本机 macOS 打印连接，新项目将沿用。')
+            return
         prior=Path(settings.get('print_exe',''))
         browse=dict(initialdir=prior.parent,initialfile=prior.name) if prior.is_file() else {}
         exe=filedialog.askopenfilename(title='选择本机 SumatraPDF.exe',filetypes=[('程序','*.exe')],**browse)

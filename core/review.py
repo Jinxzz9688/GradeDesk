@@ -237,7 +237,8 @@ class ReviewPane(ttk.Frame):
         self.can.bind('3', lambda e: self.quick_verdict('incorrect',blank=True))
         self.can.bind('4', lambda e: self.quick_verdict('partial'))
         self.can.bind('<space>', lambda e: self.next_issue())
-        self.can.bind('<Control-z>',self.undo_key)
+        from core.platform_utils import bind_undo
+        bind_undo(self.can,self.undo_key)
 
     def undo_key(self,event=None):
         self.undo()

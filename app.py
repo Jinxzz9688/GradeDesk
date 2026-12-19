@@ -1,5 +1,5 @@
 import sqlite3
-import base64, copy, io, json, os, queue, threading, tkinter as tk
+import base64, copy, io, json, os, queue, sys, threading, tkinter as tk
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
 from PIL import Image, ImageTk
@@ -23,7 +23,7 @@ from core.local_preferences import LocalPreferences, apply_models, capture_model
 from core.cloud_ocr import OCR_MODELS,OCR_URL
 from core.grading_modes import MODE_LABELS, MODE_HELP, FLASH_URL, RELAY_URL, OFFICIAL, connections as mode_connections
 
-ROOT=Path(__file__).resolve().parent
+ROOT=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent))
 class App(Workflow):
  def __init__(self,root):
   self.root=root;root.title('纸羽 · GradeDesk 2.0 Beta 10 · 本地试用')
@@ -75,7 +75,8 @@ class App(Workflow):
   self.shell.refresh_connection()
   self.setup_tab();self.answer_tab();self.student_tab();self.review_tab();self.print_tab();self.compare_tab()
   self.tabs.bind('<<NotebookTabChanged>>',self.step_changed)
-  root.bind('<Control-z>',self.review_undo_shortcut)
+  from core.platform_utils import bind_undo
+  bind_undo(root,self.review_undo_shortcut)
   self.refresh()
   root.report_callback_exception=self.ui_error;root.protocol('WM_DELETE_WINDOW',self.close);self.poll_id=root.after(100,self.poll)
   root.after_idle(self.inherit_recent_devices)
@@ -1469,4 +1470,9 @@ class App(Workflow):
 
 if __name__=='__main__':
  theme.enable_windows_dpi()
- root=tk.Tk();App(root);root.mainloop()
+ root=tk.Tk();application=App(root)
+ if sys.platform=='darwin':
+  try:root.createcommand('::tk::mac::Quit',application.close)
+  except tk.TclError:pass
+  root.after_idle(lambda:(root.lift(),root.focus_force()))
+ root.mainloop()

@@ -49,7 +49,8 @@ class ReferenceDialog(tk.Toplevel):
         inner=canvas.create_window((0,0),window=body,anchor='nw')
         canvas.bind('<Configure>',lambda e:canvas.itemconfigure(inner,width=e.width))
         body.bind('<Configure>',lambda e:canvas.configure(scrollregion=canvas.bbox('all')))
-        self.bind('<MouseWheel>',lambda e:canvas.yview_scroll(-int(e.delta/120),'units'))
+        from core.platform_utils import scroll_canvas
+        self.bind('<MouseWheel>',lambda e:scroll_canvas(canvas,e))
         footer=ttk.Frame(self,padding=(12,8));footer.grid(row=1,column=0,sticky='ew')
         self.status=ttk.Label(footer,textvariable=self.hint,wraplength=390)
         self.status.pack(side='left',fill='x',expand=True,padx=(0,8))

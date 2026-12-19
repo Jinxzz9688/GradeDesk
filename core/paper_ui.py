@@ -56,7 +56,11 @@ def _calibrate_size(app,paper):
     def output(direct):
         if app.locked():return
         path=make_sheet(paper)
-        if not direct:os.startfile(path);return
+        if not direct:
+            from core.platform_utils import open_path
+            try:open_path(path)
+            except OSError:messagebox.showinfo('校准纸 PDF',str(path),parent=win)
+            return
         if not messagebox.askokcancel('打印一张校准纸',f'{printer} · 请先放好空白纸。',parent=win):return
         app.worker(lambda:print_pdf(cfg.get('print_exe',''),printer,path,paper),lambda _:app.status.set('校准纸已提交，请等待出纸后再扫描。'))
     def store(n,value):

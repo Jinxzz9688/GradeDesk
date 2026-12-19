@@ -168,7 +168,10 @@ class FastReviewWindow(tk.Toplevel):
         self.preview.pack(side='left',fill='both',expand=True)
         self.preview.bind('<Configure>',lambda _:self.draw_crop())
         self.preview.bind('<Button-1>',self.click_crop)
-        for key,action in (('1','correct'),('2','incorrect'),('3','blank'),('4','partial'),('<space>','skip'),('<Return>','position'),('<Control-z>','undo')):
+        import sys
+        bindings=[('1','correct'),('2','incorrect'),('3','blank'),('4','partial'),('<space>','skip'),('<Return>','position'),('<Control-z>','undo')]
+        if sys.platform=='darwin':bindings.append(('<Command-z>','undo'))
+        for key,action in bindings:
             self.bind(key,lambda _,a=action:self.dispatch(a))
         self.bind('<Escape>',lambda _:self.close())
         self.protocol('WM_DELETE_WINDOW',self.close)

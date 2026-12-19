@@ -69,7 +69,8 @@ def show(pane):
     canvas.img=ImageTk.PhotoImage(raw.resize((w,h)))
     canvas.create_image(0,0,anchor='nw',image=canvas.img)
     canvas.configure(scrollregion=(0,0,w,h),yscrollcommand=scroll.set)
-    canvas.bind('<MouseWheel>',lambda e:canvas.yview_scroll(-1 if e.delta>0 else 1,'units'))
+    from core.platform_utils import scroll_canvas
+    canvas.bind('<MouseWheel>',lambda e:scroll_canvas(canvas,e))
     def draw(event=None):
         canvas.delete('guide')
         for i,q in enumerate(qs):

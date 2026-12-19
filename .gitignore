@@ -1,3 +1,4 @@
+.DS_Store
 .venv/
 __pycache__/
 .test-temp/
@@ -9,6 +10,8 @@ __pycache__/
 .env*
 build/
 dist/
+*.app/
+*.icns
 *.zip
 *.pdf
 *.xlsx

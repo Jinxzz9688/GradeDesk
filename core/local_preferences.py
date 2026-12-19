@@ -1,8 +1,13 @@
-"""Share device connections across projects and protect API settings per Windows user."""
+"""Share device connections across projects and protect API settings per OS user."""
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
+
+KEYCHAIN_SERVICE = 'GradeDesk'
 
 
 DEVICE_PAIRS = (('print_exe','printer_name'),('scanner_exe','scanner_profile'))
@@ -63,6 +68,35 @@ def _windows_cipher(data, *, decrypt=False):
         return ctypes.string_at(result.data,result.size)
     finally:
         kernel.LocalFree(result.data)
+
+
+def _keychain_account(path):
+    return hashlib.sha256(str(Path(path).resolve()).encode('utf-8')).hexdigest()[:32]
+
+
+def _macos_keychain_store(account, data):
+    payload = base64.b64encode(data).decode('ascii')
+    cmd = f'add-generic-password -U -s {KEYCHAIN_SERVICE} -a {account} -w {payload}\n'
+    result = subprocess.run(['/usr/bin/security', '-i'], input=cmd, capture_output=True, text=True, timeout=10)
+    if result.returncode != 0:
+        raise OSError('macOS 钥匙串无法保存本机 API 密钥。请检查登录钥匙串是否已解锁。')
+
+
+def _macos_keychain_load(account):
+    result = subprocess.run(
+        ['/usr/bin/security', 'find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', account, '-w'],
+        capture_output=True, text=True, timeout=10,
+    )
+    if result.returncode != 0:
+        raise OSError('macOS 钥匙串无法读取本机 API 密钥。')
+    return base64.b64decode(result.stdout.strip(), validate=True)
+
+
+def _macos_keychain_delete(account):
+    subprocess.run(
+        ['/usr/bin/security', 'delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', account],
+        capture_output=True, text=True, timeout=10,
+    )
 
 
 class LocalPreferences:
@@ -136,11 +170,33 @@ class LocalPreferences:
 
     def save_models(self,profile):
         data=json.dumps(profile,ensure_ascii=False,separators=(',',':')).encode()
-        sealed=base64.b64encode(_windows_cipher(data)).decode('ascii')
-        self._update(models_dpapi=sealed)
+        if os.name=='nt':
+            sealed=base64.b64encode(_windows_cipher(data)).decode('ascii')
+            self._update(models_dpapi=sealed)
+            return
+        if sys.platform=='darwin':
+            account=_keychain_account(self.path)
+            _macos_keychain_store(account,data)
+            self._update(models_keychain=account)
+            return
+        raise OSError('保存 API 密钥需要 Windows 用户加密或 macOS 钥匙串功能。')
 
     def load_models(self):
-        sealed=_read_dict(self.path).get('models_dpapi')
+        stored=_read_dict(self.path)
+        if os.name!='nt' and sys.platform=='darwin':
+            account=stored.get('models_keychain')
+            if account is not None:
+                try:
+                    value=json.loads(_macos_keychain_load(str(account)))
+                    if isinstance(value,dict):
+                        return value
+                except (OSError,TypeError,ValueError):
+                    pass
+                raise ValueError('无法解锁本机 API 设置。请在当前 macOS 账户重新保存。')
+            if stored.get('models_dpapi') is not None:
+                raise ValueError('无法解锁本机 API 设置。请在当前 macOS 账户重新保存。')
+            return {}
+        sealed=stored.get('models_dpapi')
         if sealed is None:
             return {}
         try:
@@ -150,6 +206,17 @@ class LocalPreferences:
         except (OSError,TypeError,ValueError):
             pass
         raise ValueError('无法解锁本机 API 设置。请在当前 Windows 账户重新保存。')
+
+    def clear_models(self):
+        stored=_read_dict(self.path)
+        account=stored.pop('models_keychain',None)
+        stored.pop('models_dpapi',None)
+        if account and os.name!='nt' and sys.platform=='darwin':
+            try:_macos_keychain_delete(str(account))
+            except OSError:pass
+        from core.project_store import write_json_atomic
+        if self.path.exists():
+            write_json_atomic(self.path,stored)
 
 
 def capture_models(app):
