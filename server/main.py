@@ -1,6 +1,7 @@
 """Entry point for running the local GradeDesk core backend server."""
 import argparse
 import json
+import multiprocessing
 import os
 import socket
 import sys
@@ -19,6 +20,7 @@ def _bind_socket(host: str, port: int) -> socket.socket:
 
 
 def main(argv: list[str] | None = None):
+    multiprocessing.freeze_support()
     parser = argparse.ArgumentParser(description='GradeDesk Local Core HTTP Backend')
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=0)

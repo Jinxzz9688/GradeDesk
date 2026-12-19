@@ -1,10 +1,18 @@
 """Review local answer crops without opening every full sheet."""
 from collections import OrderedDict
 import math
-import tkinter as tk
-from tkinter import ttk
+try:
+    import tkinter as tk
+    from tkinter import ttk
+except ImportError:
+    tk = None
+    ttk = None
 
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw
+try:
+    from PIL import ImageTk
+except ImportError:
+    ImageTk = None
 
 from core import theme
 from core.batching import latest_runs
@@ -124,7 +132,7 @@ def read_crop(project,images,run,row,question):
     crop=image.crop((x,y,math.ceil(rect[2]*w),math.ceil(rect[3]*h)))
     return crop,target,(x,y,w,h),row
 
-class FastReviewWindow(tk.Toplevel):
+class FastReviewWindow(tk.Toplevel if tk is not None else object):
     def __init__(self,pane,items):
         super().__init__(pane.app.root)
         self.pane=pane;self.app=pane.app;self.queue=IssueQueue(items)
