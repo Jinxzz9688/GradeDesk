@@ -3,6 +3,7 @@ import { open as dialogOpen, save as dialogSave } from '@tauri-apps/plugin-dialo
 import type {
   BackendConfig,
   BatchesState,
+  ClassLearningSummary,
   Classroom,
   DeviceDetection,
   EquipmentConfig,
@@ -10,8 +11,11 @@ import type {
   ModelFields,
   ModelSettings,
   NormBox,
+  PrintState,
   QuestionsState,
   RecentProject,
+  ReviewRunDetail,
+  ReviewState,
   SetupState,
   Student,
   SystemInfo,
@@ -94,6 +98,19 @@ export function submissionMediaUrl(
   if (cacheBust !== undefined) params.set('v', String(cacheBust));
   const qs = params.toString();
   return `${config.url}/api/media/submission/${subIndex}/${pageIndex}${qs ? `?${qs}` : ''}`;
+}
+
+export function reviewMediaUrl(
+  config: BackendConfig,
+  runIndex: number,
+  side: number,
+  cacheBust?: number | string,
+): string {
+  const params = new URLSearchParams();
+  if (config.token) params.set('token', config.token);
+  if (cacheBust !== undefined) params.set('v', String(cacheBust));
+  const qs = params.toString();
+  return `${config.url}/api/media/review/${runIndex}/${side}${qs ? `?${qs}` : ''}`;
 }
 
 export async function subscribeTask<T = Record<string, unknown>>(
@@ -270,7 +287,102 @@ export const api = {
     batchId: string,
     body: { mode: 'fast' | 'precise'; submission_index?: number | null; full?: boolean; preserve_teacher?: boolean },
   ) => request<TaskSnapshot>(`/api/batches/${batchId}/grade`, { method: 'POST', body: JSON.stringify(body) }),
+
+  // Step 4
+  getReviewState: () => request<ReviewState>('/api/review/state'),
+  getReviewRun: (runIndex: number) => request<ReviewRunDetail>(`/api/review/runs/${runIndex}`),
+  updateReviewItem: (
+    runIndex: number,
+    questionId: string,
+    body: {
+      verdict?: 'correct' | 'incorrect' | 'partial' | 'needs_review';
+      is_blank?: boolean;
+      transcription?: string;
+      mark_box?: NormBox;
+      confirm_position?: boolean;
+      reviewed?: boolean;
+      check_style?: string;
+      action?: string;
+    },
+  ) =>
+    request<{ before: Record<string, unknown>; run: ReviewRunDetail; review: ReviewState; state: WorkspaceState }>(
+      `/api/review/runs/${runIndex}/items/${encodeURIComponent(questionId)}`,
+      { method: 'PUT', body: JSON.stringify(body) },
+    ),
+  restoreReviewItem: (runIndex: number, questionId: string, snapshot: Record<string, unknown>) =>
+    request<{ run: ReviewRunDetail; review: ReviewState; state: WorkspaceState }>(
+      `/api/review/runs/${runIndex}/items/${encodeURIComponent(questionId)}/restore`,
+      { method: 'POST', body: JSON.stringify(snapshot) },
+    ),
+  adjustBatchOffset: (batch_id: string, side: number, dx: number, dy: number) =>
+    request<{ offset: [number, number]; state: WorkspaceState }>('/api/review/batch-offset', {
+      method: 'POST',
+      body: JSON.stringify({ batch_id, side, dx, dy }),
+    }),
+
+  // Step 5
+  getPrintState: (batchId?: string) =>
+    request<PrintState>(`/api/print/state${batchId ? `?batch_id=${encodeURIComponent(batchId)}` : ''}`),
+  exportDigitalPdf: (body: { batch_id: string; path: string; annotated: boolean; numbers?: string; open_after?: boolean }) =>
+    request<{ path: string }>('/api/print/export-digital', { method: 'POST', body: JSON.stringify(body) }),
+  facePdfAction: (body: {
+    batch_id: string;
+    side: number;
+    action: 'preview' | 'export' | 'print';
+    folder?: string | null;
+    mode?: 'simplex' | 'duplexlong' | 'duplexshort';
+    reverse?: boolean;
+  }) =>
+    request<{ path: string; print?: PrintState; state?: WorkspaceState }>('/api/print/face-pdf', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  confirmPrintJob: (jobId: string) =>
+    request<{ print: PrintState; state: WorkspaceState }>(`/api/print/jobs/${jobId}/confirm`, { method: 'POST' }),
+  calibrationProbe: (direct_print: boolean) =>
+    request<{ path: string }>('/api/print/calibration/probe', { method: 'POST', body: JSON.stringify({ direct_print }) }),
+  saveCalibration: (side: number, shifts: [number, number, number, number]) =>
+    request<{ shifts: number[]; print: PrintState; state: WorkspaceState }>('/api/print/calibration', {
+      method: 'PUT',
+      body: JSON.stringify({ side, shifts }),
+    }),
+  statReport: (body: {
+    batch_id?: string | null;
+    action: 'preview' | 'export' | 'print';
+    path?: string | null;
+    answers?: boolean;
+    rates?: boolean;
+    summary?: boolean;
+  }) => request<{ path: string; detail: Record<string, unknown> }>('/api/print/report', { method: 'POST', body: JSON.stringify(body) }),
+  scorecard: (body: { batch_id: string; action: 'preview' | 'export' | 'print'; path?: string | null }) =>
+    request<{ path: string }>('/api/print/scorecard', { method: 'POST', body: JSON.stringify(body) }),
+  exportStatsCsv: (batch_id: string | null, path: string) =>
+    request<{ path: string }>('/api/print/export-stats-csv', { method: 'POST', body: JSON.stringify({ batch_id, path }) }),
+
+  // Learning
+  archiveLearning: (batch_id: string, name?: string, day?: string) =>
+    request<{ saved_rows: number; unbound: number; pending: number }>('/api/learning/archive', {
+      method: 'POST',
+      body: JSON.stringify({ batch_id, name: name ?? null, day: day ?? null }),
+    }),
+  getClassLearning: (classId: string, studentId?: string) =>
+    request<ClassLearningSummary>(
+      `/api/learning/classes/${classId}${studentId ? `?student_id=${encodeURIComponent(studentId)}` : ''}`,
+    ),
+  exportLearningCsv: (class_id: string, path: string, student_id?: string, scope?: string) =>
+    request<{ path: string }>('/api/learning/export-csv', {
+      method: 'POST',
+      body: JSON.stringify({ class_id, path, student_id: student_id ?? null, scope: scope ?? '当前选择' }),
+    }),
 };
+
+export async function pickFolder(title: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return window.prompt(`${title}（请输入文件夹路径）`);
+  }
+  const selected = await dialogOpen({ title, directory: true, multiple: false });
+  return typeof selected === 'string' ? selected : null;
+}
 
 export async function pickOpenFile(title: string, extensions: string[]): Promise<string | null> {
   if (!isTauriRuntime()) {

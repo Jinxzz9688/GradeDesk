@@ -4,6 +4,7 @@ import {
   Check,
   Circle,
   FolderOpen,
+  GraduationCap,
   Home,
   Loader2,
   Save,
@@ -16,11 +17,13 @@ import { api, getBackendConfig, pickOpenFile, pickSaveFile, waitForBackend } fro
 import { ClassModal } from './components/ClassModal';
 import { EquipmentModal } from './components/EquipmentModal';
 import { HomeView } from './components/HomeView';
+import { LearningModal } from './components/LearningModal';
 import { ModelsModal } from './components/ModelsModal';
 import { Step1SetupView } from './components/Step1SetupView';
 import { Step2AnswersView } from './components/Step2AnswersView';
 import { Step3GradingView } from './components/Step3GradingView';
-import { StepWorkspace } from './components/StepWorkspace';
+import { Step4ReviewView } from './components/Step4ReviewView';
+import { Step5PrintView } from './components/Step5PrintView';
 import type { BackendConfig, Classroom, RecentProject, SystemInfo, WorkspaceState } from './types';
 
 type ActiveView = 'home' | number;
@@ -38,6 +41,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   const [classesOpen, setClassesOpen] = useState(false);
+  const [learningOpen, setLearningOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [equipmentOpen, setEquipmentOpen] = useState(false);
 
@@ -265,6 +269,14 @@ export default function App() {
           </button>
           <button
             type="button"
+            onClick={() => setLearningOpen(true)}
+            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#D8E6E9] transition hover:bg-[#18333B] hover:text-white"
+          >
+            <GraduationCap className="h-4 w-4 text-[#9AB2B8]" />
+            班级讲评与学情
+          </button>
+          <button
+            type="button"
             onClick={() => setEquipmentOpen(true)}
             className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#D8E6E9] transition hover:bg-[#18333B] hover:text-white"
           >
@@ -392,12 +404,21 @@ export default function App() {
               onOpenModels={() => setModelsOpen(true)}
               onGoStep={(idx) => setView(idx)}
             />
-          ) : (
-            <StepWorkspace
-              stepIndex={view}
-              state={state}
+          ) : view === 3 ? (
+            <Step4ReviewView
               backend={backend}
-              onBackHome={() => setView('home')}
+              state={state}
+              onStateChange={setState}
+              onNotify={notify}
+              onGoStep={(idx) => setView(idx)}
+            />
+          ) : (
+            <Step5PrintView
+              state={state}
+              onStateChange={setState}
+              onNotify={notify}
+              onOpenEquipment={() => setEquipmentOpen(true)}
+              onOpenLearning={() => setLearningOpen(true)}
             />
           )}
         </main>
@@ -416,6 +437,12 @@ export default function App() {
         open={classesOpen}
         onClose={() => setClassesOpen(false)}
         onUpdated={refreshAll}
+        onNotify={notify}
+      />
+      <LearningModal
+        open={learningOpen}
+        classes={classes}
+        onClose={() => setLearningOpen(false)}
         onNotify={notify}
       />
       <ModelsModal

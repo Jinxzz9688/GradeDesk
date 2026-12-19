@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from core.platform_utils import open_path, open_print_settings
 from server.session import WorkspaceSession
 from server.tasks import TaskManager
+from server import review_print_ops as rp
 from server import workflow_ops as wf
 
 
@@ -124,6 +125,72 @@ class GradeBatchBody(BaseModel):
     submission_index: int | None = None
     full: bool = False
     preserve_teacher: bool = True
+
+
+class BatchOffsetBody(BaseModel):
+    batch_id: str = ''
+    side: int = 1
+    dx: float = 0.0
+    dy: float = 0.0
+
+
+class ExportDigitalBody(BaseModel):
+    batch_id: str
+    path: str
+    annotated: bool = True
+    numbers: str = ''
+    open_after: bool = False
+
+
+class FacePdfBody(BaseModel):
+    batch_id: str
+    side: int = 1
+    action: str = 'preview'
+    folder: str | None = None
+    mode: str = 'simplex'
+    reverse: bool = False
+
+
+class CalibrationProbeBody(BaseModel):
+    direct_print: bool = False
+
+
+class SaveCalibrationBody(BaseModel):
+    side: int = 1
+    shifts: list[float]
+
+
+class StatReportBody(BaseModel):
+    batch_id: str | None = None
+    action: str = 'preview'
+    path: str | None = None
+    answers: bool = True
+    rates: bool = True
+    summary: bool = True
+
+
+class ScorecardBody(BaseModel):
+    batch_id: str
+    action: str = 'preview'
+    path: str | None = None
+
+
+class StatsCsvBody(BaseModel):
+    batch_id: str | None = None
+    path: str
+
+
+class ArchiveLearningBody(BaseModel):
+    batch_id: str
+    name: str | None = None
+    day: str | None = None
+
+
+class ExportLearningCsvBody(BaseModel):
+    class_id: str
+    student_id: str | None = None
+    path: str
+    scope: str = '当前选择'
 
 
 def create_app(*, data_dir: str | Path | None = None, token: str | None = None) -> FastAPI:
@@ -303,6 +370,11 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
         raw, media_type = _run(lambda: wf.read_extra_media(session, 'submission', sub_index, page_index))
         return Response(content=raw, media_type=media_type, headers={'Cache-Control': 'no-store'})
 
+    @app.get('/api/media/review/{run_index}/{side}')
+    def media_review_page(run_index: int, side: int):
+        raw, media_type = _run(lambda: rp.review_page_image(session, run_index, side))
+        return Response(content=raw, media_type=media_type, headers={'Cache-Control': 'no-store'})
+
     # ── Step 1: Setup & Analyze ──
 
     @app.get('/api/setup/state')
@@ -435,6 +507,95 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
             submission_index=body.submission_index,
             full=body.full,
             preserve_teacher=body.preserve_teacher,
+        ))
+
+    # ── Step 4: Review & Fast Issue Queue ──
+
+    @app.get('/api/review/state')
+    def review_state():
+        return rp.get_review_state(session)
+
+    @app.get('/api/review/runs/{run_index}')
+    def review_run_detail(run_index: int):
+        return _run(lambda: rp.get_review_run(session, run_index))
+
+    @app.put('/api/review/runs/{run_index}/items/{question_id}')
+    def review_update_item(run_index: int, question_id: str, payload: dict[str, Any]):
+        return _run(lambda: rp.update_review_item(session, run_index, question_id, payload))
+
+    @app.post('/api/review/runs/{run_index}/items/{question_id}/restore')
+    def review_restore_item(run_index: int, question_id: str, payload: dict[str, Any]):
+        return _run(lambda: rp.restore_review_item(session, run_index, question_id, payload))
+
+    @app.post('/api/review/batch-offset')
+    def review_batch_offset(body: BatchOffsetBody):
+        return _run(lambda: rp.adjust_batch_offset(session, body.batch_id, body.side, body.dx, body.dy))
+
+    # ── Step 5: Print, Export, Calibration & Reports ──
+
+    @app.get('/api/print/state')
+    def print_state(batch_id: str | None = Query(default=None)):
+        return rp.get_print_state(session, batch_id)
+
+    @app.post('/api/print/export-digital')
+    def print_export_digital(body: ExportDigitalBody):
+        return _run(lambda: rp.run_export_digital(
+            session, batch_id=body.batch_id, path=body.path,
+            annotated=body.annotated, numbers=body.numbers, open_after=body.open_after,
+        ))
+
+    @app.post('/api/print/face-pdf')
+    def print_face_pdf(body: FacePdfBody):
+        return _run(lambda: rp.run_face_pdf(
+            session, batch_id=body.batch_id, side=body.side, action=body.action,
+            folder=body.folder, mode=body.mode, reverse=body.reverse,
+        ))
+
+    @app.post('/api/print/jobs/{job_id}/confirm')
+    def print_confirm_job(job_id: str):
+        return _run(lambda: rp.confirm_print_job(session, job_id))
+
+    @app.post('/api/print/calibration/probe')
+    def print_calibration_probe(body: CalibrationProbeBody):
+        return _run(lambda: rp.generate_calibration_probe(session, direct_print=body.direct_print))
+
+    @app.put('/api/print/calibration')
+    def print_save_calibration(body: SaveCalibrationBody):
+        return _run(lambda: rp.save_calibration(session, side=body.side, shifts=body.shifts))
+
+    @app.post('/api/print/report')
+    def print_stat_report(body: StatReportBody):
+        return _run(lambda: rp.run_stat_report(
+            session, batch_id=body.batch_id, action=body.action, path=body.path,
+            answers=body.answers, rates=body.rates, summary=body.summary,
+        ))
+
+    @app.post('/api/print/scorecard')
+    def print_scorecard(body: ScorecardBody):
+        return _run(lambda: rp.run_scorecard(
+            session, batch_id=body.batch_id, action=body.action, path=body.path,
+        ))
+
+    @app.post('/api/print/export-stats-csv')
+    def print_stats_csv(body: StatsCsvBody):
+        return _run(lambda: rp.export_stats_csv(session, batch_id=body.batch_id, path=body.path))
+
+    # ── Learning & Archive ──
+
+    @app.post('/api/learning/archive')
+    def learning_archive(body: ArchiveLearningBody):
+        return _run(lambda: rp.archive_batch_to_learning(
+            session, batch_id=body.batch_id, name=body.name, day=body.day,
+        ))
+
+    @app.get('/api/learning/classes/{class_id}')
+    def learning_class_summary(class_id: str, student_id: str | None = Query(default=None)):
+        return _run(lambda: rp.get_class_learning(session, class_id, student_id))
+
+    @app.post('/api/learning/export-csv')
+    def learning_export_csv(body: ExportLearningCsvBody):
+        return _run(lambda: rp.export_learning_csv(
+            session, class_id=body.class_id, student_id=body.student_id, path=body.path, scope=body.scope,
         ))
 
     return app

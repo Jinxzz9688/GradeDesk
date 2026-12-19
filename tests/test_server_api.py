@@ -381,6 +381,192 @@ class LocalBackendTests(unittest.TestCase):
         self.assertTrue(after['batches'][0]['submissions'][0]['graded'])
         self.assertEqual(after['batches'][0]['submissions'][0]['correct_count'], 1)
 
+    def test_step4_review_step5_print_reports_and_learning_archive(self):
+        import fitz
+
+        # Build a 1-page blank PDF and 1 student submission with 1 pending issue
+        blank_pdf = Path(self.tmp.name) / 's1_blank.pdf'
+        with fitz.open() as doc:
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((72, 72), 'Unit 1 Quiz')
+            doc.save(blank_pdf)
+
+        status, _ = _http_json(
+            self.base_url, '/api/setup/import', method='POST', token=self.token,
+            body={'kind': 'blank', 'paths': [str(blank_pdf)]},
+        )
+        self.assertEqual(status, 200)
+
+        for qid, ans, box in (('Q1', 'cat', [0.2, 0.2, 0.45, 0.25]), ('Q2', 'dog', [0.2, 0.35, 0.45, 0.4])):
+            status, _ = _http_json(
+                self.base_url, '/api/questions', method='POST', token=self.token,
+                body={'id': qid, 'page': 1, 'label': qid, 'type': '拼写', 'prompt': qid,
+                      'answer': ans, 'rubric': f'拼写 {ans} 得分', 'write_box': box, 'confirm': True},
+            )
+            self.assertEqual(status, 200)
+        status, _ = _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        self.assertEqual(status, 200)
+
+        status, cls = _http_json(self.base_url, '/api/classes', method='POST', token=self.token, body={'name': '三年级2班'})
+        cid = cls['id']
+        status, stu = _http_json(
+            self.base_url, f'/api/classes/{cid}/students', method='PUT', token=self.token,
+            body={'students': [{'number': '01', 'name': '张小华'}]},
+        )
+        sid = stu['students'][0]['id']
+
+        status, _ = _http_json(
+            self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+            body={'side': 'fronts', 'paths': [str(blank_pdf)]},
+        )
+        self.assertEqual(status, 200)
+        status, committed = _http_json(
+            self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+            body={'name': '第一单元测验', 'class_id': cid},
+        )
+        bid = committed['batch_id']
+        status, _ = _http_json(
+            self.base_url, f'/api/batches/{bid}/pairing', method='POST', token=self.token,
+            body={'assignments': {'0': sid}, 'absent_student_ids': []},
+        )
+        self.assertEqual(status, 200)
+
+        # Inject a template-space run with 1 decided item and 1 pending issue
+        sess = self.app.state.session
+        front_page = sess.project['submissions'][0]['pages'][0]
+        sess.project['runs'].append({
+            'submission': 0,
+            'revision': sess.project['revision'],
+            'coordinate_space': 'template',
+            'review_pages': {'1': front_page},
+            'results': [
+                {'id': 'Q1', 'page': 1, 'verdict': 'correct', 'reviewed': True, 'transcription': 'cat',
+                 'mark_box': [0.22, 0.21, 0.28, 0.25], 'answer_bbox': [0.22, 0.21, 0.35, 0.25]},
+                {'id': 'Q2', 'page': 1, 'verdict': 'needs_review', 'reviewed': False, 'transcription': 'dag',
+                 'mark_box': [0.22, 0.36, 0.35, 0.40], 'answer_bbox': [0.22, 0.36, 0.35, 0.40]},
+            ],
+        })
+
+        # Step 4: review state, media, update, undo restore, then finalize verdict & offset
+        status, rstate = _http_json(self.base_url, '/api/review/state', token=self.token)
+        self.assertEqual(status, 200)
+        self.assertEqual(rstate['total_issues'], 1)
+        self.assertEqual(rstate['issues'][0]['id'], 'Q2')
+
+        with urlrequest.urlopen(f'{self.base_url}/api/media/review/0/1?token={self.token}', timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(resp.headers.get_content_type().startswith('image/'))
+
+        status, upd = _http_json(
+            self.base_url, '/api/review/runs/0/items/Q2', method='PUT', token=self.token,
+            body={'verdict': 'incorrect', 'mark_box': [0.24, 0.36, 0.36, 0.40], 'reviewed': True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(upd['review']['total_issues'], 0)
+        self.assertTrue(len(upd['review']['journal']) >= 1)
+
+        # Undo restore should bring issue back
+        status, restored = _http_json(
+            self.base_url, '/api/review/runs/0/items/Q2/restore', method='POST', token=self.token,
+            body=upd['before'],
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(restored['review']['total_issues'], 1)
+
+        # Finalize verdict so Step 5 is unblocked
+        status, _ = _http_json(
+            self.base_url, '/api/review/runs/0/items/Q2', method='PUT', token=self.token,
+            body={'verdict': 'incorrect', 'reviewed': True},
+        )
+        self.assertEqual(status, 200)
+
+        status, off = _http_json(
+            self.base_url, '/api/review/batch-offset', method='POST', token=self.token,
+            body={'batch_id': bid, 'side': 1, 'dx': 1.5, 'dy': -0.5},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(off['offset'], [1.5, -0.5])
+
+        # Step 5: print state, calibration, export digital PDF, export overlay PDF, confirm job, report, scorecard, CSV
+        status, pstate = _http_json(self.base_url, f'/api/print/state?batch_id={bid}', token=self.token)
+        self.assertEqual(status, 200)
+        self.assertTrue(pstate['faces'][0]['ready'])
+        self.assertEqual(pstate['stats']['complete'], 1)
+
+        status, cal = _http_json(
+            self.base_url, '/api/print/calibration', method='PUT', token=self.token,
+            body={'side': 1, 'shifts': [1.0, -2.0, 1.2, -1.8]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(cal['shifts'], [1.0, -2.0, 1.2, -1.8])
+
+        digital_out = Path(self.tmp.name) / 'graded_digital.pdf'
+        status, dig = _http_json(
+            self.base_url, '/api/print/export-digital', method='POST', token=self.token,
+            body={'batch_id': bid, 'path': str(digital_out), 'annotated': True},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(digital_out.is_file() and digital_out.read_bytes().startswith(b'%PDF-'))
+
+        overlay_dir = Path(self.tmp.name) / 'overlay_out'
+        status, ov = _http_json(
+            self.base_url, '/api/print/face-pdf', method='POST', token=self.token,
+            body={'batch_id': bid, 'side': 1, 'action': 'export', 'folder': str(overlay_dir)},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(Path(ov['path']).is_file())
+
+        status, conf = _http_json(
+            self.base_url, f"/api/print/jobs/{ov['job']['id']}/confirm", method='POST', token=self.token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(conf['state']['steps']['states'][4], '已完成')
+
+        report_out = Path(self.tmp.name) / 'report.pdf'
+        status, rep = _http_json(
+            self.base_url, '/api/print/report', method='POST', token=self.token,
+            body={'batch_id': bid, 'action': 'export', 'path': str(report_out)},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(report_out.is_file() and report_out.read_bytes().startswith(b'%PDF-'))
+
+        scorecard_out = Path(self.tmp.name) / 'scorecard.pdf'
+        status, sc = _http_json(
+            self.base_url, '/api/print/scorecard', method='POST', token=self.token,
+            body={'batch_id': bid, 'action': 'export', 'path': str(scorecard_out)},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(scorecard_out.is_file() and scorecard_out.read_bytes().startswith(b'%PDF-'))
+
+        stats_csv = Path(self.tmp.name) / 'stats.csv'
+        status, _ = _http_json(
+            self.base_url, '/api/print/export-stats-csv', method='POST', token=self.token,
+            body={'batch_id': bid, 'path': str(stats_csv)},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn('Q2', stats_csv.read_text(encoding='utf-8-sig'))
+
+        # Learning archive & query & CSV export
+        status, arch = _http_json(
+            self.base_url, '/api/learning/archive', method='POST', token=self.token,
+            body={'batch_id': bid, 'name': '第一单元测验', 'day': '2026-12-19'},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(arch['saved_rows'], 2)
+
+        status, learn = _http_json(self.base_url, f'/api/learning/classes/{cid}', token=self.token)
+        self.assertEqual(status, 200)
+        self.assertEqual(learn['total_records'], 2)
+        self.assertEqual(learn['wrong_count'], 1)
+
+        learn_csv = Path(self.tmp.name) / 'learning.csv'
+        status, _ = _http_json(
+            self.base_url, '/api/learning/export-csv', method='POST', token=self.token,
+            body={'class_id': cid, 'path': str(learn_csv)},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(learn_csv.is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

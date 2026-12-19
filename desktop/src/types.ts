@@ -265,3 +265,175 @@ export interface BatchesState {
   pending: PendingScanState;
   batches: BatchSummary[];
 }
+
+// ── Step 4: Review & Fast Queue ──
+
+export interface ReviewRunSummary {
+  run_index: number;
+  submission: number;
+  sheet_no: number;
+  batch_id: string;
+  batch_name: string;
+  name: string;
+  student_name: string;
+  mapping: number[];
+  total: number;
+  correct: number;
+  partial: number;
+  incorrect: number;
+  pending: number;
+  score: number;
+}
+
+export interface ReviewItem {
+  id: string;
+  page: number;
+  label: string;
+  type: string;
+  prompt: string;
+  expected: string;
+  rubric: string;
+  verdict: 'correct' | 'incorrect' | 'partial' | 'needs_review';
+  is_blank: boolean;
+  transcription: string;
+  reason: string;
+  reviewed: boolean;
+  issue: boolean;
+  output_issue: boolean;
+  position_pending: boolean;
+  geometry_review: boolean;
+  geometry_note: string;
+  mark_box: NormBox | null;
+  check_style: string;
+  reading_summary: string;
+  crop_rect: NormBox | null;
+  target_box: NormBox | null;
+  score: number;
+}
+
+export interface ReviewIssueItem extends ReviewItem {
+  run_index: number;
+  submission: number;
+  sheet_no: number;
+  paper_name: string;
+  student_name: string;
+}
+
+export interface JournalCategoryStat {
+  category: string;
+  total: number;
+  pending: number;
+  correct: number;
+  incorrect: number;
+  partial: number;
+  blank: number;
+}
+
+export interface ReviewState {
+  runs: ReviewRunSummary[];
+  issues: ReviewIssueItem[];
+  total_issues: number;
+  marks: MarkOptions;
+  journal: JournalCategoryStat[];
+}
+
+export interface ReviewRunDetail {
+  run_index: number;
+  submission: number;
+  batch_id: string;
+  name: string;
+  student_name: string;
+  sides: number[];
+  offsets: Record<string, [number, number]>;
+  revision_mismatch: boolean;
+  items: ReviewItem[];
+}
+
+// ── Step 5: Print, Reports & Learning ──
+
+export interface PrintFaceStatus {
+  side: number;
+  label: string;
+  ready: boolean;
+  reason: string;
+  count: number;
+  offset: [number, number];
+  calibration_source: number | null;
+  calibration: number[] | null;
+}
+
+export interface ProjectStatsItem {
+  ordinal: number;
+  id: string;
+  label: string;
+  type: string;
+  correct: number;
+  partial: number;
+  wrong: number;
+  reviewed: number;
+  pending: number;
+  rate: number | null;
+}
+
+export interface ProjectStatsSummary {
+  name: string;
+  papers: number;
+  complete: number;
+  pending: number;
+  average: number | null;
+  mean_rate: number | null;
+  bands: [number, number][];
+  items: ProjectStatsItem[];
+}
+
+export interface PrintJobRecord {
+  id: string;
+  batch_id: string;
+  side: number;
+  path: string;
+  order: { 输出序号: number; 纸张编号: string; 面: string }[];
+  status: string;
+  revision: number;
+}
+
+export interface PrintState {
+  batch_id: string;
+  batches: { id: string; name: string; duplex: boolean; classroom: { id: string; name: string } | null }[];
+  paper: [number, number];
+  inset_mm: number;
+  printer_name: string;
+  printer_ready: boolean;
+  position_confirmed: boolean;
+  faces: PrintFaceStatus[];
+  stats: ProjectStatsSummary | null;
+  jobs: PrintJobRecord[];
+}
+
+export interface LearningWrongItem {
+  date: string;
+  assignment_name: string;
+  student_name: string;
+  question_type: string;
+  prompt: string;
+  expected: string;
+  transcription: string;
+  verdict: string;
+  error_tag: string;
+}
+
+export interface ClassLearningSummary {
+  total_records: number;
+  wrong_count: number;
+  partial_count: number;
+  tag_counts: Record<string, number>;
+  trends: {
+    date: string;
+    assignment: string;
+    tag: string;
+    wrong: number;
+    total: number;
+    rate: number;
+    change: number | null;
+  }[];
+  wrong_items: LearningWrongItem[];
+}
