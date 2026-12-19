@@ -75,8 +75,33 @@ class TaskManager:
                         rec.message = '已取消'
                     else:
                         rec.status = 'done'
-                        rec.progress = 1.0
-                        rec.message = '已完成'
+                        if isinstance(value, dict) and (
+                            int(value.get('unprocessed') or 0) > 0
+                            or int(value.get('partial') or 0) > 0
+                            or value.get('stop_reason') in ('budget_reached', 'budget_too_low')
+                        ):
+                            total_n = max(1, int(value.get('total') or 1))
+                            part_n = max(0, int(value.get('partial') or 0))
+                            full_n = max(
+                                0,
+                                int(value['fully_completed'])
+                                if value.get('fully_completed') is not None
+                                else (int(value.get('completed') or 0) - part_n),
+                            )
+                            fail_n = max(0, int(value.get('failed') or 0))
+                            ratio = (full_n + 0.5 * part_n + fail_n) / total_n
+                            rec.progress = max(0.0, min(0.99, ratio))
+                            rec.message = str(
+                                value.get('summary_message')
+                                or f'已暂停：已完成 {full_n}/{total_n} 份，剩余 {value.get("unprocessed", 0)} 份未批改'
+                            )
+                        else:
+                            rec.progress = 1.0
+                            rec.message = (
+                                str(value['summary_message'])
+                                if isinstance(value, dict) and value.get('summary_message')
+                                else '已完成'
+                            )
                         rec.result = value
                     rec.updated_at = time.time()
                     rec.changed_event.set()

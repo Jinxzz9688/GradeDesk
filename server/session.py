@@ -1,5 +1,6 @@
 """Stateful local workspace session delegating all persistence and logic to core/."""
 import base64
+import copy
 from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
@@ -40,6 +41,19 @@ from core.grading_modes import (
 from core.image_store import image_bytes
 from core.local_preferences import LocalPreferences, MODEL_FIELDS
 from core.marks import STYLES as CHECK_STYLES, mark_options
+from core.model_registry import (
+    CATALOG_BY_ID,
+    PROVIDER_CATALOG,
+    ROUTING_PRESETS,
+    STAGE_SPECS,
+    default_hub_config,
+    discover_vendor_models,
+    is_loopback_url,
+    normalize_hub_config,
+    probe_vendor_connection,
+    summarize_hub_routes,
+    validate_vendor_url_syntax,
+)
 from core.platform_utils import is_macos, is_windows
 from core.project_store import (
     clear_draft,
@@ -132,11 +146,11 @@ class WorkspaceSession:
 
     def _load_model_profile(self):
         defaults = default_model_fields()
-        profile = {'fields': defaults, 'providers': {}, 'reviewers': {}}
+        profile = {'fields': defaults, 'providers': {}, 'reviewers': {}, 'hub': default_hub_config()}
         try:
             loaded = self.local_preferences.load_models()
             self._model_error = None
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             self._model_error = str(exc)
             return profile
         if not isinstance(loaded, dict):
@@ -163,16 +177,105 @@ class WorkspaceSession:
                     for name, values in raw.items()
                     if name in PROVIDERS and isinstance(values, (list, tuple)) and len(values) == expected_len
                 }
+        raw_hub = loaded.get('hub')
+        hub = normalize_hub_config(raw_hub if isinstance(raw_hub, dict) else None, profile['fields'])
+        if not isinstance(raw_hub, dict):
+            has_legacy_flash = bool(str(profile['fields'].get('mode_flash_key', '')).strip())
+            is_simple_official = (
+                not profile['fields'].get('legacy_grade')
+                and profile['fields'].get('mode_connection') == OFFICIAL
+                and has_legacy_flash
+            )
+            hub['enabled'] = is_simple_official
+        profile['hub'] = hub
         return profile
 
-    def model_is_configured(self):
-        fields = self.model_profile['fields']
+    def _legacy_route_summary(self, fields: dict, hub: dict) -> dict:
+        base_summary = summarize_hub_routes(hub)
+        configured = self._legacy_model_is_configured(fields)
+        if fields.get('legacy_grade'):
+            m = str(fields.get('model') or '').strip()
+            p_url = str(fields.get('url') or '').strip()
+            rev_m = str(fields.get('rev_model') or '').strip() if fields.get('dual_enabled') else ''
+            rev_url = str(fields.get('rev_url') or '').strip() if fields.get('dual_enabled') else ''
+            fast_lbl = f'{m} → {rev_m}' if rev_m else m
+            urls = [u for u in (p_url, rev_url) if u]
+            return {
+                **base_summary,
+                'configured': configured,
+                'ready_vendors': ['custom'] if configured else [],
+                'active_vendor': hub.get('active_vendor', 'custom'),
+                'active_vendor_name': str(fields.get('provider') or '自定义'),
+                'preset': 'custom_stages' if rev_m else 'single_direct',
+                'analyze_label': m,
+                'fast_label': fast_lbl,
+                'precise_label': fast_lbl,
+                'heterogeneous': bool(rev_m and rev_m != m),
+                'local_only': bool(urls) and all(is_loopback_url(u) for u in urls),
+                'warnings': [],
+            }
+        official = fields.get('mode_connection') == OFFICIAL
+        has_flash = bool(str(fields.get('mode_flash_key', '')).strip())
+        has_relay = bool(str(fields.get('mode_relay_key', '')).strip())
+        ready = (['dashscope'] if has_flash else []) + (['custom'] if (not official and has_relay) else [])
+        return {
+            **base_summary,
+            'configured': configured,
+            'ready_vendors': ready,
+            'active_vendor': 'dashscope',
+            'active_vendor_name': '百炼 Qwen',
+            'preset': 'smart_tier' if official else 'custom_stages',
+            'analyze_label': '百炼 Qwen · qwen3.7-plus',
+            'fast_label': '百炼 Qwen · qwen3.8-flash → qwen3.7-plus' if official else '百炼 Qwen · qwen3.8-flash → 自定义中转 · gpt-6-luna',
+            'precise_label': '百炼 Qwen · qwen3.8-flash → qwen3.7-plus → qwen3.8-max' if official else '百炼 Qwen · qwen3.8-flash → 自定义中转 · gpt-6-luna → gpt-6.1-terra',
+            'heterogeneous': not official,
+            'local_only': False,
+            'warnings': [],
+        }
+
+    def route_summary(self):
+        try:
+            hub = self.model_profile.get('hub') or default_hub_config()
+            if hub.get('enabled'):
+                return summarize_hub_routes(hub)
+            return self._legacy_route_summary(self.model_profile['fields'], hub)
+        except Exception as exc:
+            return {
+                'configured': False,
+                'ready_vendors': [],
+                'effective_secondary': '',
+                'active_vendor': 'dashscope',
+                'active_vendor_name': '模型待修复',
+                'preset': 'smart_tier',
+                'analyze_label': '',
+                'fast_label': '',
+                'precise_label': '',
+                'heterogeneous': False,
+                'local_only': False,
+                'disable_review': False,
+                'inherited_defaults': {'analyze': '', 'primary': '', 'review': '', 'judge': ''},
+                'resolved_stages': {'analyze': None, 'primary': None, 'review': None, 'judge': None},
+                'warnings': [f'模型配置读取异常，请在模型中心重新保存：{exc}'],
+            }
+
+    def _legacy_model_is_configured(self, fields_override: dict | None = None):
+        fields = fields_override if isinstance(fields_override, dict) else self.model_profile['fields']
         try:
             timeout = max(30, int(fields.get('timeout_seconds') or 600))
         except (TypeError, ValueError):
             timeout = 600
         if fields.get('legacy_grade'):
-            return bool(str(fields.get('url', '')).strip() and str(fields.get('model', '')).strip() and str(fields.get('key', '')).strip())
+            try:
+                validate_vendor_url_syntax(fields.get('url', ''), '主批改模型')
+                if fields.get('dual_enabled'):
+                    validate_vendor_url_syntax(fields.get('rev_url', ''), '复核模型')
+            except ValueError:
+                return False
+            if not (str(fields.get('url', '')).strip() and str(fields.get('model', '')).strip() and str(fields.get('key', '')).strip()):
+                return False
+            if fields.get('dual_enabled'):
+                return bool(str(fields.get('rev_url', '')).strip() and str(fields.get('rev_model', '')).strip() and str(fields.get('rev_key', '')).strip())
+            return True
         base = {'timeout_seconds': timeout, 'parallel_limit': 0}
         official = fields.get('mode_connection') == OFFICIAL
         try:
@@ -188,6 +291,15 @@ class WorkspaceSession:
         except (ValueError, TypeError):
             return False
 
+    def model_is_configured(self):
+        try:
+            hub = self.model_profile.get('hub') or {}
+            if hub.get('enabled'):
+                return bool(summarize_hub_routes(hub)['configured'])
+            return self._legacy_model_is_configured()
+        except Exception:
+            return False
+
     def system_info(self):
         return {
             'platform': 'macos' if is_macos() else 'windows' if is_windows() else 'linux',
@@ -197,6 +309,9 @@ class WorkspaceSession:
             'papers': PAPERS,
             'equipment_options': [{'key': k, 'label': label} for k, label in EQUIPMENT_OPTIONS],
             'providers': {name: {'url': vals[0], 'model': vals[1]} for name, vals in PROVIDERS.items()},
+            'provider_catalog': copy.deepcopy(list(PROVIDER_CATALOG)),
+            'routing_presets': copy.deepcopy(list(ROUTING_PRESETS)),
+            'stage_specs': copy.deepcopy(list(STAGE_SPECS)),
             'mode_connections': [OFFICIAL, RELAY],
             'mode_labels': MODE_LABELS,
             'mode_help': MODE_HELP,
@@ -246,6 +361,7 @@ class WorkspaceSession:
                 'working_class_id': working_class_id,
                 'model_configured': self.model_is_configured(),
                 'model_error': self._model_error,
+                'route_summary': self.route_summary(),
                 'equipment': self.equipment,
                 'devices': self.local_preferences.devices,
                 'marks': self.mark_options,
@@ -638,13 +754,55 @@ class WorkspaceSession:
 
     def get_model_settings(self):
         with self._lock:
+            summary = self.route_summary()
+            cleanup_warn = self.local_preferences.pending_cleanup_warning()
+            if cleanup_warn:
+                warnings = list(summary.get('warnings') or [])
+                if cleanup_warn not in warnings:
+                    warnings.append(cleanup_warn)
+                summary = {**summary, 'warnings': warnings}
             return {
                 'fields': dict(self.model_profile['fields']),
                 'providers': dict(self.model_profile['providers']),
                 'reviewers': dict(self.model_profile['reviewers']),
+                'hub': copy.deepcopy(self.model_profile.get('hub') or default_hub_config()),
+                'route_summary': summary,
                 'configured': self.model_is_configured(),
-                'error': self._model_error,
+                'error': self._model_error or cleanup_warn,
             }
+
+    def clear_model_settings(self):
+        with self._lock:
+            res = self.local_preferences.clear_models()
+            self.model_profile = {
+                'fields': default_model_fields(),
+                'providers': {},
+                'reviewers': {},
+                'hub': default_hub_config(),
+            }
+            self._model_error = res.get('warning')
+            out = self.get_model_settings()
+            out['clear_status'] = res
+            return out
+
+    def preview_model_settings(self, payload: dict):
+        with self._lock:
+            defaults = default_model_fields()
+            fields = dict(self.model_profile['fields'])
+            incoming = payload.get('fields') if isinstance(payload.get('fields'), dict) else payload
+            if isinstance(incoming, dict):
+                for key in MODEL_FIELDS:
+                    if key in incoming and type(incoming[key]) is type(defaults[key]):
+                        fields[key] = incoming[key]
+            raw_hub = payload.get('hub')
+            if isinstance(raw_hub, dict):
+                enable_hub = bool(raw_hub.get('enabled', True))
+                hub = normalize_hub_config({**raw_hub, 'enabled': enable_hub}, fields)
+                if enable_hub:
+                    return summarize_hub_routes(hub)
+                return self._legacy_route_summary(fields, hub)
+            hub = normalize_hub_config(self.model_profile.get('hub'), fields)
+            return self._legacy_route_summary(fields, hub)
 
     def save_model_settings(self, payload: dict):
         with self._lock:
@@ -654,6 +812,16 @@ class WorkspaceSession:
             for key in MODEL_FIELDS:
                 if key in incoming and type(incoming[key]) is type(defaults[key]):
                     fields[key] = incoming[key]
+
+            # Validate budget/timeout syntax before persisting
+            tok_raw = str(fields.get('token_limit') or '').strip()
+            if tok_raw:
+                try:
+                    if int(tok_raw) < 1:
+                        raise ValueError
+                except ValueError:
+                    raise ValueError('Token 预算上限必须为正整数。') from None
+
             providers = dict(self.model_profile['providers'])
             if isinstance(payload.get('providers'), dict):
                 providers.update(payload['providers'])
@@ -668,11 +836,73 @@ class WorkspaceSession:
                 fields['rev_output'],
                 fields['rev_stream'],
             ]
-            profile = {'fields': fields, 'providers': providers, 'reviewers': reviewers}
+            if isinstance(payload.get('hub'), dict):
+                raw_hub = payload['hub']
+                enable_hub = bool(raw_hub.get('enabled', True))
+                if enable_hub:
+                    # Validate all non-empty vendor URLs BEFORE persisting to Keychain (P1-8)
+                    raw_vendors = raw_hub.get('vendors') if isinstance(raw_hub.get('vendors'), dict) else {}
+                    for vid, vcfg in raw_vendors.items():
+                        if vid in CATALOG_BY_ID and isinstance(vcfg, dict):
+                            validate_vendor_url_syntax(vcfg.get('url'), CATALOG_BY_ID[vid]['name'])
+                    hub = normalize_hub_config({**raw_hub, 'enabled': True}, fields)
+                    for vid, vcfg in hub['vendors'].items():
+                        validate_vendor_url_syntax(vcfg.get('url'), CATALOG_BY_ID[vid]['name'])
+                    summarize_hub_routes(hub)
+                    ds_key = str(hub['vendors'].get('dashscope', {}).get('key') or '')
+                    fields['mode_flash_key'] = ds_key
+                    fields['legacy_grade'] = False
+                else:
+                    # Preserve legacy RELAY / legacy_grade routing intact when only runtime limits were edited (P1-6)
+                    hub = normalize_hub_config(None, fields)
+                    hub['enabled'] = False
+            else:
+                if fields.get('legacy_grade'):
+                    validate_vendor_url_syntax(fields.get('url'), '主批改模型')
+                    if fields.get('dual_enabled'):
+                        validate_vendor_url_syntax(fields.get('rev_url'), '复核模型')
+                hub = normalize_hub_config(None, fields)
+                hub['enabled'] = False
+            profile = {'fields': fields, 'providers': providers, 'reviewers': reviewers, 'hub': hub}
             self.local_preferences.save_models(profile)
             self.model_profile = profile
             self._model_error = None
             return self.get_model_settings()
+
+    def probe_model(self, payload: dict):
+        vid = str(payload.get('vendor_id') or 'custom').strip()
+        with self._lock:
+            saved_vcfg = ((self.model_profile.get('hub') or {}).get('vendors') or {}).get(vid, {})
+        spec = CATALOG_BY_ID.get(vid, {})
+        url = str(payload.get('url') or saved_vcfg.get('url') or spec.get('default_url') or '').strip()
+        key = payload.get('key')
+        if key is None:
+            key = str(saved_vcfg.get('key') or '')
+        else:
+            key = str(key)
+        model = str(payload.get('model') or saved_vcfg.get('model') or '').strip()
+        protocol = str(payload.get('protocol') or saved_vcfg.get('protocol') or spec.get('protocol') or 'openai')
+        vision = payload.get('vision') if isinstance(payload.get('vision'), (bool, str)) else saved_vcfg.get('vision')
+        return probe_vendor_connection(
+            vendor_id=vid, url=url, key=key, model=model, protocol=protocol, vision=vision,
+        )
+
+    def discover_models(self, payload: dict):
+        vid = str(payload.get('vendor_id') or 'custom').strip()
+        with self._lock:
+            saved_vcfg = ((self.model_profile.get('hub') or {}).get('vendors') or {}).get(vid, {})
+        spec = CATALOG_BY_ID.get(vid, {})
+        url = str(payload.get('url') or saved_vcfg.get('url') or spec.get('default_url') or '').strip()
+        key = payload.get('key')
+        if key is None:
+            key = str(saved_vcfg.get('key') or '')
+        else:
+            key = str(key)
+        protocol = str(payload.get('protocol') or saved_vcfg.get('protocol') or spec.get('protocol') or 'openai')
+        current_model = str(payload.get('model') or saved_vcfg.get('model') or '').strip()
+        return discover_vendor_models(
+            vendor_id=vid, url=url, key=key, protocol=protocol, current_model=current_model,
+        )
 
     def get_equipment_settings(self):
         with self._lock:

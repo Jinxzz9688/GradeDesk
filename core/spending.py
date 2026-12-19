@@ -31,15 +31,34 @@ def request_stopped(config):
         return bool(config.get('_meter',{}).get('stopped'))
 
 
+def request_profile(config):
+    """Only settings that affect a reply, excluding credentials and task limits."""
+    return {'provider': config.get('provider'), 'protocol': config.get('protocol', 'openai'),
+            'thinking': config.get('thinking_mode', 'off'), 'url': config.get('url'),
+            'model': config.get('model'), 'options': request_options(config)}
+
+
+def signature_key(signature):
+    return hashlib.sha256(json.dumps(signature, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
 def guarded_call(config,prompt,pages,transport):
     init_request_runtime(config)
-    signature={'version':2,'system':config.get('_system'),'provider':config.get('provider'),'url':config.get('url'),'model':config.get('model'),'options':request_options(config),'prompt':prompt,'pages':[(p.get('tag'),p.get('name'),image_base64_hash(p)) for p in pages]}
+    signature={'version':2,'system':config.get('_system'),**request_profile(config),
+               'prompt':prompt,'pages':[(p.get('tag'),p.get('name'),image_base64_hash(p)) for p in pages]}
     if config.get('_cache_namespace'):signature['namespace']=config['_cache_namespace']
-    key=hashlib.sha256(json.dumps(signature,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+    key=signature_key(signature)
     cache=config.setdefault('_cache',{});meter=config.setdefault('_meter',{'calls':0,'tokens':0})
     lock=config.get('_request_lock') or nullcontext()
     flights=config.get('_inflight')
     owner=None
+    # Older projects included the entire route in every request key. Consult
+    # that namespace only for identical requests on the original route.
+    legacy_namespace = config.get('_legacy_cache_namespace')
+    if legacy_namespace and key not in cache and cache:
+        legacy_key = signature_key({**signature, 'namespace': legacy_namespace})
+        if legacy_key in cache:
+            key = legacy_key
     while True:
         with lock:
             if key in cache:
@@ -105,7 +124,9 @@ def network_attempts(config,prompt,pages,transport,meter,lock):
                 if meter['calls']>=config.get('max_calls',20) or meter['tokens']>=config.get('token_stop',100000):
                     meter['stopped']=True
                     limit='请求次数上限' if meter['calls']>=config.get('max_calls',20) else '累计 token 停止线'
-                    raise SpendingStop(f'达到本次{limit}，已停止新的付费调用。已完成请求可复用缓存。')
+                    msg=f'达到本次{limit}，已停止新的付费调用。已完成请求可复用缓存。'
+                    meter['stop_reason']=msg
+                    raise SpendingStop(msg)
                 meter['calls']+=1
                 number=meter['calls']
             status(1)
