@@ -110,10 +110,40 @@ PY
 
 echo ">>> [4/4] 构建独立版 macOS Tauri .app 与 .dmg..."
 BUNDLES="${GRADEDESK_MAC_BUNDLES:-app,dmg}"
-(
-  cd "$DESKTOP_DIR"
-  pnpm tauri build --config src-tauri/tauri.standalone.conf.json --bundles "$BUNDLES"
-)
+MACOS_BUNDLE_DIR="$DESKTOP_DIR/src-tauri/target/release/bundle/macos"
+DMG_BUNDLE_DIR="$DESKTOP_DIR/src-tauri/target/release/bundle/dmg"
+rm -f "$MACOS_BUNDLE_DIR"/rw.*.GradeDesk_*.dmg 2>/dev/null || true
+
+if [[ "$BUNDLES" == *"dmg"* ]]; then
+  (
+    cd "$DESKTOP_DIR"
+    pnpm tauri build --config src-tauri/tauri.standalone.conf.json --bundles app
+  )
+  codesign --force --deep --sign - "$MACOS_BUNDLE_DIR/GradeDesk.app"
+  codesign --verify --deep --strict "$MACOS_BUNDLE_DIR/GradeDesk.app"
+  ARCH_TAG="$(uname -m)"
+  [ "$ARCH_TAG" = "arm64" ] && ARCH_TAG="aarch64"
+  APP_VERSION="$("$VENV_PY" -c "from core.version import APP_VERSION; print(APP_VERSION)")"
+  DMG_OUT="$DMG_BUNDLE_DIR/GradeDesk_${APP_VERSION}_${ARCH_TAG}.dmg"
+  mkdir -p "$DMG_BUNDLE_DIR"
+  STAGE_DMG="$(mktemp -d "${TMPDIR:-/tmp}/gradedesk_dmg.XXXXXX")"
+  trap 'rm -rf "$STAGE_DMG"' EXIT
+  cp -R "$MACOS_BUNDLE_DIR/GradeDesk.app" "$STAGE_DMG/GradeDesk.app"
+  ln -s /Applications "$STAGE_DMG/Applications"
+  rm -f "$DMG_OUT"
+  hdiutil create -volname "GradeDesk" -srcfolder "$STAGE_DMG" -ov -format UDZO "$DMG_OUT"
+  rm -rf "$STAGE_DMG"
+  trap - EXIT
+else
+  (
+    cd "$DESKTOP_DIR"
+    pnpm tauri build --config src-tauri/tauri.standalone.conf.json --bundles "$BUNDLES"
+  )
+  if [ -d "$MACOS_BUNDLE_DIR/GradeDesk.app" ]; then
+    codesign --force --deep --sign - "$MACOS_BUNDLE_DIR/GradeDesk.app"
+    codesign --verify --deep --strict "$MACOS_BUNDLE_DIR/GradeDesk.app"
+  fi
+fi
 
 echo ">>> 独立版 macOS 分发包构建完成："
 ls -lh "$DESKTOP_DIR/src-tauri/target/release/bundle/macos/" 2>/dev/null || true

@@ -48,7 +48,21 @@ fn find_bundled_backend(resource_dir: Option<&Path>) -> Option<PathBuf> {
     } else {
         "gradedesk-backend"
     };
+    let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(dir) = resource_dir {
+        dirs.push(dir.to_path_buf());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for resolved in [Some(exe.clone()), exe.canonicalize().ok()].into_iter().flatten() {
+            if let Some(exe_dir) = resolved.parent() {
+                dirs.push(exe_dir.to_path_buf());
+                if let Some(contents_dir) = exe_dir.parent() {
+                    dirs.push(contents_dir.join("Resources"));
+                }
+            }
+        }
+    }
+    for dir in dirs {
         for rel in [
             Path::new("backend").join(bin_name),
             Path::new("resources").join("backend").join(bin_name),
@@ -77,9 +91,12 @@ fn candidate_project_roots() -> Vec<PathBuf> {
             roots.push(ancestor.to_path_buf());
         }
     }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir.parent().and_then(Path::parent) {
-        roots.push(repo_root.to_path_buf());
+    #[cfg(debug_assertions)]
+    {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if let Some(repo_root) = manifest_dir.parent().and_then(Path::parent) {
+            roots.push(repo_root.to_path_buf());
+        }
     }
     roots
 }

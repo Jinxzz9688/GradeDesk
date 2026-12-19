@@ -1,5 +1,6 @@
 """Canonical template coordinates and per-student handwriting marks."""
 import copy
+import re
 from core.marks import CHECK_VERDICTS, DECIDED, valid_box,padded,variant
 from core.geometry import check_box
 from core.answer_location import ink_row_center,print_candidate
@@ -12,6 +13,27 @@ def seed_layout(questions):
             b=q['write_box'];q.setdefault('anchor',[(b[0]+b[2])/2,(b[1]+b[3])/2])
             if 'ink_row_y' in q:q['ink_row_y']=ink_row_center(q)
     return questions
+
+def apply_manual_box(q, key, box, *, keep_read_region=False):
+    """Apply a manually adjusted question box and clear stale auto-detected sub-regions."""
+    if box is None:
+        q.pop(key, None)
+    else:
+        q[key] = [round(float(x), 5) for x in box]
+    if not keep_read_region and key != 'number_bbox':
+        q.pop('read_region', None)
+    q['layout_source'] = 'manual'
+    q.pop('auto_layout_note', None)
+    if key == 'write_box':
+        q.pop('choice_slot_box', None)
+        q.pop('ink_row_y', None)
+        q.pop('slot_box', None)
+        if valid_box(q.get('write_box')):
+            b = q['write_box']
+            q['anchor'] = [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]
+        else:
+            q.pop('anchor', None)
+    return q
 
 def relative_box(b,source,target):
     if not all(valid_box(x) for x in (b,source,target)):return None
@@ -28,8 +50,34 @@ def choice_mark_box(center,paper,ink=None):
     dy=min(max(4,min(9,ih+1.5))/(2*h),y,1-y)
     return [x-dx,y-dy,x+dx,y+dy]
 
+_CHOICE_REASON_RE = re.compile(r'学生选\s*([A-Za-z])\s*[，,]\s*参考选项\s*([A-Za-z])')
+
+
+def verdict_contradicts_reading(r):
+    """Detect contradictions between saved transcription, verdict, and choice reason."""
+    if r.get('transcription_needs_verdict'):
+        return True
+    if r.get('teacher_verdict'):
+        return False
+    raw = (r.get('transcription') or '').strip()
+    if r.get('is_blank') and raw and r.get('teacher_transcription'):
+        return True
+    m = _CHOICE_REASON_RE.search(str(r.get('reason') or ''))
+    if m:
+        from core.choices import single_letter
+        stated_pick, stated_key = m[1].upper(), m[2].upper()
+        actual_pick = single_letter(raw)
+        if actual_pick and actual_pick != stated_pick:
+            return True
+        expected_verdict = 'correct' if stated_pick == stated_key else 'incorrect'
+        if r.get('verdict') in DECIDED and r.get('verdict') != expected_verdict:
+            return True
+    return False
+
+
 def answer_needs_review(r):
     if r.get('verdict')=='needs_review':return True
+    if verdict_contradicts_reading(r):return True
     if r.get('teacher_verdict') and r.get('reviewed'):return False
     if r.get('revision_state')=='ambiguous' and not valid_box(r.get('final_answer_bbox')):
         return True
@@ -189,9 +237,10 @@ def ink_location_needs_review(r,q):
     return state not in ('ink','no_ink') or (state=='no_ink' and not r.get('is_blank'))
 
 def review_issue(r):
-    return bool(answer_needs_review(r) or r.get('position_pending') or r.get('geometry_review'))
+    return bool(r.get('region_stale') or answer_needs_review(r) or r.get('position_pending') or r.get('geometry_review'))
 
 def output_issue(r):
+    if r.get('region_stale'):return '题框已调整，待重批'
     if (r.get('position_pending') or r.get('geometry_review') or
             ('mark_box' in r and not valid_box(r['mark_box']))):return '位置待确认'
     if answer_needs_review(r) or r.get('verdict') not in DECIDED:return '答案待判断'
@@ -209,7 +258,7 @@ def approve_clear(project,bid,require_calibration=True):
         if run.get('coordinate_space')!='template':continue
         for r in run['results']:
             if (not require_calibration or calibration_valid(project,bid,r['page'])) and not review_issue(r) and not r.get('reviewed') and ('mark_box' not in r or valid_box(r['mark_box'])):
-                r['reviewed']=True;count+=1
+                r['reviewed']=True;r['auto_approved']=True;count+=1
     return count
 
 def ensure_template_layout(config,questions,pages,record,progress):

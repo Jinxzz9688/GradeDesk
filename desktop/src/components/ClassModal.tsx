@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Archive, ArchiveRestore, FileSpreadsheet, Plus, Trash2, UserPlus } from 'lucide-react';
+import { AlertTriangle, Archive, ArchiveRestore, FileSpreadsheet, Plus, Trash2, UserPlus } from 'lucide-react';
 import { api, pickOpenFile } from '../api';
-import type { Classroom, Student } from '../types';
+import type { Classroom, RosterPreviewResponse, Student } from '../types';
 import { Modal } from './Modal';
 
 interface ClassModalProps {
@@ -20,6 +20,12 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
   const [dirtyStudents, setDirtyStudents] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pendingImport, setPendingImport] = useState<{
+    path: string;
+    preview: RosterPreviewResponse;
+    sheetName: string;
+    allowConflicts: boolean;
+  } | null>(null);
 
   const selected = classes.find((c) => c.id === selectedId) ?? null;
 
@@ -43,7 +49,10 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
   }
 
   useEffect(() => {
-    if (open) void refresh(selectedId);
+    if (open) {
+      setPendingImport(null);
+      void refresh(selectedId);
+    }
   }, [open]);
 
   function selectClass(item: Classroom) {
@@ -51,6 +60,7 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
     setRenameText(item.name);
     setStudents(item.students.map((s) => ({ ...s })));
     setDirtyStudents(false);
+    setPendingImport(null);
     setError(null);
   }
 
@@ -94,16 +104,36 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
     }
   }
 
+  async function commitImportRoster(path: string, sheetName: string, allowConflicts: boolean) {
+    if (!selected) return;
+    setError(null);
+    try {
+      const res = await api.importRoster(selected.id, path, sheetName, allowConflicts);
+      setPendingImport(null);
+      await refresh(selected.id);
+      await onUpdated();
+      onNotify(`已从「${res.sheet}」导入 ${res.count} 名学生`);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+
   async function handleImportRoster() {
     if (!selected) return;
     const path = await pickOpenFile('选择名单 Excel 或 CSV', ['xlsx', 'csv']);
     if (!path) return;
     setError(null);
+    setPendingImport(null);
     try {
-      const res = await api.importRoster(selected.id, path);
-      await refresh(selected.id);
-      await onUpdated();
-      onNotify(`已从「${res.sheet}」导入 ${res.count} 名学生`);
+      const preview = await api.previewRoster(selected.id, path);
+      const validSheets = preview.sheets.filter((s) => !s.error);
+      if (preview.sheets.length === 1 && validSheets.length === 1 && validSheets[0].conflicts.length === 0) {
+        await commitImportRoster(path, validSheets[0].name, false);
+        return;
+      }
+      const matched = validSheets.find((s) => s.name === selected.name);
+      const defaultSheet = matched?.name ?? validSheets[0]?.name ?? preview.sheets[0]?.name ?? '';
+      setPendingImport({ path, preview, sheetName: defaultSheet, allowConflicts: false });
     } catch (e) {
       setError((e as Error).message);
     }
@@ -286,6 +316,127 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
                   </button>
                 </div>
               </div>
+
+              {pendingImport && (() => {
+                const chosenSheet = pendingImport.preview.sheets.find((s) => s.name === pendingImport.sheetName);
+                const hasConflicts = Boolean(chosenSheet && chosenSheet.conflicts.length > 0);
+                const canConfirm = Boolean(chosenSheet && !chosenSheet.error && (!hasConflicts || pendingImport.allowConflicts));
+                return (
+                  <div className="mb-3 rounded-xl border border-amber-200 bg-amber-50/80 p-3.5 text-xs text-slate-700">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                        <span>确认导入工作表到「{pendingImport.preview.class_name}」</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setPendingImport(null)}
+                        className="text-slate-400 hover:text-slate-700"
+                      >
+                        取消
+                      </button>
+                    </div>
+                    <p className="mt-1 truncate text-[11px] text-slate-500">{pendingImport.path}</p>
+                    <div className="mt-2.5 max-h-36 space-y-1.5 overflow-y-auto">
+                      {pendingImport.preview.sheets.map((sh) => {
+                        const checked = sh.name === pendingImport.sheetName;
+                        return (
+                          <label
+                            key={sh.name}
+                            className={`flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-1.5 ${
+                              checked ? 'border-teal-500 bg-white' : 'border-amber-200/70 bg-white/60 hover:bg-white'
+                            }`}
+                          >
+                            <input
+                              type="radio"
+                              name="roster-sheet"
+                              checked={checked}
+                              disabled={Boolean(sh.error)}
+                              onChange={() =>
+                                setPendingImport((prev) =>
+                                  prev ? { ...prev, sheetName: sh.name, allowConflicts: false } : prev,
+                                )
+                              }
+                              className="mt-0.5 accent-[#0D9488]"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-medium text-slate-900">{sh.name}</span>
+                                {!sh.error && <span className="text-slate-500">{sh.count} 人</span>}
+                                {sh.conflicts.length > 0 && (
+                                  <span className="rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-medium text-red-700">
+                                    {sh.conflicts.length} 处学号冲突
+                                  </span>
+                                )}
+                              </div>
+                              {sh.error ? (
+                                <div className="mt-0.5 text-[11px] text-red-600">{sh.error}</div>
+                              ) : (
+                                sh.samples.length > 0 && (
+                                  <div className="mt-0.5 text-[11px] text-slate-400">
+                                    示例：{sh.samples.join('、')}
+                                  </div>
+                                )
+                              )}
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                    {hasConflicts && chosenSheet && (
+                      <div className="mt-2.5 rounded-lg border border-red-200 bg-red-50 p-2.5 text-[11px] text-red-700">
+                        <div className="font-medium">以下学号与现有学生姓名不一致，继续覆盖可能导致历史成绩归档错配：</div>
+                        <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                          {chosenSheet.conflicts.slice(0, 6).map((c) => (
+                            <li key={`${c.number}-${c.incoming_name}`}>
+                              {c.number} 号：原「{c.previous_name}」→ 新「{c.incoming_name}」
+                            </li>
+                          ))}
+                          {chosenSheet.conflicts.length > 6 && (
+                            <li>…等共 {chosenSheet.conflicts.length} 处冲突</li>
+                          )}
+                        </ul>
+                        <label className="mt-2 flex cursor-pointer items-center gap-1.5 font-medium text-red-800">
+                          <input
+                            type="checkbox"
+                            checked={pendingImport.allowConflicts}
+                            onChange={(e) =>
+                              setPendingImport((prev) =>
+                                prev ? { ...prev, allowConflicts: e.target.checked } : prev,
+                              )
+                            }
+                            className="accent-red-600"
+                          />
+                          我已核对班级与学号，确认按新名单覆盖
+                        </label>
+                      </div>
+                    )}
+                    <div className="mt-2.5 flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setPendingImport(null)}
+                        className="rounded-lg border border-slate-300 bg-white px-3 py-1 font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!canConfirm}
+                        onClick={() =>
+                          void commitImportRoster(
+                            pendingImport.path,
+                            pendingImport.sheetName,
+                            pendingImport.allowConflicts,
+                          )
+                        }
+                        className="rounded-lg bg-[#0D9488] px-3 py-1 font-medium text-white hover:bg-[#0F766E] disabled:opacity-40"
+                      >
+                        确认导入
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="flex-1 overflow-y-auto rounded-xl border border-slate-200">
                 <table className="w-full border-collapse text-sm">

@@ -494,7 +494,7 @@ def local_retry_candidates(run,questions):
     audited=run.get('dual_review',{}).get('items',{})
     return [r for r in run.get('results',()) if review_issue(r) and has_choice_rubric(byid.get(r['id'],{}))
             and single_letter(r.get('transcription')) and not any(r.get(k) for k in
-            ('tf_status','reviewed','teacher_verdict','manual_mark','revision_state','other_choice_box','source_location_conflict','model_request_failed'))
+            ('tf_status','reviewed','teacher_verdict','teacher_transcription','manual_mark','revision_state','other_choice_box','source_location_conflict','model_request_failed'))
             and audited.get(r['id'],{}).get('state')!='conflict']
 
 
@@ -533,7 +533,7 @@ def recheck_saved_choices(run,questions,templates,paper):
             competing={k:b for group in lines.values() if len(group)>=3 for k,b in group.items()}
             for r in run['results']:
                 key=r['id']
-                if (key not in competing or any(r.get(k) for k in ('teacher_verdict','manual_mark','reviewed'))
+                if (key not in competing or any(r.get(k) for k in ('teacher_verdict','teacher_transcription','manual_mark','reviewed'))
                     or (r.get('revision_state')=='replaced' and valid_box(r.get('final_answer_bbox')))):continue
                 r.update(other_choice_box=competing[key],verdict='needs_review',
                          reason='本组多行均在框外另写了选项，需核对最终保留的作答')

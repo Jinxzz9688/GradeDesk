@@ -12,6 +12,10 @@ if not exist "%VENV_PY%" (
   echo [ERROR] .venv not found. Create Python 3.12 venv and install requirements.txt first.
   exit /b 1
 )
+if not exist "%DESKTOP_DIR%\src-tauri\icons\icon.ico" (
+  echo [ERROR] Missing desktop\src-tauri\icons\icon.ico required for Windows Tauri bundling.
+  exit /b 1
+)
 
 echo ^>^>^> [1/3] Checking PyInstaller and local OCR models...
 "%VENV_PY%" -m pip install -q pyinstaller==6.16.0

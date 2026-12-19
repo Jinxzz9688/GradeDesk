@@ -169,9 +169,11 @@ def corner_marks(project,run,rows=None):
         target=[max(x,u-5.2/width),max(y,v-4.2/height),u,v]
         ellipse=row.get('verdict')=='incorrect' and row['page'] not in project.get('legacy_corner_pages',[])
         if ellipse:target=list(box)
-        if row.get('corner_target')==target and row.get('manual_mark'):continue
         if row.get('manual_mark') and valid_box(row.get('mark_box')):
-            row.setdefault('previous_manual_box',row['mark_box'][:])
-            row.pop('manual_mark',None)
+            if row.get('corner_target') is None or row.get('corner_target') == target:
+                row['corner_target'] = target[:]
+                continue
+            row.setdefault('previous_manual_box', row['mark_box'][:])
+            row.pop('manual_mark', None)
         row.update(mark_box=target,corner_target=target[:],mark_target='答题框' if ellipse else '题框右下角',
                    geometry_note='错题圈贴合答题框' if ellipse else '批注固定在本题答题框右下角')

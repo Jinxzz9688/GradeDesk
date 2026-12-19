@@ -8,12 +8,13 @@ import {
   Sparkles,
   Users,
 } from 'lucide-react';
-import type { Classroom, RecentProject, WorkspaceState } from '../types';
+import type { Classroom, DraftInfo, RecentProject, WorkspaceState } from '../types';
 
 interface HomeViewProps {
   state: WorkspaceState;
   classes: Classroom[];
   recent: RecentProject[];
+  draft: DraftInfo | null;
   busy: boolean;
   onSelectWorkingClass: (classId: string) => void;
   onNewProject: () => void;
@@ -29,6 +30,7 @@ export function HomeView({
   state,
   classes,
   recent,
+  draft,
   busy,
   onSelectWorkingClass,
   onNewProject,
@@ -73,6 +75,22 @@ export function HomeView({
       </div>
 
       {/* Working Class Bar */}
+      {draft?.exists && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-5 py-3 text-sm text-amber-900">
+          <span>
+            检测到一份未保存的历史草稿（{draft.questions ?? 0} 题，{draft.submissions ?? 0} 份作业）。
+          </span>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onOpenRecent(draft.path)}
+            className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50"
+          >
+            恢复草稿
+          </button>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-5 py-3.5 shadow-2xs">
         <div className="flex flex-wrap items-center gap-3">
           <span className="text-sm font-medium text-slate-600">常用班级</span>

@@ -40,9 +40,11 @@ class TaskManager:
         self._lock = Lock()
         self._tasks: dict[str, TaskRecord] = {}
 
-    def submit(self, kind: str, fn):
+    def submit(self, kind: str, fn, *, on_start=None, on_finish=None):
         task_id = uuid.uuid4().hex
         rec = TaskRecord(id=task_id, kind=kind)
+        if on_start is not None:
+            on_start(task_id)
         with self._lock:
             self._tasks[task_id] = rec
             if len(self._tasks) > 100:
@@ -85,6 +87,9 @@ class TaskManager:
                     rec.message = str(exc) or '任务执行失败'
                     rec.updated_at = time.time()
                     rec.changed_event.set()
+            finally:
+                if on_finish is not None:
+                    on_finish(task_id)
 
         self._pool.submit(runner)
         return rec.snapshot()

@@ -13,18 +13,19 @@ import {
   Sparkles,
   Users,
 } from 'lucide-react';
-import { api, getBackendConfig, pickOpenFile, pickSaveFile, waitForBackend } from './api';
+import { ApiError, api, getBackendConfig, pickOpenFile, pickSaveFile, waitForBackend } from './api';
 import { ClassModal } from './components/ClassModal';
 import { EquipmentModal } from './components/EquipmentModal';
 import { HomeView } from './components/HomeView';
 import { LearningModal } from './components/LearningModal';
+import { Modal } from './components/Modal';
 import { ModelsModal } from './components/ModelsModal';
 import { Step1SetupView } from './components/Step1SetupView';
 import { Step2AnswersView } from './components/Step2AnswersView';
 import { Step3GradingView } from './components/Step3GradingView';
 import { Step4ReviewView } from './components/Step4ReviewView';
 import { Step5PrintView } from './components/Step5PrintView';
-import type { BackendConfig, Classroom, RecentProject, SystemInfo, WorkspaceState } from './types';
+import type { BackendConfig, Classroom, DraftInfo, RecentProject, SystemInfo, WorkspaceState } from './types';
 
 type ActiveView = 'home' | number;
 
@@ -34,6 +35,7 @@ export default function App() {
   const [state, setState] = useState<WorkspaceState | null>(null);
   const [classes, setClasses] = useState<Classroom[]>([]);
   const [recent, setRecent] = useState<RecentProject[]>([]);
+  const [draft, setDraft] = useState<DraftInfo | null>(null);
 
   const [view, setView] = useState<ActiveView>('home');
   const [bootError, setBootError] = useState<string | null>(null);
@@ -44,6 +46,12 @@ export default function App() {
   const [learningOpen, setLearningOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [equipmentOpen, setEquipmentOpen] = useState(false);
+  const [conflict, setConflict] = useState<{
+    message: string;
+    code?: string;
+    targetPath: string | null;
+    pendingAction: 'save' | 'open' | 'new';
+  } | null>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -56,14 +64,16 @@ export default function App() {
   }, [toast]);
 
   const refreshAll = useCallback(async () => {
-    const [nextState, nextClasses, nextRecent] = await Promise.all([
+    const [nextState, nextClasses, nextRecent, nextDraft] = await Promise.all([
       api.projectState(),
       api.listClasses(false),
       api.recentProjects(),
+      api.draftInfo().catch(() => null),
     ]);
     setState(nextState);
     setClasses(nextClasses.items);
     setRecent(nextRecent.items);
+    setDraft(nextDraft?.exists ? nextDraft : null);
   }, []);
 
   useEffect(() => {
@@ -98,13 +108,27 @@ export default function App() {
     }
   }
 
-  async function handleNewProject() {
-    await withBusy(async () => {
-      const next = await api.newProject();
+  async function handleNewProject(discardUnsaved = false) {
+    setBusy(true);
+    try {
+      const next = await api.newProject(discardUnsaved);
+      setConflict(null);
       setState(next);
       setView(0);
       notify('已新建空白作业项目');
-    });
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && !discardUnsaved) {
+        if (e.code === 'task_busy') {
+          notify(e.message);
+        } else {
+          setConflict({ message: e.message, code: e.code, targetPath: state?.project.path ?? null, pendingAction: 'new' });
+        }
+      } else {
+        notify(`操作失败：${(e as Error).message}`);
+      }
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function handleOpenPicker() {
@@ -113,15 +137,31 @@ export default function App() {
     await handleOpenRecent(path);
   }
 
-  async function handleOpenRecent(path: string) {
-    await withBusy(async () => {
-      const next = await api.openProject(path);
+  async function handleOpenRecent(path: string, discardUnsaved = false) {
+    setBusy(true);
+    try {
+      const next = await api.openProject(path, discardUnsaved);
+      setConflict(null);
       setState(next);
-      const rec = await api.recentProjects();
+      const [rec, nextDraft] = await Promise.all([api.recentProjects(), api.draftInfo().catch(() => null)]);
       setRecent(rec.items);
+      setDraft(nextDraft?.exists ? nextDraft : null);
       setView(0);
-      notify(`已打开：${next.project.name}`);
-    });
+      const notice = next.notices?.length ? `（提示：${next.notices.join('；')}）` : '';
+      notify(`已打开：${next.project.name}${notice}`);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && !discardUnsaved) {
+        if (e.code === 'task_busy') {
+          notify(e.message);
+        } else {
+          setConflict({ message: e.message, code: e.code, targetPath: path, pendingAction: 'open' });
+        }
+      } else {
+        notify(`操作失败：${(e as Error).message}`);
+      }
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function handleSave(saveAs = false) {
@@ -135,13 +175,27 @@ export default function App() {
       if (!picked) return;
       targetPath = picked;
     }
-    await withBusy(async () => {
+    setBusy(true);
+    try {
       const next = await api.saveProject(targetPath);
+      setConflict(null);
       setState(next);
       const rec = await api.recentProjects();
       setRecent(rec.items);
       notify(`已保存：${next.project.name}`);
-    });
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && !saveAs) {
+        if (e.code === 'task_busy') {
+          notify(e.message);
+        } else {
+          setConflict({ message: e.message, code: e.code, targetPath: state?.project.path ?? null, pendingAction: 'save' });
+        }
+      } else {
+        notify(`操作失败：${(e as Error).message}`);
+      }
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function handleWorkingClass(classId: string) {
@@ -365,6 +419,7 @@ export default function App() {
               state={state}
               classes={classes}
               recent={recent}
+              draft={draft}
               busy={busy}
               onSelectWorkingClass={(cid) => void handleWorkingClass(cid)}
               onNewProject={() => void handleNewProject()}
@@ -459,6 +514,59 @@ export default function App() {
         onSaved={refreshAll}
         onNotify={notify}
       />
+      <Modal
+        open={Boolean(conflict)}
+        title={conflict?.code === 'review_sidecar_conflict' ? '检测到待合并的外部批注' : '检测到项目文件冲突'}
+        subtitle={
+          conflict?.code === 'review_sidecar_conflict'
+            ? '其他窗口写入了新的教师批注记录（.review.json），为防止丢失已暂停覆盖，请选择处理方式：'
+            : '磁盘上的项目文件已被其他窗口更新，请选择处理方式：'
+        }
+        widthClass="max-w-lg"
+        onClose={() => setConflict(null)}
+        footer={
+          <div className="flex flex-wrap justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setConflict(null)}
+              className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            >
+              取消
+            </button>
+            {conflict?.targetPath && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  const target = conflict.targetPath!;
+                  const action = conflict.pendingAction;
+                  if (action === 'new') {
+                    void handleNewProject(true);
+                  } else {
+                    void handleOpenRecent(target, true);
+                  }
+                }}
+                className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-1.5 text-sm font-medium text-red-700 hover:bg-red-100 disabled:opacity-50"
+              >
+                {conflict.pendingAction === 'new' ? '放弃未保存修改并新建' : '放弃本地修改，重新加载磁盘版本'}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setConflict(null);
+                void handleSave(true);
+              }}
+              className="rounded-lg bg-[#0D9488] px-3.5 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+            >
+              另存为当前版本
+            </button>
+          </div>
+        }
+      >
+        <p className="text-sm leading-relaxed text-slate-700">{conflict?.message}</p>
+      </Modal>
     </div>
   );
 }

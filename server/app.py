@@ -10,7 +10,8 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from core.platform_utils import open_path, open_print_settings
-from server.session import WorkspaceSession
+from core.version import APP_VERSION
+from server.session import ProjectConflictError, WorkspaceSession
 from server.tasks import TaskManager
 from server import review_print_ops as rp
 from server import workflow_ops as wf
@@ -18,6 +19,11 @@ from server import workflow_ops as wf
 
 class OpenProjectBody(BaseModel):
     path: str
+    discard_unsaved: bool = False
+
+
+class NewProjectBody(BaseModel):
+    discard_unsaved: bool = False
 
 
 class SaveProjectBody(BaseModel):
@@ -43,6 +49,11 @@ class UpdateStudentsBody(BaseModel):
 class ImportRosterBody(BaseModel):
     path: str
     sheet_name: str | None = None
+    allow_conflicts: bool = False
+
+
+class PreviewRosterBody(BaseModel):
+    path: str
 
 
 class EquipmentBody(BaseModel):
@@ -151,6 +162,14 @@ class FacePdfBody(BaseModel):
     reverse: bool = False
 
 
+class DuplexPdfBody(BaseModel):
+    batch_id: str
+    action: str = 'preview'
+    folder: str | None = None
+    mode: str = 'duplexlong'
+    reverse: bool = False
+
+
 class CalibrationProbeBody(BaseModel):
     direct_print: bool = False
 
@@ -204,7 +223,7 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
         finally:
             tasks.shutdown()
 
-    app = FastAPI(title='GradeDesk Local Core Service', version='2.0.0', lifespan=lifespan)
+    app = FastAPI(title='GradeDesk Local Core Service', version=APP_VERSION, lifespan=lifespan)
     app.state.session = session
     app.state.tasks = tasks
     app.state.token = token
@@ -232,9 +251,15 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
                 return JSONResponse(status_code=401, content={'detail': '未授权的本地请求'})
         return await call_next(request)
 
+    @app.exception_handler(ProjectConflictError)
+    async def handle_project_conflict(_request: Request, exc: ProjectConflictError):
+        return JSONResponse(status_code=409, content={'detail': str(exc), 'code': exc.code})
+
     def _run(fn):
         try:
             return fn()
+        except ProjectConflictError:
+            raise
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -275,13 +300,18 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
     def recent_projects():
         return {'items': session.recent_projects()}
 
+    @app.get('/api/projects/draft')
+    def draft_info():
+        return session.draft_info()
+
     @app.post('/api/projects/new')
-    def create_project():
-        return _run(session.new_assignment)
+    def create_project(body: NewProjectBody | None = None):
+        discard = bool(body and body.discard_unsaved)
+        return _run(lambda: session.new_assignment(discard_unsaved=discard))
 
     @app.post('/api/projects/open')
     def open_project(body: OpenProjectBody):
-        return _run(lambda: session.open_project(body.path))
+        return _run(lambda: session.open_project(body.path, discard_unsaved=body.discard_unsaved))
 
     @app.post('/api/projects/save')
     def save_project(body: SaveProjectBody):
@@ -311,9 +341,15 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
     def update_students(class_id: str, body: UpdateStudentsBody):
         return _run(lambda: session.update_students(class_id, body.students))
 
+    @app.post('/api/classes/{class_id}/preview-roster')
+    def preview_roster(class_id: str, body: PreviewRosterBody):
+        return _run(lambda: session.preview_class_roster(class_id, body.path))
+
     @app.post('/api/classes/{class_id}/import-roster')
     def import_roster(class_id: str, body: ImportRosterBody):
-        return _run(lambda: session.import_class_roster(class_id, body.path, body.sheet_name))
+        return _run(lambda: session.import_class_roster(
+            class_id, body.path, body.sheet_name, allow_conflicts=body.allow_conflicts,
+        ))
 
     @app.get('/api/settings/models')
     def get_model_settings():
@@ -548,6 +584,13 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
     def print_face_pdf(body: FacePdfBody):
         return _run(lambda: rp.run_face_pdf(
             session, batch_id=body.batch_id, side=body.side, action=body.action,
+            folder=body.folder, mode=body.mode, reverse=body.reverse,
+        ))
+
+    @app.post('/api/print/duplex-pdf')
+    def print_duplex_pdf(body: DuplexPdfBody):
+        return _run(lambda: rp.run_duplex_pdf(
+            session, batch_id=body.batch_id, action=body.action,
             folder=body.folder, mode=body.mode, reverse=body.reverse,
         ))
 

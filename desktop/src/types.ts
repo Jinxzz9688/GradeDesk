@@ -78,6 +78,34 @@ export interface RecentProject {
   saved_at: string;
 }
 
+export interface DraftInfo {
+  exists: boolean;
+  path: string;
+  project_id?: string;
+  questions?: number;
+  submissions?: number;
+}
+
+export interface RosterConflict {
+  number: string;
+  previous_name: string;
+  incoming_name: string;
+}
+
+export interface RosterSheetPreview {
+  name: string;
+  count: number;
+  samples: string[];
+  conflicts: RosterConflict[];
+  error: string | null;
+}
+
+export interface RosterPreviewResponse {
+  class_id: string;
+  class_name: string;
+  sheets: RosterSheetPreview[];
+}
+
 export interface Student {
   id: string;
   number: string;
@@ -390,10 +418,13 @@ export interface PrintJobRecord {
   id: string;
   batch_id: string;
   side: number;
+  mode?: string;
   path: string;
   order: { 输出序号: number; 纸张编号: string; 面: string }[];
   status: string;
   revision: number;
+  stale?: boolean;
+  stale_reason?: string;
 }
 
 export interface PrintState {

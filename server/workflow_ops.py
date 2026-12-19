@@ -6,6 +6,7 @@ import time
 import uuid
 
 from core.answers import confirm_rubric
+from core.app_state import invalidate_print_jobs
 from core.api_pool import batch_budget, concurrency, parse_keys
 from core.auto_review import grade_with_review
 from core.batching import (
@@ -22,10 +23,19 @@ from core.equipment import paper_mm, photo_order, read_photos
 from core.geometry import decode, encode, paper_ok
 from core.grading_modes import MODE_LABELS, OFFICIAL, RELAY_URL, connections as mode_connections
 from core.image_store import image_bytes
-from core.layout import review_issue, seed_layout
+from core.layout import apply_manual_box, review_issue, seed_layout
 from core.layout_approval import approve as approve_layout_signature, approved as layout_is_approved
 from core.marks import DECIDED, valid_box
-from core.regrade import merge_results, replay_scores, replay_spelling, retry_ids, select_work
+from core.project_store import project_id
+from core.regrade import (
+    merge_results,
+    reconcile_teacher_transcription,
+    replay_scores,
+    replay_spelling,
+    reshape_mark_for_verdict,
+    retry_ids,
+    select_work,
+)
 from core.review_cleanup import needs_saved_choice_check, recheck_saved_choices
 from core.roster_matcher import PAIR_FIELDS, apply_roster_results, pairing_locked, read_headers, roster_entries, switch_class
 from core.spending import SpendingStop, init_request_runtime, request_stopped
@@ -45,18 +55,35 @@ def _page_meta(page: dict, index: int) -> dict:
 
 
 def _checkpoint(session):
-    from core.project_store import write_project
-    session.dirty = True
-    if session.path is not None:
-        write_project(session.path, session.project)
-        session.dirty = False
-    else:
-        write_project(session.autosave_path, session.project)
+    return session.checkpoint()
+
+
+def _same_project_target(session, target_project, target_gen: int, target_pid: str) -> bool:
+    return session.same_project_target(target_project, target_gen, target_pid)
+
+
+def _submit_project_task(session, tasks, kind: str, work):
+    return tasks.submit(
+        kind,
+        work,
+        on_start=session.register_project_task,
+        on_finish=session.unregister_project_task,
+    )
 
 
 def _invalidate(session):
     session.project['revision'] = int(session.project.get('revision', 0)) + 1
     session.dirty = True
+
+
+def _effective_region(q: dict):
+    return (
+        q.get('read_region'),
+        q.get('write_box') or q.get('bbox'),
+        q.get('choice_slot_box'),
+        q.get('slot_box'),
+        q.get('ink_row_y'),
+    )
 
 
 def _build_base_config(session):
@@ -66,9 +93,12 @@ def _build_base_config(session):
     except (TypeError, ValueError):
         timeout = 600
     try:
-        token_limit = max(0, int(fields.get('token_limit') or 0))
+        token_raw = str(fields.get('token_limit') or '').strip()
+        token_stop = 5_000_000 if token_raw == '' else int(token_raw)
     except (TypeError, ValueError):
-        token_limit = 0
+        raise ValueError('Token 预算上限必须为正整数。')
+    if token_stop < 1:
+        raise ValueError('Token 预算上限必须大于 0。')
     call_raw = str(fields.get('call_limit') or '自动').strip()
     auto_calls = call_raw in ('', '自动')
     try:
@@ -91,7 +121,7 @@ def _build_base_config(session):
         'max_output_tokens': fields.get('max_output_tokens', '自动'),
         'max_calls': max_calls,
         '_auto_max_calls': auto_calls,
-        'max_tokens': token_limit,
+        'token_stop': token_stop,
         'parallel_limit': parallel_limit,
         '_meter': {'calls': 0, 'tokens': 0},
     }
@@ -164,44 +194,53 @@ def get_setup_state(session):
 
 def import_setup_files(session, *, kind: str, paths: list[str], teacher_reference: bool = False,
                        physical: bool = False, answer_key: bool = False):
+    from server.session import ProjectConflictError
     if kind not in ('blank', 'context'):
         raise ValueError('不支持的导入类型。')
     if not paths:
         raise ValueError('请至少选择一个文件。')
-    paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
-    pages = []
-    for raw in paths:
-        target = Path(raw).expanduser()
-        if not target.is_file():
-            raise FileNotFoundError(f'找不到文件：{target}')
-        pages.extend(load_pages(str(target)))
-    if not pages:
-        raise ValueError('所选文件中没有可导入的页面。')
-    if len(pages) > 12:
-        raise ValueError('单次最多导入 12 页，请按练习拆分。')
-    if physical and kind == 'blank':
-        from core.reference_pair import mark_blank_reference
-        for page in pages:
-            mark_blank_reference(page, paper)
-    if answer_key and kind == 'context':
-        for page in pages:
-            page['answer_key'] = True
-    with session._lock:
-        if kind == 'blank':
-            session.project['blank'] = pages
-            session.project['questions'] = []
-            session.project['submissions'] = []
-            session.project['runs'] = []
-            session.project['batches'] = []
-            session.project.pop('pending_scan', None)
-            session.project.pop('project_id', None)
-            session.project.pop('teacher_layout_approval', None)
-            session.project['teacher_answer_source'] = bool(teacher_reference)
-            _invalidate(session)
-        else:
-            session.project.setdefault('context', []).extend(pages)
-        _checkpoint(session)
-        return {'setup': get_setup_state(session), 'state': session.state_summary()}
+    with session.project_operation() as (target_project, target_gen, target_pid, op_token):
+        with session._lock:
+            if kind == 'blank':
+                session._ensure_no_active_project_task('替换试卷模板', exclude=op_token)
+            paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
+        pages = []
+        for raw in paths:
+            target = Path(raw).expanduser()
+            if not target.is_file():
+                raise FileNotFoundError(f'找不到文件：{target}')
+            pages.extend(load_pages(str(target)))
+        if not pages:
+            raise ValueError('所选文件中没有可导入的页面。')
+        if len(pages) > 12:
+            raise ValueError('单次最多导入 12 页，请按练习拆分。')
+        if physical and kind == 'blank':
+            from core.reference_pair import mark_blank_reference
+            for page in pages:
+                mark_blank_reference(page, paper)
+        if answer_key and kind == 'context':
+            for page in pages:
+                page['answer_key'] = True
+        with session._lock:
+            if not _same_project_target(session, target_project, target_gen, target_pid):
+                raise ProjectConflictError('项目已切换，试卷导入结果未写入当前项目。')
+            if kind == 'blank':
+                session._ensure_no_active_project_task('替换试卷模板', exclude=op_token)
+                session.project_generation += 1
+                session.project['blank'] = pages
+                session.project['questions'] = []
+                session.project['submissions'] = []
+                session.project['runs'] = []
+                session.project['batches'] = []
+                session.project.pop('pending_scan', None)
+                session.project.pop('project_id', None)
+                session.project.pop('teacher_layout_approval', None)
+                session.project['teacher_answer_source'] = bool(teacher_reference)
+                _invalidate(session)
+            else:
+                session.project.setdefault('context', []).extend(pages)
+            _checkpoint(session)
+            return {'setup': get_setup_state(session), 'state': session.state_summary()}
 
 
 def delete_setup_page(session, kind: str, index: int):
@@ -268,6 +307,9 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
         teacher = bool(session.project.get('teacher_answer_source', False))
         note_text = str(session.project.get('teacher_instructions', '')).strip()
         project_snapshot = {**session.project, 'blank': pages}
+        target_project = session.project
+        target_gen = session.project_generation
+        target_pid = project_id(session.project)
         flash_key = str(session.model_profile['fields'].get('mode_flash_key', '')).strip() or None
 
     def work(report, cancel):
@@ -321,6 +363,9 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
             obj['notes'] = (obj.get('notes') or '') + '\n' + summary
 
         with session._lock:
+            if not _same_project_target(session, target_project, target_gen, target_pid):
+                cancel.set()
+                return {'discarded': True, 'reason': '项目已切换，旧识别结果未写入当前项目。'}
             session.project.setdefault('records', []).extend(records)
             session.project.setdefault('drafts', []).append({'model': config['model'], 'data': copy.deepcopy(obj)})
             session.project['auto_layout_report'] = obj.get('layout_report', [])
@@ -343,7 +388,7 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
             _checkpoint(session)
             return {'question_count': len(session.project['questions'])}
 
-    return tasks.submit('analyze', work)
+    return _submit_project_task(session, tasks, 'analyze', work)
 
 
 # ───────────────────────── Step 2: Questions & Layout ─────────────────────────
@@ -413,39 +458,98 @@ def update_question(session, question_id: str, payload: dict):
             raise FileNotFoundError(f'找不到题目：{question_id}')
         blank_count = len(session.project.get('blank', []))
         updated = copy.deepcopy(target)
+        content_changed = False
         for text_field in ('group', 'label', 'type', 'prompt', 'answer', 'rubric', 'context_note'):
             if text_field in payload:
-                updated[text_field] = str(payload[text_field]).strip()
+                val = str(payload[text_field]).strip()
+                if updated.get(text_field, '') != val:
+                    updated[text_field] = val
+                    if text_field in ('prompt', 'answer', 'rubric', 'type'):
+                        content_changed = True
         if 'page' in payload:
-            updated['page'] = int(payload['page'])
+            new_page = int(payload['page'])
+            if updated.get('page') != new_page:
+                updated['page'] = new_page
+                content_changed = True
         if 'needs_context' in payload:
-            updated['needs_context'] = bool(payload['needs_context'])
+            new_missing = bool(payload['needs_context'])
+            if bool(updated.get('needs_context', False)) != new_missing:
+                updated['needs_context'] = new_missing
+                content_changed = True
         geometry_changed = False
+        region_changed = False
+        keep_read_region = 'read_region' in payload and payload['read_region'] is not None
         for box_field in ('write_box', 'number_bbox', 'bbox', 'read_region'):
             if box_field in payload:
                 val = payload[box_field]
                 if val is None:
-                    updated.pop(box_field, None)
-                    geometry_changed = True
+                    if box_field in updated:
+                        apply_manual_box(updated, box_field, None, keep_read_region=keep_read_region)
+                        geometry_changed = True
+                        if box_field in ('write_box', 'read_region'):
+                            region_changed = True
                 elif valid_box(val):
-                    updated[box_field] = [round(float(x), 5) for x in val]
-                    geometry_changed = True
+                    rounded = [round(float(x), 5) for x in val]
+                    if updated.get(box_field) != rounded:
+                        if box_field == 'read_region':
+                            updated['read_region'] = rounded
+                        else:
+                            apply_manual_box(updated, box_field, rounded, keep_read_region=keep_read_region)
+                        geometry_changed = True
+                        if box_field in ('write_box', 'read_region'):
+                            region_changed = True
                 else:
                     raise ValueError(f'坐标框 {box_field} 格式无效。')
         if blank_count:
             validate_questions({'questions': [updated]}, blank_count)
+        if _effective_region(target) != _effective_region(updated):
+            region_changed = True
         if payload.get('confirm') is True:
             if updated.get('needs_context') or not updated.get('answer', '').strip() or not updated.get('rubric', '').strip():
                 raise ValueError('请补全参考答案与评分规则并取消“缺少资料”后再确认。')
+            before_rubric = updated.get('rubric', '')
             confirm_rubric(updated)
+            if updated.get('rubric', '') != before_rubric:
+                content_changed = True
         elif payload.get('confirm') is False:
             updated['confirmed'] = False
+        changed = updated != target
+        if not changed:
+            return {'questions': get_questions_state(session), 'state': session.state_summary()}
+        if region_changed and not content_changed:
+            updated['region_version'] = int(updated.get('region_version', 0)) + 1
         target.clear()
         target.update(updated)
         seed_layout(qs)
         if geometry_changed:
             session.project.pop('teacher_layout_approval', None)
-        _invalidate(session)
+        if content_changed:
+            _invalidate(session)
+        elif region_changed:
+            rev = session.project.get('revision', 0)
+            affected_batches = set()
+            for run in session.project.get('runs', ()):
+                if run.get('comparison_only') or run.get('revision') != rev:
+                    continue
+                for row in run.get('results', ()):
+                    if row.get('id') == question_id:
+                        row['region_stale'] = True
+                        row['reviewed'] = False
+                        row.pop('auto_approved', None)
+                        sub_idx = run.get('submission')
+                        subs = session.project.get('submissions', ())
+                        if isinstance(sub_idx, int) and 0 <= sub_idx < len(subs):
+                            bid = subs[sub_idx].get('batch_id')
+                            if bid:
+                                affected_batches.add(bid)
+            if affected_batches:
+                invalidate_print_jobs(
+                    session.project,
+                    faces={int(updated.get('page', 1))},
+                    batch_ids=affected_batches,
+                    reason='题框已调整，需重批并重新打印',
+                )
+            session.dirty = True
         _checkpoint(session)
         return {'questions': get_questions_state(session), 'state': session.state_summary()}
 
@@ -468,27 +572,45 @@ def bulk_confirm_questions(session, *, override_ids: list[str] | None = None):
         qs = session.project.get('questions', [])
         confirmed = 0
         skipped = 0
+        changed = False
+        content_changed = False
         if override_ids is not None:
             id_set = set(override_ids)
             for q in qs:
                 if q['id'] not in id_set:
                     continue
                 if q.get('answer', '').strip() and q.get('rubric', '').strip():
-                    q['teacher_override_note'] = q.get('context_note', '')
-                    q['needs_context'] = False
+                    before = (bool(q.get('confirmed')), bool(q.get('needs_context')), q.get('rubric', ''))
+                    if q.get('needs_context'):
+                        q['teacher_override_note'] = q.get('context_note', '')
+                        q['needs_context'] = False
+                        content_changed = True
                     confirm_rubric(q)
+                    after = (bool(q.get('confirmed')), bool(q.get('needs_context')), q.get('rubric', ''))
+                    if after != before:
+                        changed = True
+                        if after[2] != before[2]:
+                            content_changed = True
                     confirmed += 1
                 else:
                     skipped += 1
         else:
             for q in qs:
                 if not q.get('needs_context') and q.get('answer', '').strip() and q.get('rubric', '').strip():
+                    before = (bool(q.get('confirmed')), q.get('rubric', ''))
                     confirm_rubric(q)
+                    after = (bool(q.get('confirmed')), q.get('rubric', ''))
+                    if after != before:
+                        changed = True
+                        if after[1] != before[1]:
+                            content_changed = True
                     confirmed += 1
                 else:
                     skipped += 1
-        _invalidate(session)
-        _checkpoint(session)
+        if content_changed:
+            _invalidate(session)
+        if changed or content_changed:
+            _checkpoint(session)
         return {
             'confirmed': confirmed,
             'skipped': skipped,
@@ -602,46 +724,50 @@ def get_batches_state(session):
 
 
 def import_pending_pages(session, *, side: str, paths: list[str], is_photos: bool = False):
+    from server.session import ProjectConflictError
     if side not in ('fronts', 'backs', 'duplex'):
         raise ValueError('不支持的导入面参数。')
     if not paths:
         raise ValueError('请至少选择一个文件。')
-    blank_count = len(session.project.get('blank', []))
-    if blank_count not in (1, 2):
-        raise ValueError('批次向导支持 1 页（单面）或 2 页（双面）试题模板，请先在第 1 步导入试卷。')
-    if side in ('backs', 'duplex') and blank_count != 2:
-        raise ValueError('当前试题模板为单面（1 页），无需导入背面。')
-
-    paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
-    if is_photos:
-        ordered = photo_order(paths)
-        pages = read_photos(ordered, paper)
-    else:
-        pages = []
-        for raw in paths:
-            target = Path(raw).expanduser()
-            if not target.is_file():
-                raise FileNotFoundError(f'找不到文件：{target}')
-            pages.extend(load_pages(str(target)))
-    if not pages:
-        raise ValueError('所选文件中没有可导入的页面。')
-
-    with session._lock:
-        pending = session.project.setdefault(
-            'pending_scan',
-            {
-                'fronts': [],
-                'backs': [],
-                'reverse': False,
-                'name': '批次' + time.strftime('%m%d_%H%M'),
-                'class_id': session.local_preferences.working_class_id() or '',
-            },
-        )
-        if side == 'duplex':
-            append_duplex_pdf(pending, pages)
+    with session.project_operation() as (target_project, target_gen, target_pid, _op_token):
+        with session._lock:
+            blank_count = len(session.project.get('blank', []))
+            if blank_count not in (1, 2):
+                raise ValueError('批次向导支持 1 页（单面）或 2 页（双面）试题模板，请先在第 1 步导入试卷。')
+            if side in ('backs', 'duplex') and blank_count != 2:
+                raise ValueError('当前试题模板为单面（1 页），无需导入背面。')
+            paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
+        if is_photos:
+            ordered = photo_order(paths)
+            pages = read_photos(ordered, paper)
         else:
-            append_scan_pages(pending[side], pages)
-        _checkpoint(session)
+            pages = []
+            for raw in paths:
+                target = Path(raw).expanduser()
+                if not target.is_file():
+                    raise FileNotFoundError(f'找不到文件：{target}')
+                pages.extend(load_pages(str(target)))
+        if not pages:
+            raise ValueError('所选文件中没有可导入的页面。')
+
+        with session._lock:
+            if not _same_project_target(session, target_project, target_gen, target_pid):
+                raise ProjectConflictError('项目已切换，学生卷导入结果未写入当前项目。')
+            pending = session.project.setdefault(
+                'pending_scan',
+                {
+                    'fronts': [],
+                    'backs': [],
+                    'reverse': False,
+                    'name': '批次' + time.strftime('%m%d_%H%M'),
+                    'class_id': session.local_preferences.working_class_id() or '',
+                },
+            )
+            if side == 'duplex':
+                append_duplex_pdf(pending, pages)
+            else:
+                append_scan_pages(pending[side], pages)
+            _checkpoint(session)
         return {'batches': get_batches_state(session), 'state': session.state_summary()}
 
 
@@ -849,6 +975,9 @@ def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False,
         reserved = {s['student_id'] for i, s in roster_entries(session.project, batch_id)
                     if i not in selected_ids and s.get('student_id')}
         students = copy.deepcopy(classroom['students'])
+        target_project = session.project
+        target_gen = session.project_generation
+        target_pid = project_id(session.project)
 
     def work(report, cancel):
         report(f'正在{"联网" if remote else "本机离线"}识别 {len(frozen)} 份卷头…', 0.2)
@@ -858,6 +987,9 @@ def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False,
         if cancel.is_set():
             return None
         with session._lock:
+            if not _same_project_target(session, target_project, target_gen, target_pid):
+                cancel.set()
+                return {'discarded': True, 'reason': '项目已切换，旧卷头识别结果未写入当前项目。'}
             current_batch = next((b for b in session.project.get('batches', []) if b['id'] == batch_id), None)
             if current_batch is None:
                 return {'matched': 0, 'total': 0}
@@ -871,7 +1003,7 @@ def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False,
             matched = sum(1 for row in results.values() if row.get('status') == 'matched')
             return {'matched': matched, 'total': len(results)}
 
-    return tasks.submit('auto_pair', work)
+    return _submit_project_task(session, tasks, 'auto_pair', work)
 
 
 def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
@@ -936,6 +1068,14 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         init_request_runtime(grader)
 
         rev = session.project['revision']
+        target_project = session.project
+        target_gen = session.project_generation
+        target_pid = project_id(session.project)
+        started_q_versions = {q['id']: int(q.get('region_version', 0)) for q in qs}
+        started_run_rows = {
+            i: {r['id']: copy.deepcopy(r) for r in old.get('results', ()) if r.get('id')}
+            for i, old, _ in requested if old
+        }
         paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
         subs = copy.deepcopy(session.project['submissions'])
         work_items = [(i, copy.deepcopy(old), targets) for i, old, targets in requested]
@@ -950,8 +1090,28 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         def record_fn(entry):
             records_buf.append(entry)
 
-        def save_partial_run(run_obj):
+        def save_partial_run(run_obj, touched_ids: set[str] | None = None):
             with session._lock:
+                if not _same_project_target(session, target_project, target_gen, target_pid):
+                    cancel.set()
+                    return False, None
+                if session.project.get('revision') != rev:
+                    cancel.set()
+                    return False, None
+                live_qs_by_id = {
+                    q['id']: q for q in session.project.get('questions', ()) if q.get('id')
+                }
+                live_q_versions = {
+                    qid: int(q.get('region_version', 0)) for qid, q in live_qs_by_id.items()
+                }
+                live_paper = (session.project.get('settings') or {}).get('paper') or session.equipment['paper']
+                drifted = {
+                    qid for qid, started_v in started_q_versions.items()
+                    if live_q_versions.get(qid) != started_v
+                }
+                # Any question created or deleted mid-flight counts as drifted too
+                drifted.update(qid for qid in live_q_versions if qid not in started_q_versions)
+
                 runs = session.project.setdefault('runs', [])
                 existing = next(
                     (idx for idx, r in enumerate(runs)
@@ -960,6 +1120,182 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                      and not r.get('comparison_only')),
                     None,
                 )
+                prev_run = runs[existing] if existing is not None else None
+                check_ids = set(touched_ids) if touched_ids is not None else {
+                    r.get('id') for r in run_obj.get('results', ()) if r.get('id')
+                }
+                if drifted and check_ids and check_ids <= drifted:
+                    return False, None
+
+                if prev_run is not None or drifted:
+                    live_by_id = {
+                        r['id']: copy.deepcopy(r)
+                        for r in (prev_run.get('results', ()) if prev_run else ())
+                        if r.get('id')
+                    }
+                    started_by_id = started_run_rows.get(run_obj['submission'], {})
+                    new_results = []
+                    seen_ids = set()
+                    for r in run_obj.get('results', ()):
+                        qid = r.get('id')
+                        if qid:
+                            seen_ids.add(qid)
+                        live_row = live_by_id.get(qid)
+                        started_row = started_by_id.get(qid)
+                        if qid in drifted:
+                            kept = copy.deepcopy(live_row) if live_row is not None else copy.deepcopy(r)
+                            kept['region_stale'] = True
+                            kept['reviewed'] = False
+                            kept.pop('auto_approved', None)
+                            new_results.append(kept)
+                        elif live_row is not None and touched_ids is not None and qid not in touched_ids:
+                            # Never overwrite untouched questions with stale task-start snapshots
+                            new_results.append(live_row)
+                        elif live_row is not None and started_row is not None and live_row != started_row:
+                            merged_row = copy.deepcopy(r)
+                            r_verdict = r.get('verdict')
+                            r_trans = r.get('transcription')
+                            r_blank = bool(r.get('is_blank'))
+                            live_q = live_qs_by_id.get(qid, {})
+                            teacher_edited_verdict = bool(
+                                live_row.get('teacher_verdict') and (
+                                    not started_row.get('teacher_verdict')
+                                    or any(
+                                        live_row.get(k) != started_row.get(k)
+                                        for k in ('verdict', 'is_blank', 'score_ratio', 'reason')
+                                    )
+                                )
+                            )
+                            teacher_edited_transcription = bool(
+                                live_row.get('teacher_transcription') and (
+                                    not started_row.get('teacher_transcription')
+                                    or live_row.get('transcription') != started_row.get('transcription')
+                                )
+                            )
+                            teacher_moved_mark = bool(
+                                live_row.get('manual_mark') and (
+                                    not started_row.get('manual_mark')
+                                    or live_row.get('mark_box') != started_row.get('mark_box')
+                                )
+                            )
+                            if teacher_moved_mark and valid_box(live_row.get('mark_box')):
+                                merged_row['mark_box'] = copy.deepcopy(live_row['mark_box'])
+                                merged_row['manual_mark'] = True
+                                merged_row['mark_region_version'] = live_q_versions.get(qid, 0)
+                                merged_row.pop('corner_target', None)
+                                merged_row['position_pending'] = False
+                                merged_row['geometry_review'] = False
+                            if live_row.get('check_style') != started_row.get('check_style') and live_row.get('check_style'):
+                                merged_row['check_style'] = live_row['check_style']
+
+                            if teacher_edited_verdict:
+                                for k in ('verdict', 'is_blank', 'score_ratio', 'reason', 'teacher_verdict', 'uncertain'):
+                                    if k in live_row:
+                                        merged_row[k] = copy.deepcopy(live_row[k])
+                                    else:
+                                        merged_row.pop(k, None)
+                                merged_row['verdict_region_version'] = live_q_versions.get(qid, 0)
+                                merged_row.pop('model_request_failed', None)
+                                merged_row.pop('auto_approved', None)
+                                merged_row.pop('transcription_needs_verdict', None)
+                                if merged_row.get('is_blank') and not teacher_edited_transcription:
+                                    merged_row['transcription'] = ''
+                                    merged_row.pop('teacher_transcription', None)
+                                    merged_row.pop('transcription_region_version', None)
+                                    if not valid_box(merged_row.get('mark_box')) and valid_box(live_row.get('mark_box')):
+                                        merged_row['mark_box'] = copy.deepcopy(live_row['mark_box'])
+                                        merged_row['position_pending'] = False
+                                        merged_row['geometry_review'] = False
+                                reshape_mark_for_verdict(merged_row, r_verdict, live_q, live_paper)
+                                if teacher_edited_transcription:
+                                    merged_row['transcription'] = copy.deepcopy(live_row.get('transcription', ''))
+                                    merged_row['teacher_transcription'] = True
+                                    merged_row['transcription_region_version'] = live_q_versions.get(qid, 0)
+                                merged_row['reviewed'] = bool(
+                                    merged_row.get('verdict') in DECIDED
+                                    and valid_box(merged_row.get('mark_box'))
+                                    and not merged_row.get('position_pending')
+                                    and not merged_row.get('geometry_review')
+                                    and not merged_row.get('region_stale')
+                                )
+                            elif teacher_edited_transcription:
+                                merged_row['transcription'] = copy.deepcopy(live_row.get('transcription', ''))
+                                merged_row['teacher_transcription'] = True
+                                merged_row['transcription_region_version'] = live_q_versions.get(qid, 0)
+                                reconcile_teacher_transcription(
+                                    merged_row,
+                                    live_q,
+                                    live_paper,
+                                    model_transcription=r_trans,
+                                    model_is_blank=r_blank,
+                                )
+                            elif not merged_row.get('teacher_verdict'):
+                                if (merged_row.get('verdict') in DECIDED
+                                        and not review_issue(merged_row)
+                                        and valid_box(merged_row.get('mark_box'))):
+                                    merged_row['reviewed'] = True
+                                    merged_row['auto_approved'] = True
+                                else:
+                                    merged_row['reviewed'] = False
+                                    merged_row.pop('auto_approved', None)
+                            new_results.append(merged_row)
+                        else:
+                            new_results.append(r)
+                    for qid, live_row in live_by_id.items():
+                        if qid not in seen_ids:
+                            new_results.append(live_row)
+                    run_obj = {**run_obj, 'results': new_results}
+                else:
+                    new_results = list(run_obj.get('results', ()))
+
+                base_summary = run_obj.get('auto_review_summary') if isinstance(run_obj.get('auto_review_summary'), dict) else {}
+                final_summary = {
+                    **base_summary,
+                    'remaining': sum(bool(review_issue(r)) for r in new_results),
+                }
+                run_obj = {**run_obj, 'auto_review_summary': final_summary}
+
+                # Invalidate print jobs (confirmed or unconfirmed) for faces whose result changed
+                if prev_run is not None:
+                    prev_by_id = {
+                        r['id']: (
+                            r.get('verdict'),
+                            bool(r.get('is_blank')),
+                            r.get('mark_box'),
+                            bool(r.get('manual_mark')),
+                            r.get('transcription'),
+                            r.get('region_version', 0),
+                            bool(r.get('region_stale')),
+                        )
+                        for r in prev_run.get('results', ())
+                        if r.get('id')
+                    }
+                    changed_faces = set()
+                    for r in new_results:
+                        qid = r.get('id')
+                        sig = (
+                            r.get('verdict'),
+                            bool(r.get('is_blank')),
+                            r.get('mark_box'),
+                            bool(r.get('manual_mark')),
+                            r.get('transcription'),
+                            r.get('region_version', 0),
+                            bool(r.get('region_stale')),
+                        )
+                        if prev_by_id.get(qid) != sig and r.get('page') is not None:
+                            changed_faces.add(int(r['page']))
+                    if changed_faces:
+                        sub_idx = run_obj.get('submission')
+                        all_subs = session.project.get('submissions', ())
+                        sub_bid = all_subs[sub_idx].get('batch_id') if isinstance(sub_idx, int) and 0 <= sub_idx < len(all_subs) else None
+                        if sub_bid:
+                            invalidate_print_jobs(
+                                session.project,
+                                faces=changed_faces,
+                                batch_ids={sub_bid},
+                                reason='批改结果已更新，需重新打印',
+                            )
+
                 if existing is not None:
                     runs[existing] = run_obj
                 else:
@@ -968,6 +1304,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                     session.project.setdefault('records', []).extend(records_buf)
                     records_buf.clear()
                 _checkpoint(session)
+                return True, final_summary
 
         def process(item):
             ordinal, (idx, old, targets) = item
@@ -978,25 +1315,55 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                 prepared = None
                 local_fixed = 0
                 if targets is not None and old:
-                    replayed = replay_scores(old, qs, targets, paper)
+                    stale_ids = {r['id'] for r in old.get('results', ()) if r.get('region_stale')}
+                    replayable = targets - stale_ids
+                    replayed = replay_scores(old, qs, replayable, paper) if replayable else set()
                     targets = targets - replayed
                     if replayed and not targets:
-                        save_partial_run(old)
+                        saved, final_summary = save_partial_run(old, touched_ids=set(replayed))
+                        if not saved:
+                            return idx, None, RuntimeError('项目已切换、修订已变更或题框在批改期间已调整，本份结果未写入。')
                         return idx, {'attempted': len(replayed), 'resolved': len(replayed),
-                                     'remaining': sum(bool(review_issue(r)) for r in old['results'])}, None
+                                     'remaining': final_summary['remaining']}, None
                     historical = needs_saved_choice_check(old, qs)
+                    before_recheck = {
+                        r['id']: copy.deepcopy(r) for r in old.get('results', ()) if r.get('id')
+                    }
+                    saved_stale_rows = {
+                        i: copy.deepcopy(r) for i, r in enumerate(old.get('results', ())) if r.get('id') in stale_ids
+                    }
                     checked = recheck_saved_choices(old, qs, templates, paper)
-                    if old.get('model_route') == route and targets:
-                        replayed2 = replay_scores(old, qs, targets, paper)
-                        replayed2.update(replay_spelling(old, qs, targets - replayed2, paper))
+                    if saved_stale_rows:
+                        for row_idx, prev_row in saved_stale_rows.items():
+                            old['results'][row_idx] = prev_row
+                    rechecked_ids = {
+                        r['id'] for r in old.get('results', ())
+                        if r.get('id') and r.get('id') not in stale_ids and r != before_recheck.get(r['id'])
+                    }
+                    if old.get('model_route') == route and (targets - stale_ids):
+                        rem = targets - stale_ids
+                        replayed2 = replay_scores(old, qs, rem, paper)
+                        replayed2.update(replay_spelling(old, qs, rem - replayed2, paper))
                         replayed |= replayed2
                     local_fixed = checked + len(replayed)
+                    local_touched = set(replayed) | rechecked_ids
+                    final_summary = None
                     if local_fixed or historical:
                         targets = retry_ids(old, qs, subs[idx].get('mapping', ())) - replayed
-                        save_partial_run({**old, 'revision': rev, 'submission': idx})
+                        saved, final_summary = save_partial_run(
+                            {**old, 'revision': rev, 'submission': idx},
+                            touched_ids=local_touched,
+                        )
+                        if not saved:
+                            return idx, None, RuntimeError('项目已切换、修订已变更或题框在批改期间已调整，本份结果未写入。')
                     if not targets:
+                        rem_count = (
+                            final_summary['remaining']
+                            if final_summary is not None
+                            else sum(bool(review_issue(r)) for r in old['results'])
+                        )
                         return idx, {'attempted': local_fixed, 'resolved': local_fixed,
-                                     'remaining': sum(bool(review_issue(r)) for r in old['results'])}, None
+                                     'remaining': rem_count}, None
                     sides = {q['page'] for q in qs if q['id'] in targets}
                     stored = old.get('review_pages', {})
                     regs = old.get('registrations', {})
@@ -1011,12 +1378,20 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                     reviewer=reviewer, scope=scope, only_ids=targets, prepared=prepared,
                 )
                 result = merge_results(old, result, targets, qs, paper, preserve_teacher=preserve_teacher)
+                q_versions = {q['id']: q.get('region_version', 0) for q in qs}
+                refreshed_ids = set(targets) if targets is not None else {r['id'] for r in result.get('results', [])}
+                for r in result.get('results', []):
+                    if r.get('id') in refreshed_ids:
+                        r.pop('region_stale', None)
+                        if r['id'] in q_versions:
+                            r['region_version'] = q_versions[r['id']]
                 if targets is not None and old:
                     result['auto_review_summary']['attempted'] += local_fixed
                     result['auto_review_summary']['resolved'] += local_fixed
                 for r in result.get('results', []):
                     if not r.get('reviewed') and r.get('verdict') in DECIDED and not review_issue(r) and valid_box(r.get('mark_box')):
                         r['reviewed'] = True
+                        r['auto_approved'] = True
                 run_obj = {
                     **result,
                     'model_route': route,
@@ -1026,8 +1401,10 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                     'revision': rev,
                     'time': time.strftime('%Y-%m-%d %H:%M:%S'),
                 }
-                save_partial_run(run_obj)
-                return idx, result['auto_review_summary'], None
+                saved, final_summary = save_partial_run(run_obj, touched_ids=refreshed_ids)
+                if not saved:
+                    return idx, None, RuntimeError('项目已切换、修订已变更或题框在批改期间已调整，本份结果未写入。')
+                return idx, final_summary, None
             except Exception as exc:
                 return idx, None, exc
 
@@ -1071,7 +1448,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
             'failures': failures,
         }
 
-    return tasks.submit('grade', work)
+    return _submit_project_task(session, tasks, 'grade', work)
 
 
 def read_extra_media(session, kind: str, a: int, b: int | None = None):

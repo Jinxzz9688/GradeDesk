@@ -1,5 +1,6 @@
 """Stateful local workspace session delegating all persistence and logic to core/."""
 import base64
+from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 import uuid
@@ -19,6 +20,7 @@ from core.classrooms import (
     read_roster,
     reconcile_students,
     register_path,
+    roster_number_conflicts,
     roster_rows,
 )
 from core.cloud_ocr import OCR_MODELS, OCR_URL
@@ -41,12 +43,31 @@ from core.marks import STYLES as CHECK_STYLES, mark_options
 from core.platform_utils import is_macos, is_windows
 from core.project_store import (
     clear_draft,
+    clear_merged_review_edits,
+    clear_review_edits_if_matches,
     has_content,
     load_project,
     new_project,
     project_id,
+    review_file_signature,
+    review_sidecar_signature,
     write_project,
 )
+from core.version import APP_DISPLAY_NAME, APP_VERSION
+
+
+class ProjectConflictError(RuntimeError):
+    """Raised when disk state or an active background task conflicts with a mutation."""
+
+    def __init__(self, message: str, *, code: str = 'project_conflict'):
+        super().__init__(message)
+        self.code = code
+
+
+def _conflict_code_for_message(msg: str) -> str:
+    if '.review.json' in msg or '待合并的批注' in msg:
+        return 'review_sidecar_conflict'
+    return 'project_file_conflict'
 
 
 def default_model_fields():
@@ -99,6 +120,10 @@ class WorkspaceSession:
         self.project = new_project()
         self.path: Path | None = None
         self.dirty = False
+        self.project_generation = 0
+        self._review_file_baseline = None
+        self._review_sidecar_baseline = None
+        self._active_project_tasks: set[str] = set()
         self._model_error: str | None = None
         self.model_profile = self._load_model_profile()
         self.equipment = equipment_preferences(self.local_preferences)
@@ -166,8 +191,8 @@ class WorkspaceSession:
     def system_info(self):
         return {
             'platform': 'macos' if is_macos() else 'windows' if is_windows() else 'linux',
-            'app_name': '纸羽 · GradeDesk',
-            'version': '2.0.0-tauri-m1',
+            'app_name': APP_DISPLAY_NAME,
+            'version': APP_VERSION,
             'steps': list(STEPS),
             'papers': PAPERS,
             'equipment_options': [{'key': k, 'label': label} for k, label in EQUIPMENT_OPTIONS],
@@ -226,12 +251,116 @@ class WorkspaceSession:
                 'marks': self.mark_options,
             }
 
+    def register_project_task(self, task_id: str):
+        with self._lock:
+            self._active_project_tasks.add(task_id)
+
+    def unregister_project_task(self, task_id: str):
+        with self._lock:
+            self._active_project_tasks.discard(task_id)
+
+    def _ensure_no_active_project_task(self, action: str, *, exclude: str | None = None):
+        if any(t != exclude for t in self._active_project_tasks):
+            raise ProjectConflictError(
+                f'当前有后台任务正在执行，请先停止或等待完成后再{action}。',
+                code='task_busy',
+            )
+
+    def same_project_target(self, target_project, target_gen: int, target_pid: str) -> bool:
+        return (
+            self.project is target_project
+            and self.project_generation == target_gen
+            and project_id(self.project) == target_pid
+        )
+
+    @contextmanager
+    def project_operation(self):
+        """Guard a multi-step operation so project switches cannot race with writes."""
+        token = f'op-{uuid.uuid4().hex[:12]}'
+        with self._lock:
+            target = (self.project, self.project_generation, project_id(self.project), token)
+            self._active_project_tasks.add(token)
+        try:
+            yield target
+        finally:
+            with self._lock:
+                self._active_project_tasks.discard(token)
+
+    def _allocate_workspace_path(self) -> Path:
+        self.workspace_folder.mkdir(parents=True, exist_ok=True)
+        project_id(self.project)
+        candidate = new_assignment_path(self.workspace_folder, self.project)
+        if candidate.exists():
+            stem = candidate.name[:-len('.gradedesk.json')] if candidate.name.endswith('.gradedesk.json') else candidate.stem
+            candidate = candidate.with_name(f'{stem}_{uuid.uuid4().hex[:6]}.gradedesk.json')
+        return candidate
+
+    def checkpoint(self):
+        """Persist current project safely with baseline conflict checks and unique path allocation."""
+        with self._lock:
+            if not has_content(self.project) and self.path is None:
+                self.dirty = True
+                return None
+            if self.path is None:
+                target = self._allocate_workspace_path()
+                same_path = False
+            else:
+                target = self.path
+                same_path = True
+            target.parent.mkdir(parents=True, exist_ok=True)
+            expected = self._review_file_baseline if same_path else None
+            expected_sidecar = self._review_sidecar_baseline if same_path else None
+            project_id(self.project)
+            try:
+                saved_base = write_project(target, self.project, expected_base=expected, expected_sidecar=expected_sidecar)
+            except OSError as exc:
+                msg = str(exc)
+                if any(k in msg for k in ('正在更新', '已变化', '基线不同', '其他程序')):
+                    self.dirty = True
+                    raise ProjectConflictError(msg, code=_conflict_code_for_message(msg)) from exc
+                raise
+            resolved = target.resolve()
+            clear_review_edits_if_matches(resolved, expected_sidecar)
+            self.path = resolved
+            self._review_file_baseline = saved_base
+            self._review_sidecar_baseline = None
+            self.dirty = False
+            clear_draft(self.autosave_path, self.project)
+            try:
+                remember_project(self.recent_path, self.path)
+            except (OSError, ValueError, OverflowError):
+                pass
+            return self.path
+
+    def _persist_before_switch(self):
+        if has_content(self.project) and (self.path is None or self.dirty):
+            self.checkpoint()
+
     def recent_projects(self):
         with self._lock:
             return recent_history(self.recent_path)
 
-    def new_assignment(self):
+    def draft_info(self):
         with self._lock:
+            if not self.autosave_path.exists():
+                return {'exists': False, 'path': str(self.autosave_path)}
+            try:
+                data = load_project(self.autosave_path)
+                return {
+                    'exists': has_content(data),
+                    'path': str(self.autosave_path),
+                    'project_id': data.get('project_id', ''),
+                    'questions': len(data.get('questions', [])),
+                    'submissions': len(data.get('submissions', [])),
+                }
+            except (OSError, ValueError):
+                return {'exists': False, 'path': str(self.autosave_path)}
+
+    def new_assignment(self, *, discard_unsaved: bool = False):
+        with self._lock:
+            self._ensure_no_active_project_task('新建作业')
+            if not discard_unsaved:
+                self._persist_before_switch()
             self.project = new_project()
             self.project['settings'] = {
                 'paper': self.equipment['paper'][:],
@@ -239,20 +368,87 @@ class WorkspaceSession:
                 'batch_offsets': {},
             }
             self.path = None
+            self._review_file_baseline = None
+            self._review_sidecar_baseline = None
             self.dirty = False
-            clear_draft(self.autosave_path, self.project)
+            self.project_generation += 1
             return self.state_summary()
 
-    def open_project(self, file_path: str):
+    def _load_project_consistent(self, target: Path):
+        """Load project + sidecar and verify neither changed during the read."""
+        last_msg = '打开项目期间磁盘上的项目文件正在更新，请重试打开以读取最新版本。'
+        last_code = 'project_file_conflict'
+        for _attempt in range(3):
+            stage = 'main'
+            try:
+                notices: list[str] = []
+                base_before = review_file_signature(target)
+                stage = 'sidecar'
+                sidecar_before = review_sidecar_signature(target)
+                stage = 'load'
+                data = load_project(target, review_notice=notices.append)
+                stage = 'main'
+                base_after = review_file_signature(target, data)
+                stage = 'sidecar'
+                sidecar_after = review_sidecar_signature(target)
+            except OSError as exc:
+                msg = str(exc)
+                if any(k in msg for k in ('正在更新', '已变化', '基线不同', '其他程序', '.review.json', '待合并的批注')):
+                    last_msg = msg
+                    last_code = (
+                        'review_sidecar_conflict'
+                        if stage == 'sidecar'
+                        else _conflict_code_for_message(msg)
+                    )
+                    continue
+                raise
+            same_main = (
+                base_before.get('size') == base_after.get('size')
+                and base_before.get('sha256') == base_after.get('sha256')
+            )
+            same_sidecar = (
+                (sidecar_before is None and sidecar_after is None)
+                or (
+                    sidecar_before is not None
+                    and sidecar_after is not None
+                    and sidecar_before.get('size') == sidecar_after.get('size')
+                    and sidecar_before.get('sha256') == sidecar_after.get('sha256')
+                )
+            )
+            if same_main and same_sidecar:
+                return data, base_after, sidecar_after, notices
+            if same_main and not same_sidecar:
+                last_code = 'review_sidecar_conflict'
+                last_msg = '打开项目期间检测到待合并的批注记录（.review.json）正在持续更新，请稍后重试。'
+            else:
+                last_code = 'project_file_conflict'
+                last_msg = '打开项目期间磁盘上的项目文件正在持续更新，请重试打开以读取最新版本。'
+        raise ProjectConflictError(last_msg, code=last_code)
+
+    def open_project(self, file_path: str, *, discard_unsaved: bool = False):
         target = Path(file_path).expanduser().resolve()
         if not target.is_file():
             raise FileNotFoundError(f'找不到项目文件：{target}')
-        notices: list[str] = []
-        data = load_project(target, review_notice=notices.append)
+        data, base_sig, sidecar_sig, notices = self._load_project_consistent(target)
         with self._lock:
+            self._ensure_no_active_project_task('打开其他项目')
+            reopening_same = bool(self.path and self.path.resolve() == target)
+            if not discard_unsaved:
+                if not reopening_same:
+                    self._persist_before_switch()
+                if reopening_same and self.dirty:
+                    # Reload freshly after preserving unsaved changes only if saved; otherwise let caller resolve conflict.
+                    self.checkpoint()
+                    data, base_sig, sidecar_sig, notices = self._load_project_consistent(target)
+            is_autosave = target == self.autosave_path.resolve()
+            merged_sidecar = (not is_autosave) and (sidecar_sig is not None) and (not notices)
+            has_sidecar = (not is_autosave) and (sidecar_sig is not None)
             self.project = data
-            self.path = None if target == self.autosave_path.resolve() else target
-            self.dirty = False
+            self.path = None if is_autosave else target
+            self._review_file_baseline = None if is_autosave else base_sig
+            self._review_sidecar_baseline = sidecar_sig if merged_sidecar else None
+            self.dirty = bool(has_sidecar)
+            self.project_generation += 1
             if self.path is not None:
                 try:
                     remember_project(self.recent_path, self.path)
@@ -264,6 +460,9 @@ class WorkspaceSession:
 
     def save_project(self, file_path: str | None = None):
         with self._lock:
+            old_path = self.path
+            old_base = self._review_file_baseline
+            old_sidecar = self._review_sidecar_baseline
             if file_path:
                 target = Path(file_path).expanduser()
                 if not target.name.lower().endswith('.json'):
@@ -271,11 +470,32 @@ class WorkspaceSession:
             elif self.path is not None:
                 target = self.path
             else:
-                self.workspace_folder.mkdir(parents=True, exist_ok=True)
-                target = new_assignment_path(self.workspace_folder, self.project)
+                target = self._allocate_workspace_path()
+            resolved = target.resolve()
+            if resolved == self.autosave_path.resolve():
+                raise ValueError('请选择其他文件名，此位置专用于恢复旧版草稿。')
+            same_path = bool(old_path and old_path.resolve() == resolved)
+            expected_sidecar = old_sidecar if same_path else None
             target.parent.mkdir(parents=True, exist_ok=True)
-            write_project(target, self.project)
-            self.path = target.resolve()
+            project_id(self.project)
+            try:
+                saved_base = write_project(
+                    resolved, self.project,
+                    expected_base=old_base if same_path else None,
+                    expected_sidecar=expected_sidecar,
+                )
+            except OSError as exc:
+                msg = str(exc)
+                if any(k in msg for k in ('正在更新', '已变化', '基线不同', '其他程序')):
+                    self.dirty = True
+                    raise ProjectConflictError(msg, code=_conflict_code_for_message(msg)) from exc
+                raise
+            clear_review_edits_if_matches(resolved, expected_sidecar)
+            if old_path and not same_path:
+                clear_merged_review_edits(old_path, self.project, old_base)
+            self.path = resolved
+            self._review_file_baseline = saved_base
+            self._review_sidecar_baseline = None
             self.dirty = False
             clear_draft(self.autosave_path, self.project)
             try:
@@ -336,27 +556,83 @@ class WorkspaceSession:
             self.class_register.replace_students(classroom, normalized)
             return {'id': class_id, 'students': ordered_students(normalized)}
 
-    def import_class_roster(self, class_id: str, file_path: str, sheet_name: str | None = None):
+    def preview_class_roster(self, class_id: str, file_path: str):
         target = Path(file_path).expanduser()
         if not target.is_file():
             raise FileNotFoundError(f'找不到名单文件：{target}')
         sheets = read_roster(target)
         if not sheets:
             raise ValueError('文件中没有可读取的工作表。')
-        chosen_sheet = sheet_name if sheet_name in sheets else next(iter(sheets))
+        with self._lock:
+            rows = self.class_register.list(include_archived=False)
+            classroom = next((c for c in rows if c['id'] == class_id), None)
+            if classroom is None:
+                raise ValueError('找不到可导入名单的班级（或该班级已归档）。')
+            previous = classroom.get('students', [])
+            summaries = []
+            for name, raw_rows in sheets.items():
+                try:
+                    parsed = roster_rows(raw_rows)
+                    conflicts = roster_number_conflicts(previous, parsed)
+                    summaries.append({
+                        'name': name,
+                        'count': len(parsed),
+                        'samples': [s['name'] for s in parsed[:3]],
+                        'conflicts': conflicts,
+                        'error': None,
+                    })
+                except ValueError as exc:
+                    summaries.append({
+                        'name': name,
+                        'count': 0,
+                        'samples': [],
+                        'conflicts': [],
+                        'error': str(exc),
+                    })
+            return {'class_id': class_id, 'class_name': classroom['name'], 'sheets': summaries}
+
+    def import_class_roster(self, class_id: str, file_path: str, sheet_name: str | None = None, *, allow_conflicts: bool = False):
+        target = Path(file_path).expanduser()
+        if not target.is_file():
+            raise FileNotFoundError(f'找不到名单文件：{target}')
+        sheets = read_roster(target)
+        if not sheets:
+            raise ValueError('文件中没有可读取的工作表。')
+        sheet_names = list(sheets)
+        if sheet_name:
+            if sheet_name not in sheets:
+                raise ValueError(f'找不到工作表「{sheet_name}」，可选工作表：{", ".join(sheet_names)}。')
+            chosen_sheet = sheet_name
+        elif len(sheet_names) == 1:
+            chosen_sheet = sheet_names[0]
+        else:
+            raise ValueError(f'该文件包含多个工作表（{", ".join(sheet_names)}），请先选择与本班对应的工作表后再导入。')
         incoming = roster_rows(sheets[chosen_sheet])
         with self._lock:
             rows = self.class_register.list(include_archived=False)
             classroom = next((c for c in rows if c['id'] == class_id), None)
             if classroom is None:
                 raise ValueError('找不到可导入名单的班级（或该班级已归档）。')
-            merged = reconcile_students(classroom.get('students', []), incoming)
+            previous = classroom.get('students', [])
+            conflicts = roster_number_conflicts(previous, incoming)
+            if conflicts and not allow_conflicts:
+                sample = '、'.join(
+                    f"{c['number']}号（原：{c['previous_name']} → 新：{c['incoming_name']}）"
+                    for c in conflicts[:4]
+                )
+                extra = f' 等共 {len(conflicts)} 处' if len(conflicts) > 4 else ''
+                raise ValueError(
+                    f'工作表「{chosen_sheet}」与「{classroom["name"]}」现有学号存在冲突：{sample}{extra}。'
+                    '已阻止导入以防止成绩归档错配，请核对工作表与班级是否对应。'
+                )
+            merged = reconcile_students(previous, incoming)
             self.class_register.replace_students(classroom, merged)
             return {
                 'id': class_id,
                 'sheet': chosen_sheet,
-                'sheets': list(sheets),
+                'sheets': sheet_names,
                 'count': len(merged),
+                'conflicts': conflicts,
                 'students': ordered_students(merged),
             }
 

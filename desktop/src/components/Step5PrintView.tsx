@@ -35,7 +35,8 @@ export function Step5PrintView({
   const [batchId, setBatchId] = useState('');
   const [numbers, setNumbers] = useState('');
   const [reverseFace, setReverseFace] = useState<Record<number, boolean>>({ 1: false, 2: false });
-  const [printMode, setPrintMode] = useState<'simplex' | 'duplexlong' | 'duplexshort'>('simplex');
+  const [duplexMode, setDuplexMode] = useState<'duplexlong' | 'duplexshort'>('duplexlong');
+  const [duplexReverse, setDuplexReverse] = useState(false);
 
   // Report options
   const [repAnswers, setRepAnswers] = useState(true);
@@ -134,7 +135,7 @@ export function Step5PrintView({
         side,
         action,
         folder,
-        mode: printMode,
+        mode: 'simplex',
         reverse: Boolean(reverseFace[side]),
       });
       if (res.print) setData(res.print);
@@ -143,8 +144,46 @@ export function Step5PrintView({
         action === 'preview'
           ? '已打开仅批注 PDF 预览'
           : action === 'print'
-            ? `已提交打印至 ${data?.printer_name}`
+            ? `已提交单面套印至 ${data?.printer_name}`
             : `已导出至 ${res.path}`,
+      );
+    });
+  }
+
+  async function handleDuplexAction(action: 'preview' | 'export' | 'print') {
+    if (!batchId) return;
+    let folder: string | null = null;
+    if (action === 'export') {
+      folder = await pickFolder('选择双面交错仅批注 PDF 输出文件夹');
+      if (!folder) return;
+    }
+    if (action === 'print' && !data?.printer_ready) {
+      onOpenEquipment();
+      return;
+    }
+    const modeLabel = duplexMode === 'duplexlong' ? '长边翻页' : '短边翻页';
+    if (
+      action === 'print' &&
+      !window.confirm(`确认生成「正背交替双面仅批注 PDF」并发送到打印机 ${data?.printer_name}（${modeLabel}，100% 实际大小）？`)
+    ) {
+      return;
+    }
+    await runAction(async () => {
+      const res = await api.duplexPdfAction({
+        batch_id: batchId,
+        action,
+        folder,
+        mode: duplexMode,
+        reverse: duplexReverse,
+      });
+      if (res.print) setData(res.print);
+      if (res.state) onStateChange(res.state);
+      onNotify(
+        action === 'preview'
+          ? '已打开双面交错仅批注 PDF 预览'
+          : action === 'print'
+            ? `已提交双面交错套印（${modeLabel}）至 ${data?.printer_name}`
+            : `已导出双面交错 PDF 至 ${res.path}`,
       );
     });
   }
@@ -369,19 +408,81 @@ export function Step5PrintView({
                 <Printer className="h-4 w-4 text-teal-600" />
                 原纸套印（仅红色批注）
               </div>
-              <select
-                value={printMode}
-                onChange={(e) => setPrintMode(e.target.value as 'simplex' | 'duplexlong' | 'duplexshort')}
-                className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-700"
-              >
-                <option value="simplex">单面套印</option>
-                <option value="duplexlong">双面 · 长边翻页</option>
-                <option value="duplexshort">双面 · 短边翻页</option>
-              </select>
+              <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                {activeBatch?.duplex ? '双面作业' : '单面作业'}
+              </span>
             </div>
             <p className="mt-1 text-xs text-slate-500">
               首次套印请先点右上角「套印校准」并在复印件上按实际大小 100% 试印一张。
             </p>
+
+            {activeBatch?.duplex && (() => {
+              const face1 = data?.faces.find((f) => f.side === 1);
+              const face2 = data?.faces.find((f) => f.side === 2);
+              const duplexReady = Boolean(face1?.ready && face2?.ready && face1.count === face2.count);
+              return (
+                <div className="mt-4 rounded-xl border border-teal-200 bg-teal-50/50 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="text-sm font-semibold text-teal-950">双面交错套印（正背交替）</span>
+                      <span className="ml-2 text-xs text-teal-700">
+                        {duplexReady
+                          ? `${face1?.count} 份（共 ${(face1?.count ?? 0) * 2} 页，按正1→背1→正2→背2 交错）`
+                          : '需正反两面均就绪且份数一致'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <select
+                        value={duplexMode}
+                        onChange={(e) => setDuplexMode(e.target.value as 'duplexlong' | 'duplexshort')}
+                        className="rounded-md border border-teal-200 bg-white px-2 py-1 text-xs text-slate-700"
+                      >
+                        <option value="duplexlong">长边翻页</option>
+                        <option value="duplexshort">短边翻页</option>
+                      </select>
+                      <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-600">
+                        <input
+                          type="checkbox"
+                          checked={duplexReverse}
+                          onChange={(e) => setDuplexReverse(e.target.checked)}
+                          className="accent-[#0D9488]"
+                        />
+                        逆序
+                      </label>
+                    </div>
+                  </div>
+                  <div className="mt-2.5 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={busy || !duplexReady}
+                      onClick={() => void handleDuplexAction('preview')}
+                      className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-white px-2.5 py-1.5 text-xs font-medium text-teal-900 hover:bg-teal-50 disabled:opacity-40"
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      预览双面交错 PDF
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || !duplexReady}
+                      onClick={() => void handleDuplexAction('export')}
+                      className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-white px-2.5 py-1.5 text-xs font-medium text-teal-900 hover:bg-teal-50 disabled:opacity-40"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      导出双面 PDF
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || !duplexReady}
+                      onClick={() => void handleDuplexAction('print')}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#0D9488] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-40"
+                    >
+                      <Printer className="h-3.5 w-3.5" />
+                      直接双面套印
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
 
             <div className="mt-4 space-y-3">
               {!data?.faces.length ? (
@@ -396,7 +497,7 @@ export function Step5PrintView({
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <span className="text-sm font-semibold text-slate-900">{face.label}</span>
+                        <span className="text-sm font-semibold text-slate-900">{face.label}（单面）</span>
                         <span className="ml-2 text-xs text-slate-500">
                           {face.ready ? `${face.count} 张已就绪` : face.reason || '需先完成核对'}
                         </span>
@@ -436,10 +537,10 @@ export function Step5PrintView({
                         type="button"
                         disabled={busy || !face.ready}
                         onClick={() => void handleFaceAction(face.side, 'print')}
-                        className="inline-flex items-center gap-1 rounded-lg bg-[#0D9488] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-40"
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#0E232B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45] disabled:opacity-40"
                       >
                         <Printer className="h-3.5 w-3.5" />
-                        直接套印
+                        单面套印
                       </button>
                     </div>
                   </div>
@@ -549,8 +650,12 @@ export function Step5PrintView({
                     className="flex items-center justify-between rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-xs"
                   >
                     <div className="min-w-0 pr-2">
-                      <span className="font-medium text-slate-800">{job.side === 1 ? '正面' : '背面'}</span>
-                      <span className="ml-2 text-slate-500">{job.status}</span>
+                      <span className="font-medium text-slate-800">
+                        {job.side === 0 ? '双面交错' : job.side === 1 ? '正面' : '背面'}
+                      </span>
+                      <span className={`ml-2 ${job.stale ? 'text-amber-700' : 'text-slate-500'}`}>
+                        {job.stale ? (job.stale_reason || '需重新打印') : job.status}
+                      </span>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
                       <button
@@ -561,7 +666,11 @@ export function Step5PrintView({
                       >
                         <ExternalLink className="h-3.5 w-3.5" />
                       </button>
-                      {job.status !== '教师确认完成' ? (
+                      {job.stale ? (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                          历史记录
+                        </span>
+                      ) : job.status !== '教师确认完成' ? (
                         <button
                           type="button"
                           onClick={() => void handleConfirmJob(job.id)}

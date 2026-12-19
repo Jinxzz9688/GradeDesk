@@ -6,6 +6,7 @@ import type {
   ClassLearningSummary,
   Classroom,
   DeviceDetection,
+  DraftInfo,
   EquipmentConfig,
   MarkOptions,
   ModelFields,
@@ -16,6 +17,7 @@ import type {
   RecentProject,
   ReviewRunDetail,
   ReviewState,
+  RosterPreviewResponse,
   SetupState,
   Student,
   SystemInfo,
@@ -41,6 +43,17 @@ export async function getBackendConfig(): Promise<BackendConfig> {
   return cachedConfig;
 }
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const { url, token } = await getBackendConfig();
   const headers: Record<string, string> = {
@@ -54,7 +67,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const text = await resp.text();
   const data = text ? JSON.parse(text) : {};
   if (!resp.ok) {
-    throw new Error(typeof data?.detail === 'string' ? data.detail : `请求失败 (${resp.status})`);
+    throw new ApiError(
+      typeof data?.detail === 'string' ? data.detail : `请求失败 (${resp.status})`,
+      resp.status,
+      typeof data?.code === 'string' ? data.code : undefined,
+    );
   }
   return data as T;
 }
@@ -155,8 +172,11 @@ export const api = {
 
   projectState: () => request<WorkspaceState>('/api/projects/state'),
   recentProjects: () => request<{ items: RecentProject[] }>('/api/projects/recent'),
-  newProject: () => request<WorkspaceState>('/api/projects/new', { method: 'POST' }),
-  openProject: (path: string) => request<WorkspaceState>('/api/projects/open', { method: 'POST', body: JSON.stringify({ path }) }),
+  draftInfo: () => request<DraftInfo>('/api/projects/draft'),
+  newProject: (discard_unsaved = false) =>
+    request<WorkspaceState>('/api/projects/new', { method: 'POST', body: JSON.stringify({ discard_unsaved }) }),
+  openProject: (path: string, discard_unsaved = false) =>
+    request<WorkspaceState>('/api/projects/open', { method: 'POST', body: JSON.stringify({ path, discard_unsaved }) }),
   saveProject: (path?: string) => request<WorkspaceState>('/api/projects/save', { method: 'POST', body: JSON.stringify({ path: path ?? null }) }),
   setWorkingClass: (class_id: string) => request<WorkspaceState>('/api/projects/working-class', { method: 'POST', body: JSON.stringify({ class_id }) }),
 
@@ -165,10 +185,15 @@ export const api = {
   renameClass: (classId: string, name: string) => request<{ id: string; classes: Classroom[] }>(`/api/classes/${classId}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
   archiveClass: (classId: string, archived: boolean) => request<{ id: string; classes: Classroom[] }>(`/api/classes/${classId}/archive`, { method: 'POST', body: JSON.stringify({ archived }) }),
   updateStudents: (classId: string, students: Student[]) => request<{ id: string; students: Student[] }>(`/api/classes/${classId}/students`, { method: 'PUT', body: JSON.stringify({ students }) }),
-  importRoster: (classId: string, path: string, sheet_name?: string) =>
+  previewRoster: (classId: string, path: string) =>
+    request<RosterPreviewResponse>(`/api/classes/${classId}/preview-roster`, {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+  importRoster: (classId: string, path: string, sheet_name?: string, allow_conflicts = false) =>
     request<{ id: string; sheet: string; sheets: string[]; count: number; students: Student[] }>(
       `/api/classes/${classId}/import-roster`,
-      { method: 'POST', body: JSON.stringify({ path, sheet_name: sheet_name ?? null }) },
+      { method: 'POST', body: JSON.stringify({ path, sheet_name: sheet_name ?? null, allow_conflicts }) },
     ),
 
   getModelSettings: () => request<ModelSettings>('/api/settings/models'),
@@ -330,10 +355,21 @@ export const api = {
     side: number;
     action: 'preview' | 'export' | 'print';
     folder?: string | null;
-    mode?: 'simplex' | 'duplexlong' | 'duplexshort';
+    mode?: 'simplex';
     reverse?: boolean;
   }) =>
     request<{ path: string; print?: PrintState; state?: WorkspaceState }>('/api/print/face-pdf', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  duplexPdfAction: (body: {
+    batch_id: string;
+    action: 'preview' | 'export' | 'print';
+    folder?: string | null;
+    mode?: 'duplexlong' | 'duplexshort';
+    reverse?: boolean;
+  }) =>
+    request<{ path: string; print?: PrintState; state?: WorkspaceState }>('/api/print/duplex-pdf', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
