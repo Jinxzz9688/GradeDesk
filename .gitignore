@@ -10,8 +10,12 @@ __pycache__/
 .env*
 build/
 dist/
+desktop/dist/
+desktop/node_modules/
+desktop/src-tauri/target/
 *.app/
 *.icns
+!desktop/src-tauri/icons/*.icns
 *.zip
 *.pdf
 *.xlsx
