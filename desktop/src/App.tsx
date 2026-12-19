@@ -17,6 +17,9 @@ import { ClassModal } from './components/ClassModal';
 import { EquipmentModal } from './components/EquipmentModal';
 import { HomeView } from './components/HomeView';
 import { ModelsModal } from './components/ModelsModal';
+import { Step1SetupView } from './components/Step1SetupView';
+import { Step2AnswersView } from './components/Step2AnswersView';
+import { Step3GradingView } from './components/Step3GradingView';
 import { StepWorkspace } from './components/StepWorkspace';
 import type { BackendConfig, Classroom, RecentProject, SystemInfo, WorkspaceState } from './types';
 
@@ -344,7 +347,7 @@ export default function App() {
         </header>
 
         {/* Scrollable Workspace */}
-        <main className="flex-1 overflow-y-auto">
+        <main className="min-h-0 flex-1 overflow-y-auto">
           {view === 'home' ? (
             <HomeView
               state={state}
@@ -359,6 +362,35 @@ export default function App() {
               onOpenEquipment={() => setEquipmentOpen(true)}
               onOpenModels={() => setModelsOpen(true)}
               onEnterStep={(idx) => setView(idx)}
+            />
+          ) : view === 0 ? (
+            <Step1SetupView
+              backend={backend}
+              info={info}
+              state={state}
+              onStateChange={setState}
+              onNotify={notify}
+              onOpenModels={() => setModelsOpen(true)}
+              onGoStep={(idx) => setView(idx)}
+            />
+          ) : view === 1 ? (
+            <Step2AnswersView
+              backend={backend}
+              state={state}
+              onStateChange={setState}
+              onNotify={notify}
+              onGoStep={(idx) => setView(idx)}
+            />
+          ) : view === 2 ? (
+            <Step3GradingView
+              backend={backend}
+              info={info}
+              state={state}
+              classes={classes}
+              onStateChange={setState}
+              onNotify={notify}
+              onOpenModels={() => setModelsOpen(true)}
+              onGoStep={(idx) => setView(idx)}
             />
           ) : (
             <StepWorkspace

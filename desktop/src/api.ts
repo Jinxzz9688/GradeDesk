@@ -2,15 +2,20 @@ import { invoke } from '@tauri-apps/api/core';
 import { open as dialogOpen, save as dialogSave } from '@tauri-apps/plugin-dialog';
 import type {
   BackendConfig,
+  BatchesState,
   Classroom,
   DeviceDetection,
   EquipmentConfig,
   MarkOptions,
   ModelFields,
   ModelSettings,
+  NormBox,
+  QuestionsState,
   RecentProject,
+  SetupState,
   Student,
   SystemInfo,
+  TaskSnapshot,
   WorkspaceState,
 } from './types';
 
@@ -38,7 +43,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
   };
-  const resp = await fetch(`${url}${path}`, { ...init, headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) } });
+  const resp = await fetch(`${url}${path}`, {
+    ...init,
+    headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
+  });
   const text = await resp.text();
   const data = text ? JSON.parse(text) : {};
   if (!resp.ok) {
@@ -62,9 +70,64 @@ export async function waitForBackend(timeoutMs = 8000): Promise<void> {
   throw new Error('无法连接到本机 GradeDesk Python 引擎，请检查 .venv 环境。');
 }
 
-export function mediaUrl(config: BackendConfig, kind: 'blank' | 'context', index: number): string {
-  const q = config.token ? `?token=${encodeURIComponent(config.token)}` : '';
-  return `${config.url}/api/media/${kind}/${index}${q}`;
+export function mediaUrl(
+  config: BackendConfig,
+  kind: 'blank' | 'context' | 'pending_front' | 'pending_back',
+  index: number,
+  cacheBust?: number | string,
+): string {
+  const params = new URLSearchParams();
+  if (config.token) params.set('token', config.token);
+  if (cacheBust !== undefined) params.set('v', String(cacheBust));
+  const qs = params.toString();
+  return `${config.url}/api/media/${kind}/${index}${qs ? `?${qs}` : ''}`;
+}
+
+export function submissionMediaUrl(
+  config: BackendConfig,
+  subIndex: number,
+  pageIndex: number,
+  cacheBust?: number | string,
+): string {
+  const params = new URLSearchParams();
+  if (config.token) params.set('token', config.token);
+  if (cacheBust !== undefined) params.set('v', String(cacheBust));
+  const qs = params.toString();
+  return `${config.url}/api/media/submission/${subIndex}/${pageIndex}${qs ? `?${qs}` : ''}`;
+}
+
+export async function subscribeTask<T = Record<string, unknown>>(
+  taskId: string,
+  onUpdate: (snap: TaskSnapshot<T>) => void,
+): Promise<TaskSnapshot<T>> {
+  const { url, token } = await getBackendConfig();
+  const q = token ? `?token=${encodeURIComponent(token)}` : '';
+  return new Promise((resolve, reject) => {
+    const es = new EventSource(`${url}/api/tasks/${taskId}/events${q}`);
+    let last: TaskSnapshot<T> | null = null;
+    es.onmessage = (ev) => {
+      try {
+        const snap = JSON.parse(ev.data) as TaskSnapshot<T>;
+        last = snap;
+        onUpdate(snap);
+        if (snap.status === 'done' || snap.status === 'error' || snap.status === 'cancelled') {
+          es.close();
+          resolve(snap);
+        }
+      } catch (err) {
+        es.close();
+        reject(err);
+      }
+    };
+    es.onerror = () => {
+      es.close();
+      if (last && (last.status === 'done' || last.status === 'error' || last.status === 'cancelled')) {
+        resolve(last);
+      } else {
+        request<TaskSnapshot<T>>(`/api/tasks/${taskId}`).then(resolve).catch(reject);
+      }
+    };
+  });
 }
 
 export const api = {
@@ -104,6 +167,109 @@ export const api = {
 
   getMarkSettings: () => request<MarkOptions>('/api/settings/marks'),
   saveMarkSettings: (options: MarkOptions) => request<MarkOptions>('/api/settings/marks', { method: 'PUT', body: JSON.stringify(options) }),
+
+  cancelTask: (taskId: string) => request<TaskSnapshot>(`/api/tasks/${taskId}/cancel`, { method: 'POST' }),
+
+  // Step 1
+  getSetupState: () => request<SetupState>('/api/setup/state'),
+  importSetupFiles: (body: {
+    kind: 'blank' | 'context';
+    paths: string[];
+    teacher_reference?: boolean;
+    physical?: boolean;
+    answer_key?: boolean;
+  }) => request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/import', { method: 'POST', body: JSON.stringify(body) }),
+  deleteSetupPage: (kind: 'blank' | 'context', index: number) =>
+    request<{ setup: SetupState; state: WorkspaceState }>(`/api/setup/pages/${kind}/${index}`, { method: 'DELETE' }),
+  rotateSetupPage: (kind: 'blank' | 'context', index: number) =>
+    request<{ setup: SetupState; state: WorkspaceState }>(`/api/setup/pages/${kind}/${index}/rotate`, { method: 'POST' }),
+  updateSetupOptions: (body: { teacher_answers?: boolean; instructions?: string; paper?: [number, number] | string }) =>
+    request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/options', { method: 'PUT', body: JSON.stringify(body) }),
+  startAnalyze: (body: { instructions?: string; teacher_answers?: boolean }) =>
+    request<TaskSnapshot>('/api/setup/analyze', { method: 'POST', body: JSON.stringify(body) }),
+
+  // Step 2
+  getQuestions: () => request<QuestionsState>('/api/questions'),
+  addQuestion: (body: Record<string, unknown>) =>
+    request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions', { method: 'POST', body: JSON.stringify(body) }),
+  updateQuestion: (
+    questionId: string,
+    body: {
+      group?: string;
+      page?: number;
+      label?: string;
+      type?: string;
+      prompt?: string;
+      answer?: string;
+      rubric?: string;
+      needs_context?: boolean;
+      confirm?: boolean;
+      write_box?: NormBox | null;
+      number_bbox?: NormBox | null;
+      bbox?: NormBox | null;
+    },
+  ) =>
+    request<{ questions: QuestionsState; state: WorkspaceState }>(`/api/questions/${encodeURIComponent(questionId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteQuestion: (questionId: string) =>
+    request<{ questions: QuestionsState; state: WorkspaceState }>(`/api/questions/${encodeURIComponent(questionId)}`, {
+      method: 'DELETE',
+    }),
+  bulkConfirmQuestions: (overrideIds?: string[]) =>
+    request<{ confirmed: number; skipped: number; questions: QuestionsState; state: WorkspaceState }>(
+      '/api/questions/bulk-confirm',
+      { method: 'POST', body: JSON.stringify({ override_ids: overrideIds ?? null }) },
+    ),
+  approveLayout: () =>
+    request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions/approve-layout', { method: 'POST' }),
+
+  // Step 3
+  getBatches: () => request<BatchesState>('/api/batches'),
+  importPendingPages: (body: { side: 'fronts' | 'backs' | 'duplex'; paths: string[]; is_photos?: boolean }) =>
+    request<{ batches: BatchesState; state: WorkspaceState }>('/api/batches/pending/import', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updatePendingOptions: (body: { name?: string; class_id?: string; reverse?: boolean }) =>
+    request<{ batches: BatchesState; state: WorkspaceState }>('/api/batches/pending/options', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  editPendingItem: (body: { side: 'fronts' | 'backs'; row: number; action: 'rotate' | 'remove' | 'move'; target_row?: number }) =>
+    request<{ batches: BatchesState; state: WorkspaceState }>('/api/batches/pending/edit', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  clearPending: () =>
+    request<{ batches: BatchesState; state: WorkspaceState }>('/api/batches/pending', { method: 'DELETE' }),
+  commitPendingBatch: (body: { name?: string; class_id?: string }) =>
+    request<{ batch_id: string; count: number; ratio_warning: boolean; batches: BatchesState; state: WorkspaceState }>(
+      '/api/batches/pending/commit',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  setBatchClass: (batchId: string, class_id: string) =>
+    request<{ restored: boolean; batches: BatchesState; state: WorkspaceState }>(`/api/batches/${batchId}/class`, {
+      method: 'POST',
+      body: JSON.stringify({ class_id }),
+    }),
+  excludeSubmission: (batchId: string, subIndex: number, excluded: boolean) =>
+    request<{ batches: BatchesState; state: WorkspaceState }>(
+      `/api/batches/${batchId}/submissions/${subIndex}/exclude`,
+      { method: 'POST', body: JSON.stringify({ excluded }) },
+    ),
+  saveBatchPairing: (batchId: string, assignments: Record<string, string>, absent_student_ids: string[]) =>
+    request<{ batches: BatchesState; state: WorkspaceState }>(`/api/batches/${batchId}/pairing`, {
+      method: 'POST',
+      body: JSON.stringify({ assignments, absent_student_ids }),
+    }),
+  startAutoPair: (batchId: string, body: { online?: boolean; refresh_unlocked?: boolean }) =>
+    request<TaskSnapshot>(`/api/batches/${batchId}/auto-pair`, { method: 'POST', body: JSON.stringify(body) }),
+  startGradeBatch: (
+    batchId: string,
+    body: { mode: 'fast' | 'precise'; submission_index?: number | null; full?: boolean; preserve_teacher?: boolean },
+  ) => request<TaskSnapshot>(`/api/batches/${batchId}/grade`, { method: 'POST', body: JSON.stringify(body) }),
 };
 
 export async function pickOpenFile(title: string, extensions: string[]): Promise<string | null> {
@@ -116,6 +282,20 @@ export async function pickOpenFile(title: string, extensions: string[]): Promise
     filters: [{ name: title, extensions }],
   });
   return typeof selected === 'string' ? selected : null;
+}
+
+export async function pickOpenFiles(title: string, extensions: string[]): Promise<string[]> {
+  if (!isTauriRuntime()) {
+    const raw = window.prompt(`${title}（多个路径请用逗号分隔）`);
+    return raw ? raw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+  }
+  const selected = await dialogOpen({
+    title,
+    multiple: true,
+    filters: [{ name: title, extensions }],
+  });
+  if (Array.isArray(selected)) return selected;
+  return typeof selected === 'string' ? [selected] : [];
 }
 
 export async function pickSaveFile(title: string, defaultPath: string, extensions: string[]): Promise<string | null> {

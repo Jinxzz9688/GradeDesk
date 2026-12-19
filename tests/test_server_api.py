@@ -235,6 +235,152 @@ class LocalBackendTests(unittest.TestCase):
             if proc.stderr:
                 proc.stderr.close()
 
+    def test_step1_step2_step3_full_workflow_and_mocked_grading(self):
+        import fitz
+        from unittest.mock import patch
+
+        # 1. Create a 2-page blank PDF and a 4-page duplex student PDF
+        blank_pdf = Path(self.tmp.name) / 'blank_duplex.pdf'
+        with fitz.open() as doc:
+            for label in ('Front Blank', 'Back Blank'):
+                pg = doc.new_page(width=595, height=842)
+                pg.insert_text((72, 72), label)
+            doc.save(blank_pdf)
+
+        student_pdf = Path(self.tmp.name) / 'students_duplex.pdf'
+        with fitz.open() as doc:
+            for label in ('S1 Front', 'S1 Back', 'S2 Front', 'S2 Back'):
+                pg = doc.new_page(width=595, height=842)
+                pg.insert_text((72, 72), label)
+            doc.save(student_pdf)
+
+        # Step 1: import blank PDF, rotate page 0, set options
+        status, res = _http_json(
+            self.base_url, '/api/setup/import', method='POST', token=self.token,
+            body={'kind': 'blank', 'paths': [str(blank_pdf)], 'teacher_reference': True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(res['setup']['blank']), 2)
+        self.assertTrue(res['setup']['teacher_answers'])
+
+        status, rot = _http_json(
+            self.base_url, '/api/setup/pages/blank/0/rotate', method='POST', token=self.token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(rot['setup']['blank']), 2)
+
+        status, opts = _http_json(
+            self.base_url, '/api/setup/options', method='PUT', token=self.token,
+            body={'instructions': '严格按拼写判分', 'paper': [210, 297]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(opts['setup']['instructions'], '严格按拼写判分')
+
+        # Step 2: add two questions, adjust write_box, bulk confirm, approve layout
+        for qid, page, ans in (('Q1', 1, 'apple'), ('Q2', 2, 'banana')):
+            status, added = _http_json(
+                self.base_url, '/api/questions', method='POST', token=self.token,
+                body={
+                    'id': qid, 'page': page, 'label': qid, 'type': '填空',
+                    'prompt': f'Write {ans}', 'answer': ans, 'rubric': f'拼写为 {ans} 得满分',
+                    'write_box': [0.2, 0.2, 0.5, 0.26],
+                },
+            )
+            self.assertEqual(status, 200)
+        self.assertEqual(len(added['questions']['items']), 2)
+
+        status, updated = _http_json(
+            self.base_url, '/api/questions/Q1', method='PUT', token=self.token,
+            body={'write_box': [0.22, 0.21, 0.55, 0.27], 'number_bbox': [0.15, 0.21, 0.20, 0.26]},
+        )
+        self.assertEqual(status, 200)
+        q1 = next(q for q in updated['questions']['items'] if q['id'] == 'Q1')
+        self.assertEqual(q1['write_box'], [0.22, 0.21, 0.55, 0.27])
+
+        status, bulk = _http_json(
+            self.base_url, '/api/questions/bulk-confirm', method='POST', token=self.token, body={},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(bulk['confirmed'], 2)
+
+        status, approved = _http_json(
+            self.base_url, '/api/questions/approve-layout', method='POST', token=self.token,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(approved['questions']['layout_approved'])
+
+        # Step 3: create class with 2 students, import duplex student PDF, commit batch, pair students
+        status, cls = _http_json(self.base_url, '/api/classes', method='POST', token=self.token, body={'name': '六年级1班'})
+        cid = cls['id']
+        status, stu_res = _http_json(
+            self.base_url, f'/api/classes/{cid}/students', method='PUT', token=self.token,
+            body={'students': [{'number': '01', 'name': '王小明'}, {'number': '02', 'name': '李小红'}]},
+        )
+        self.assertEqual(status, 200)
+        s1_id, s2_id = stu_res['students'][0]['id'], stu_res['students'][1]['id']
+
+        status, pend = _http_json(
+            self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+            body={'side': 'duplex', 'paths': [str(student_pdf)]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(pend['batches']['pending']['front_count'], 2)
+        self.assertEqual(pend['batches']['pending']['back_count'], 2)
+
+        status, committed = _http_json(
+            self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+            body={'name': 'Unit1听写', 'class_id': cid},
+        )
+        self.assertEqual(status, 200)
+        bid = committed['batch_id']
+        self.assertEqual(committed['count'], 2)
+
+        # Verify submission image streaming works
+        with urlrequest.urlopen(f'{self.base_url}/api/media/submission/0/0?token={self.token}', timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(resp.headers.get_content_type().startswith('image/'))
+
+        # Save manual pairing
+        status, paired = _http_json(
+            self.base_url, f'/api/batches/{bid}/pairing', method='POST', token=self.token,
+            body={'assignments': {'0': s1_id}, 'absent_student_ids': [s2_id]},
+        )
+        self.assertEqual(status, 200)
+        sub0 = paired['batches']['batches'][0]['submissions'][0]
+        self.assertEqual(sub0['student_name'], '王小明')
+
+        # Run mocked grading task via SSE
+        fake_conn = ({'provider': 'mock', 'url': 'https://mock.local/v1', 'model': 'mock-flash', 'key': 'k',
+                      '_grading_mode': 'fast', 'timeout_seconds': 60, 'max_calls': 50, '_auto_max_calls': False,
+                      'parallel_limit': 1, '_meter': {'calls': 0, 'tokens': 0}}, None, 'issues')
+        fake_grade_result = {
+            'results': [
+                {'id': 'Q1', 'page': 1, 'verdict': 'correct', 'reviewed': False, 'mark_box': [0.22, 0.21, 0.28, 0.25], 'transcription': 'apple'},
+                {'id': 'Q2', 'page': 2, 'verdict': 'incorrect', 'reviewed': False, 'mark_box': [0.2, 0.2, 0.3, 0.26], 'transcription': 'banan'},
+            ],
+            'auto_review_summary': {'attempted': 1, 'resolved': 1, 'remaining': 0},
+        }
+        with patch('server.workflow_ops._build_grade_connections', return_value=fake_conn), \
+             patch('server.workflow_ops.grade_with_review', return_value=fake_grade_result):
+            status, task_snap = _http_json(
+                self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                body={'mode': 'fast', 'submission_index': 0},
+            )
+            self.assertEqual(status, 200)
+            events = []
+            with urlrequest.urlopen(f"{self.base_url}/api/tasks/{task_snap['id']}/events?token={self.token}", timeout=5) as resp:
+                for raw in resp:
+                    line = raw.decode('utf-8').strip()
+                    if line.startswith('data:'):
+                        events.append(json.loads(line[5:].strip()))
+            self.assertEqual(events[-1]['status'], 'done')
+            self.assertEqual(events[-1]['result']['completed'], 1)
+
+        status, after = _http_json(self.base_url, '/api/batches', token=self.token)
+        self.assertEqual(status, 200)
+        self.assertTrue(after['batches'][0]['submissions'][0]['graded'])
+        self.assertEqual(after['batches'][0]['submissions'][0]['correct_count'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

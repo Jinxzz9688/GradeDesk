@@ -138,3 +138,130 @@ export interface DeviceDetection {
   scanners: DetectedDevice[];
   printers: DetectedDevice[];
 }
+
+export interface TaskSnapshot<T = Record<string, unknown>> {
+  id: string;
+  kind: string;
+  status: 'pending' | 'running' | 'done' | 'error' | 'cancelled';
+  message: string;
+  progress: number | null;
+  result: T | null;
+  error: string | null;
+  updated_at: number;
+}
+
+// ── Step 1 ──
+
+export interface SetupPageMeta {
+  index: number;
+  name: string;
+  pdf_mm: [number, number] | null;
+  answer_key: boolean;
+  answer_mode: string | null;
+  paper_reference: boolean;
+  teacher_layout: string | null;
+}
+
+export interface SetupState {
+  blank: SetupPageMeta[];
+  context: SetupPageMeta[];
+  teacher_answers: boolean;
+  instructions: string;
+  notes: string;
+  paper: [number, number];
+  has_questions: boolean;
+  has_submissions: boolean;
+}
+
+// ── Step 2 ──
+
+export type NormBox = [number, number, number, number];
+
+export interface QuestionItem {
+  id: string;
+  group?: string;
+  page: number;
+  label: string;
+  type?: string;
+  prompt?: string;
+  answer?: string;
+  rubric?: string;
+  confirmed?: boolean;
+  needs_context?: boolean;
+  context_note?: string;
+  review_note?: string;
+  bbox?: NormBox;
+  write_box?: NormBox;
+  number_bbox?: NormBox;
+  read_region?: NormBox;
+  layout_source?: string;
+}
+
+export interface LayoutIssue {
+  label: string;
+  reasons: string[];
+}
+
+export interface QuestionsState {
+  items: QuestionItem[];
+  blank_count: number;
+  layout_approved: boolean;
+  layout_issues: LayoutIssue[];
+  notes: string;
+  confirmed_count: number;
+}
+
+// ── Step 3 ──
+
+export interface PendingRow {
+  sheet_no: number;
+  front: { name: string } | null;
+  back: { name: string } | null;
+}
+
+export interface PendingScanState {
+  active: boolean;
+  duplex: boolean;
+  name: string;
+  class_id: string;
+  reverse: boolean;
+  rows: PendingRow[];
+  front_count: number;
+  back_count: number;
+}
+
+export interface SubmissionSummary {
+  index: number;
+  sheet_no: number;
+  name: string;
+  page_count: number;
+  mapping: number[];
+  excluded: boolean;
+  student_id: string;
+  student_name: string;
+  student_match_status: string;
+  student_binding_locked: boolean;
+  graded: boolean;
+  run_index: number | null;
+  issue_count: number;
+  correct_count: number;
+  total_count: number;
+}
+
+export interface BatchSummary {
+  id: string;
+  name: string;
+  duplex: boolean;
+  reverse_scan: boolean;
+  classroom: { id: string; name: string } | null;
+  absent_student_ids: string[];
+  submissions: SubmissionSummary[];
+}
+
+export interface BatchesState {
+  blank_count: number;
+  questions_ready: boolean;
+  layout_approved: boolean;
+  pending: PendingScanState;
+  batches: BatchSummary[];
+}
