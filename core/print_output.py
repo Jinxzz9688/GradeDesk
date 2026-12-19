@@ -161,6 +161,7 @@ def write_face_pdf(plan,side,paper,offset,folder,calibration=None,*,progress=Non
         doc.set_page_labels([{'startpage':i,'prefix':f'Sheet-{item.get("sheet_no",item["submission"]+1):03d}'} for i,item in enumerate(plan)])
         prepare_print_pdf(doc,paper)
         data=doc.tobytes()
+    folder=Path(folder).resolve()
     folder.mkdir(parents=True,exist_ok=True)
     stamp=time.strftime('%Y%m%d_%H%M%S')+'_'+uuid.uuid4().hex[:6]
     path=folder/f'{stamp}_{"正面" if side==1 else "背面"}_仅批注_{paper[0]:g}x{paper[1]:g}mm.pdf'

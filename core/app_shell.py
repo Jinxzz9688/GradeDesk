@@ -1,5 +1,6 @@
 """Desktop workspace around the existing five workflow views."""
 from pathlib import Path
+import sys
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -80,6 +81,21 @@ class AppShell:
         ttk_label.pack(side='left',padx=(7,0))
 
     def _nav_button(self,parent,text,command,**kw):
+        if sys.platform=='darwin':
+            label=tk.Label(parent,text=text,relief='flat',bd=0,highlightthickness=0,
+                           bg=t.BRAND,fg=t.NAV_TEXT,anchor='w',font='TkDefaultFont',cursor='hand2',**kw)
+            base_bg=[t.BRAND]
+            orig_configure=label.configure
+            def configure(*args,**cfg):
+                if 'bg' in cfg:base_bg[0]=cfg['bg']
+                elif 'background' in cfg:base_bg[0]=cfg['background']
+                return orig_configure(*args,**cfg)
+            label.configure=configure
+            label.config=configure
+            label.bind('<Button-1>',lambda _:command())
+            label.bind('<Enter>',lambda _:orig_configure(bg=t.NAV_HOVER,fg=t.PANEL))
+            label.bind('<Leave>',lambda _:orig_configure(bg=base_bg[0],fg=t.PANEL if base_bg[0]==t.NAV_ACTIVE else t.NAV_TEXT))
+            return label
         return tk.Button(parent,text=text,command=command,relief='flat',bd=0,highlightthickness=0,
                          bg=t.BRAND,fg=t.NAV_TEXT,activebackground=t.NAV_HOVER,activeforeground=t.PANEL,
                          anchor='w',font='TkDefaultFont',cursor='hand2',**kw)

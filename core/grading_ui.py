@@ -139,7 +139,9 @@ def show_connections(app):
     frame=ttk.Frame(win,padding=20);frame.pack(fill='both',expand=True)
     frame.columnconfigure(1,weight=1)
     ttk.Label(frame,text='批改连接',style='Title.TLabel').grid(row=0,column=0,columnspan=2,sticky='w')
-    ttk.Label(frame,text='设置对本机所有项目生效，密钥由当前 Windows 账户加密。',style='Muted.TLabel').grid(row=1,column=0,columnspan=2,sticky='w',pady=(5,10))
+    from core.platform_utils import is_macos
+    note='设置对本机所有项目生效，密钥由当前 macOS 钥匙串加密。' if is_macos() else '设置对本机所有项目生效，密钥由当前 Windows 账户加密。'
+    ttk.Label(frame,text=note,style='Muted.TLabel').grid(row=1,column=0,columnspan=2,sticky='w',pady=(5,10))
     source=ttk.Combobox(frame,state='readonly',textvariable=app.mode_connection,values=(OFFICIAL,RELAY),width=28)
     source.grid(row=2,column=0,columnspan=2,sticky='w',pady=(0,4))
     relay_fields=[]

@@ -1,10 +1,14 @@
-"""Windows driver inventory. Run off the Tk thread."""
+"""Local printer and scanner inventory. Run off the Tk thread."""
 import json
+import os
+import shutil
 import subprocess
+import sys
 import threading
 import queue
 from pathlib import Path
 from core.hanvon_stack import DEFAULT_CONSOLE
+from core.platform_utils import subprocess_window_kwargs
 
 SCRIPT = r"""
 [Console]::OutputEncoding=[Text.Encoding]::UTF8
@@ -24,10 +28,39 @@ foreach($info in $manager.DeviceInfos){
 """
 
 
-def detect(exe):
+def _detect_macos():
+    env={**os.environ,'LC_ALL':'C','LANG':'C'}
     def lines(args):
         try:
-            result=subprocess.run(args,capture_output=True,timeout=18,creationflags=subprocess.CREATE_NO_WINDOW)
+            result=subprocess.run(args,capture_output=True,timeout=10,env=env)
+            return result.stdout.decode('utf-8',errors='replace').splitlines()
+        except (OSError,subprocess.TimeoutExpired):
+            return []
+    printers=[]
+    for name in [line.strip() for line in lines(['lpstat','-e']) if line.strip()]:
+        opts=lines(['lpoptions','-p',name,'-l'])
+        color=True
+        duplex=False
+        for line in opts:
+            low=line.lower()
+            if low.startswith('colormodel') or '/color' in low:
+                vals=line.split(':',1)[1].lower() if ':' in line else ''
+                color=any(tok in vals for tok in ('rgb','color','cmyk'))
+            if low.startswith('duplex'):
+                vals=line.split(':',1)[1].lower() if ':' in line else ''
+                duplex='duplexnotumble' in vals or 'duplextumble' in vals
+        note=('彩色' if color else '黑白')+(' · 可翻面，默认单面' if duplex and 'ST313W' not in name.upper() else ' · 单面')
+        printers.append((name,note))
+    return [],printers
+
+
+def detect(exe):
+    if os.name!='nt':
+        if sys.platform=='darwin':return _detect_macos()
+        return [],[]
+    def lines(args):
+        try:
+            result=subprocess.run(args,capture_output=True,timeout=18,**subprocess_window_kwargs())
             try:return result.stdout.decode('utf-8-sig').splitlines()
             except UnicodeDecodeError:return result.stdout.decode('mbcs',errors='replace').splitlines()
         except (OSError,subprocess.TimeoutExpired):return []
@@ -105,6 +138,13 @@ def picker(app,parent,values):
                     continue
                 selected.update(scanner_profile=name,scanner_exe=exe)
             else:
+                if os.name!='nt' and sys.platform=='darwin':
+                    lp=shutil.which('lp') or '/usr/bin/lp'
+                    if not Path(lp).is_file():
+                        notices.append('未找到 macOS 系统打印命令 lp，可先导出批注 PDF 再用预览应用按 100% 打印。')
+                        continue
+                    selected.update(printer_name=name,print_exe=lp)
+                    continue
                 paths=[Path(devices.get('print_exe',''))]+[Path(os.environ.get(k,''))/'SumatraPDF/SumatraPDF.exe' for k in ('LOCALAPPDATA','ProgramFiles')]
                 path=next((p for p in paths if p.is_file()),None)
                 if not path:

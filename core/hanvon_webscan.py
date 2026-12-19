@@ -263,10 +263,17 @@ def _collect(ws,command,folder,paper,duplex,progress,notify,cancel):
         if key=='count':
             counts.append(int(value))
         elif key=='path':
-            path=Path(value)
-            if (not path.is_absolute() or path.parent!=folder or path.suffix.lower()!='.png'
-                or not path.name.startswith('GradeDesk') or ':' in path.name or path in seen):
+            raw=Path(value)
+            if (not raw.is_absolute() or '..' in raw.parts or raw.suffix.lower()!='.png'
+                or not raw.name.startswith('GradeDesk') or ':' in raw.name):
                 raise ValueError('扫描文件路径异常或重复，已停止导入以免错配。')
+            try:
+                resolved_parent=raw.parent.resolve()
+                path=resolved_parent/raw.name
+                if resolved_parent!=folder or path.is_symlink() or path in seen:
+                    raise ValueError('扫描文件路径异常或重复，已停止导入以免错配。')
+            except OSError as exc:
+                raise ValueError('扫描文件路径异常或重复，已停止导入以免错配。') from exc
             seen.add(path);paths.append(path)
         elif key in ('image','encoded'):
             encoded=value if key=='encoded' else None

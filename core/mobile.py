@@ -107,9 +107,9 @@ def receive(app,duplex,callback,teacher=True):
     import tkinter as tk
     from tkinter import ttk,messagebox
     from PIL import ImageTk
+    from core.platform_utils import lan_ipv4
     try:
-        addresses=socket.gethostbyname_ex(socket.gethostname())[2]
-        ip=next(a for a in addresses if ipaddress.ip_address(a).is_private and not ipaddress.ip_address(a).is_loopback)
+        ip=lan_ipv4()
         folder=tempfile.TemporaryDirectory(prefix='paper_')
         server=Receiver(ip,folder.name)
     except (OSError,StopIteration):

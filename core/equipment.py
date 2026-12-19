@@ -126,7 +126,9 @@ def show(app):
     body=ttk.Frame(dialog,padding=14)
     body.pack(fill='both',expand=True)
     ttk.Label(body,text='选择已有设备，可随时修改',style='Title.TLabel').pack(anchor='w')
-    ttk.Label(body,text='在 Windows 电脑上运行。已有 PDF 或图片就能试用。',style='Muted.TLabel').pack(anchor='w',pady=4)
+    from core.platform_utils import is_macos
+    platform_note='在 macOS 电脑上运行。已有 PDF 或图片就能试用。' if is_macos() else '在 Windows 电脑上运行。已有 PDF 或图片就能试用。'
+    ttk.Label(body,text=platform_note,style='Muted.TLabel').pack(anchor='w',pady=4)
     values={}
     grid=ttk.Frame(body)
     grid.pack(fill='x')

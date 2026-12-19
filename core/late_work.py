@@ -75,7 +75,8 @@ def record_dialog(app,papers,prepared,done):
     scroll.configure(command=can.yview)
     body=ttk.Frame(can);can.create_window(0,0,window=body,anchor='nw')
     body.bind('<Configure>',lambda e:can.configure(scrollregion=can.bbox('all')))
-    win.bind('<MouseWheel>',lambda e:can.yview_scroll(-int(e.delta/120),'units'))
+    from core.platform_utils import scroll_canvas
+    win.bind('<MouseWheel>',lambda e:scroll_canvas(can,e))
     values=[[tk.StringVar(win) for q in qs] for p in papers]
     index=0
     def draw():

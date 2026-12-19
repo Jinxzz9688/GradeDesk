@@ -147,7 +147,8 @@ def pairing_dialog(app,batch,classroom,*,auto_open=False):
                               command=lambda sid=s['id']:quick(sid))
             button.configure(width=11)
             button.grid(row=j//cols,column=j%cols,padx=2,pady=1,sticky='ew')
-            button.bind('<MouseWheel>',lambda e:strip.yview_scroll(-1 if e.delta>0 else 1,'units'))
+            from core.platform_utils import scroll_canvas
+            button.bind('<MouseWheel>',lambda e:scroll_canvas(strip,e))
 
     strip.bind('<Configure>',lambda e:show_header())
     def complete():
@@ -394,7 +395,8 @@ class LearningWindow(tk.Toplevel):
                 canvas.create_rectangle(column*i+2,y+2,column*(i+1)-2,y+height-2,outline='',fill=bg)
                 canvas.create_text(column*i+column/2,y+height/2,text=f"{data['rate']:.0%}" if data else '—',fill=fg)
         canvas.configure(scrollregion=(0,0,7*column,(len(self.students)+1)*height))
-        canvas.bind('<MouseWheel>',lambda e:canvas.yview_scroll(-int(e.delta/120),'units'))
+        from core.platform_utils import scroll_canvas
+        canvas.bind('<MouseWheel>',lambda e:scroll_canvas(canvas,e))
 
     def populate_profile(self, class_index, student_index):
         sid=self.students[student_index-1][0] if student_index>0 else None

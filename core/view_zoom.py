@@ -1,4 +1,7 @@
 """Wheel zoom and panning shared by the paper canvases."""
+import sys
+from core.platform_utils import wheel_steps
+
 ZOOM_STEP=1.15
 
 
@@ -33,11 +36,12 @@ def resize_centered(canvas,size,draw,point):
 
 
 def bind_navigation(canvas,zoom,*,wheel_zooms=False,left_pan=False):
+    zoom_mod=(0x4|0x8) if sys.platform=='darwin' else 0x4
     def wheel(event):
-        steps=1 if event.num==4 else -1 if event.num==5 else event.delta/120
+        steps=wheel_steps(event)
         low,high=canvas.yview()
         if steps:
-            if wheel_zooms or event.state & 0x4 or high-low>=.9999:
+            if wheel_zooms or event.state & zoom_mod or high-low>=.9999:
                 zoom(ZOOM_STEP**max(-8,min(8,steps)),(event.x,event.y))
             else:
                 canvas.yview_scroll(-round(steps) if abs(steps)>=1 else (-1 if steps>0 else 1),'units')
@@ -54,6 +58,7 @@ def bind_navigation(canvas,zoom,*,wheel_zooms=False,left_pan=False):
 
     for event in ('<MouseWheel>','<Button-4>','<Button-5>'):
         canvas.bind(event,wheel)
-    for button in ((1,2) if left_pan else (2,)):
+    buttons=((1,2,3) if left_pan else (2,3)) if sys.platform=='darwin' else ((1,2) if left_pan else (2,))
+    for button in buttons:
         canvas.bind(f'<Button-{button}>',begin)
         canvas.bind(f'<B{button}-Motion>',pan)

@@ -39,11 +39,22 @@ def render(project,batch,room,paper):
     L=20;R=pg.rect.width-L;X=L+81;W=(R-X)/len(rates)
     h=min(17,(pg.rect.height-139)/(len(rows)+len(tail)))
     if h<7 or W<7:raise ValueError('当前纸张过小，请换较大纸型后再输出成绩单。')
-    folder=Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'
-    fonts=[]
-    for name in ['msyh.ttc','msyhbd.ttc']:
-        f=folder/name
-        fonts.append(fitz.Font(fontfile=str(f)) if f.exists() else fitz.Font('china-s'))
+    import sys
+    if sys.platform=='darwin':
+        font_pairs=[
+            ('/System/Library/Fonts/Hiragino Sans GB.ttc','/System/Library/Fonts/STHeiti Light.ttc','/System/Library/Fonts/Supplemental/Songti.ttc'),
+            ('/System/Library/Fonts/STHeiti Medium.ttc','/System/Library/Fonts/Hiragino Sans GB.ttc','/System/Library/Fonts/Supplemental/Songti.ttc'),
+        ]
+        fonts=[]
+        for candidates in font_pairs:
+            chosen=next((Path(p) for p in candidates if Path(p).is_file()),None)
+            fonts.append(fitz.Font(fontfile=str(chosen)) if chosen else fitz.Font('china-s'))
+    else:
+        folder=Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'
+        fonts=[]
+        for name in ['msyh.ttc','msyhbd.ttc']:
+            f=folder/name
+            fonts.append(fitz.Font(fontfile=str(f)) if f.exists() else fitz.Font('china-s'))
     writer=fitz.TextWriter(pg.rect)
     def txt(x,y,t,size=8,b=False,align=.5,limit=None):
         font=fonts[int(b)]
