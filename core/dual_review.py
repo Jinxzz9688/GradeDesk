@@ -18,7 +18,10 @@ VERDICTS={'correct':'正确','partial':'半对','incorrect':'错误','needs_revi
 
 
 def endpoint_identity(config):
-    parts=urlsplit(config.get('url','').strip())
+    from core.model_registry import safe_urlsplit
+    parts=safe_urlsplit(config.get('url',''))
+    if parts is None:
+        return (str(config.get('url','')).strip(),config.get('model','').strip())
     host=parts.hostname or ''
     if parts.port not in (None,443):host+=f':{parts.port}'
     return (host+parts.path.rstrip('/').removesuffix('/chat/completions'),
@@ -26,20 +29,28 @@ def endpoint_identity(config):
 
 
 def validate_connection(config,role):
-    url=urlsplit(config.get('url',''))
-    if url.scheme!='https' or not url.hostname or url.username or url.password or url.query or url.fragment:
+    if config.get('vendor_enabled') is False:
+        raise ValueError(role+'所选服务当前处于停用状态，请在模型中心启用该服务或切换其他厂商。')
+    from core.model_registry import is_loopback_host, safe_urlsplit
+    url=safe_urlsplit(config.get('url',''))
+    if url is None:
+        raise ValueError(role+'的 API 地址格式无效，请填写合法的 HTTPS 接口地址。')
+    loopback=is_loopback_host(url.hostname)
+    allowed_schemes=('https','http') if loopback else ('https',)
+    if url.scheme not in allowed_schemes or not url.hostname or url.username or url.password or url.query or url.fragment:
         raise ValueError(role+'的 API 地址应是 HTTPS 接口地址，例如 https://…/v1，不能包含密钥。')
-    try:url.port
-    except ValueError:raise ValueError(role+'的 API 地址包含无效端口。') from None
     from core.api_pool import parse_keys
-    if not config.get('model') or not parse_keys(config.get('key')):
+    allow_keyless=bool(loopback and config.get('allow_empty_key'))
+    if not config.get('model') or (not allow_keyless and not parse_keys(config.get('key'))):
         raise ValueError(role+'需要填写模型 ID 和 API Key。')
 
 
 def model_info(config):
+    from core.model_registry import safe_urlsplit
     endpoint,model=endpoint_identity(config)
+    parts=safe_urlsplit(config.get('url',''))
     return {'model':config.get('model',''), 'provider':config.get('provider',''),
-            'endpoint':urlsplit(config.get('url','')).hostname,
+            'endpoint':parts.hostname if parts else None,
             'connection_id':sha256(f'{endpoint}\n{model}'.encode()).hexdigest()}
 
 
@@ -50,6 +61,7 @@ def shared_reviewer(grader,reviewer):
             'token_stop':grader.get('token_stop',100000),
             '_meter':grader.setdefault('_meter',{'calls':0,'tokens':0}),
             '_cache':grader.setdefault('_cache',{}),'_cache_write':grader.get('_cache_write'),
+            '_legacy_cache_namespace':grader.get('_legacy_cache_namespace'),
             '_grading_mode':grader.get('_grading_mode'),'_request_lock':grader.get('_request_lock'),
             '_progress':grader.get('_progress',lambda _:None),'rewrite_second_look':False,
             '_parallel_choice_pages':grader.get('_parallel_choice_pages',False),
@@ -90,13 +102,16 @@ def both_wrong(first,second,q):
     return result
 
 
-def compact(row):
+def compact(row, *, default_model=None):
     if not row:return None
     keys=('read_model','choice_in_place_candidate','id','page','label','transcription','verdict','reason','is_blank','uncertain','geometry_review','position_pending','mark_box','note',
           'read_box','review_read_box','ink_bbox','answer_bbox','final_answer_bbox','source_answer_bbox','source_location_conflict',
           'rejected_read','crop_suspect','crop_ink_checked','model_request_failed','revision_state','other_choice_box','local_choice_confirmed',
           'spelling_checked','score_ratio','revision','literal_chars','possible_reading','fallback_model')
-    return dict({k:deepcopy(row[k]) for k in keys if k in row},read_status=read_status(row))
+    out=dict({k:deepcopy(row[k]) for k in keys if k in row},read_status=read_status(row))
+    if default_model and not out.get('read_model'):
+        out['read_model']=default_model
+    return out
 
 
 def locked_choice_conflicts(run,questions):
@@ -491,20 +506,38 @@ def reconcile_tie(current,first,second,third,q,*,arbiter_model=None,initial_mode
 
 def precision_verify(grader,breaker,run,questions,templates,submission,paper,record,progress,*,
                      prepared,paper_frames,evidence_cache):
+    from core.model_registry import canonical_model_key
     from core.pipeline import grade_template,review_read_floor
     plan=pending_ties(run,questions,breaker)
+    items=run.get('dual_review',{}).get('items',{})
+    breaker_key=canonical_model_key(breaker.get('model',''))
     if grader.get('_adaptive_stage'):
         # A second call to the same Max model is not independent arbitration.
-        items=run['dual_review']['items']
-        plan={k:v for k,v in plan.items() if (items[k].get('second') or {}).get('read_model')!=breaker['model']}
+        plan={k:v for k,v in plan.items() if canonical_model_key((items[k].get('second') or {}).get('read_model') or '')!=breaker_key}
+    elif breaker_key:
+        # Never allow the same underlying model (even via a different gateway/OpenRouter) to vote twice in arbitration.
+        rev_default=canonical_model_key(((run.get('dual_review') or {}).get('reviewer') or {}).get('model') or '')
+        prim_default=canonical_model_key(grader.get('model') or '')
+        plan={
+            k:v for k,v in plan.items()
+            if breaker_key not in {
+                canonical_model_key((items.get(k,{}).get('first') or {}).get('read_model') or '') or prim_default,
+                canonical_model_key((items.get(k,{}).get('second') or {}).get('read_model') or '') or rev_default,
+            }
+        }
     if not plan:return run
     old=run.get('precision_review',{})
     info=model_info(breaker)
     details=deepcopy(old.get('items',{})) if old.get('model')==info else {}
     progress(f'{breaker["model"]} 正在查看 {len(plan)} 道仍有分歧的题')
-    checked=grade_template(shared_reviewer(grader,breaker),questions,templates,submission,paper,
-        lambda rec:record({**rec,'model_role':'review','stage':'精确复核'}),progress,
-        only_ids=set(plan),review_modes=plan,prepared=prepared,paper_frames=paper_frames,evidence_cache=evidence_cache,review_floor=review_read_floor(run))
+    tie_error=None
+    try:
+        checked=grade_template(shared_reviewer(grader,breaker),questions,templates,submission,paper,
+            lambda rec:record({**rec,'model_role':'review','stage':'精确复核'}),progress,
+            only_ids=set(plan),review_modes=plan,prepared=prepared,paper_frames=paper_frames,evidence_cache=evidence_cache,review_floor=review_read_floor(run))
+    except (ValueError,OSError,SpendingStop) as exc:
+        tie_error=str(exc)
+        checked={'results':[]}
     byid={q['id']:q for q in questions}; third={r['id']:r for r in checked['results']}
     audits=run['dual_review']['items']; rows=[]; fixed=0
     for current in run['results']:
@@ -513,13 +546,21 @@ def precision_verify(grader,breaker,run,questions,templates,submission,paper,rec
             item=audits[key]
             current,state=reconcile_tie(current,item['first'],item['second'],third.get(key),byid[key],
                                         arbiter_model=breaker.get('model'),initial_model=item['first'].get('read_model') or grader.get('model'))
-            details[key]={'state':state,'third':compact(third.get(key))}
+            if state=='missing':
+                current={**current,'verdict':'needs_review','reviewed':False}
+                current.pop('auto_approved',None)
+            details[key]={'state':state,'third':compact(third.get(key),default_model=breaker.get('model'))}
             fixed+=state=='resolved'
         rows.append(current)
     counts=dict(run['auto_review_summary']);counts['attempted']+=len(plan);counts['resolved']+=fixed
     counts['remaining']=sum(bool(review_issue(r)) for r in rows)
     counts['unavailable']=sum(v['state']=='missing' for v in details.values())+counts.get('unavailable',0)
-    return dict(run,results=rows,precision_review={'model':info,'items':details},auto_review_summary=counts)
+    if tie_error and 'error' not in counts:
+        counts['error']=tie_error
+    prec_meta={'model':info,'items':details}
+    if tie_error:
+        prec_meta['error']=tie_error
+    return dict(run,results=rows,precision_review=prec_meta,auto_review_summary=counts)
 
 
 def _multiple_answers(row):
@@ -581,14 +622,23 @@ def verify(grader,reviewer,initial,questions,templates,submission,paper,record,p
             place_mark(merged,byid[qid],paper)
         if state=='missing':
             merged=deepcopy(first)
+            is_precise=(grader.get('_grading_mode')=='precise' or initial.get('grading_mode')=='precise')
             if first.get('other_choice_box'):
-                merged.update(verdict='needs_review',reason='框内外疑似有两处作答，复判未完成')
+                merged.update(verdict='needs_review',reviewed=False,reason='框内外疑似有两处作答，复判未完成')
             elif first.get('revision_state')=='cancelled':
-                merged.update(verdict='needs_review',reason='划掉的答案尚未完成扩大范围复核，请确认是否另写了新答案')
+                merged.update(verdict='needs_review',reviewed=False,reason='划掉的答案尚未完成扩大范围复核，请确认是否另写了新答案')
             elif deduction_requires_review(first,byid[qid]) or (initial.get('grading_mode') and first['verdict']=='incorrect' and not first.get('is_blank') and not clear_deduction(first)):
-                merged.update(verdict='needs_review',reason='拟扣分的作答未完成复读，请核对原字迹后判分')
-        details[qid]={'state':state,'first':compact(base),'second':compact(second)}
-        if qid in recovery_plan:details[qid]['recovery']=compact(recovery.get(qid))
+                merged.update(verdict='needs_review',reviewed=False,reason='拟扣分的作答未完成复读，请核对原字迹后判分')
+            elif is_precise and not first.get('teacher_verdict'):
+                merged.update(verdict='needs_review',reviewed=False,reason='精确模式独立复判未完成（可能达到请求或 Token 上限），请教师复核或继续批改')
+                merged.pop('auto_approved',None)
+        details[qid]={
+            'state':state,
+            'first':compact(base,default_model=base.get('read_model') or grader.get('model')),
+            'second':compact(second,default_model=read_model),
+        }
+        if qid in recovery_plan:
+            details[qid]['recovery']=compact(recovery.get(qid),default_model=grader.get('model'))
         rows.append(merged);resolved+=state=='resolved'
     summary=dict(attempted=len(plan),resolved=resolved,remaining=sum(bool(review_issue(r)) for r in rows),
                  compared=sum(v['second'] is not None for v in details.values()),

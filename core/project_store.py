@@ -62,6 +62,48 @@ def load_project(path, *, review_notice=None):
                 raise ValueError(f'项目字段 {field} 格式不正确')
         project.setdefault('revision', 0)
         restore_review_edits(path, project, on_conflict=review_notice)
+        from core.app_state import invalidate_print_jobs
+        from core.layout import enforce_run_review_holds
+        subs = project.get('submissions', ())
+        for run in project.get('runs', ()):
+            if isinstance(run, dict) and not run.get('comparison_only'):
+                before_sigs = {
+                    r.get('id'): (
+                        r.get('verdict'),
+                        bool(r.get('reviewed')),
+                        bool(r.get('incomplete_review_hold')),
+                        r.get('mark_box'),
+                    )
+                    for r in run.get('results', ())
+                    if isinstance(r, dict) and r.get('id')
+                }
+                enforce_run_review_holds(run)
+                changed_faces = set()
+                for r in run.get('results', ()):
+                    if not isinstance(r, dict) or not r.get('id'):
+                        continue
+                    after_sig = (
+                        r.get('verdict'),
+                        bool(r.get('reviewed')),
+                        bool(r.get('incomplete_review_hold')),
+                        r.get('mark_box'),
+                    )
+                    if before_sigs.get(r['id']) != after_sig and r.get('page') is not None:
+                        changed_faces.add(int(r['page']))
+                if changed_faces:
+                    sub_idx = run.get('submission')
+                    sub_bid = (
+                        subs[sub_idx].get('batch_id')
+                        if isinstance(sub_idx, int) and 0 <= sub_idx < len(subs) and isinstance(subs[sub_idx], dict)
+                        else None
+                    )
+                    invalidate_print_jobs(
+                        project,
+                        faces=changed_faces,
+                        batch_ids={sub_bid} if sub_bid else None,
+                        revision=run.get('revision'),
+                        reason='项目加载校验发现待人工终审题目，旧打印记录已过期',
+                    )
         return project
 
 
@@ -313,6 +355,7 @@ def restore_review_edits(path,project,*,on_conflict=None):
                             project,
                             faces={int(page)},
                             batch_ids={sub_bid},
+                            revision=run.get('revision'),
                             reason='合并外部教师批注后判分或位置已更新，需重新打印',
                         )
                 run['results'][i]=after

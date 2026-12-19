@@ -359,6 +359,22 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
     def save_model_settings(payload: dict[str, Any]):
         return _run(lambda: session.save_model_settings(payload))
 
+    @app.delete('/api/settings/models')
+    def clear_model_settings():
+        return _run(lambda: session.clear_model_settings())
+
+    @app.post('/api/settings/models/preview')
+    def preview_model_settings(payload: dict[str, Any]):
+        return _run(lambda: session.preview_model_settings(payload))
+
+    @app.post('/api/settings/models/probe')
+    def probe_model_settings(payload: dict[str, Any]):
+        return _run(lambda: session.probe_model(payload))
+
+    @app.post('/api/settings/models/discover')
+    def discover_model_settings(payload: dict[str, Any]):
+        return _run(lambda: session.discover_models(payload))
+
     @app.get('/api/settings/equipment')
     def get_equipment_settings():
         return session.get_equipment_settings()

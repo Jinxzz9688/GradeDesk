@@ -400,6 +400,11 @@ export default function App() {
             <button
               type="button"
               onClick={() => setModelsOpen(true)}
+              title={
+                state.route_summary?.fast_label
+                  ? `当前快速链路：${state.route_summary.fast_label}`
+                  : '点击配置 AI 模型与工序路由'
+              }
               className={`ml-1 inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
                 state.model_configured
                   ? 'bg-[#E6F5F2] text-[#0F766E] hover:bg-teal-100'
@@ -407,7 +412,21 @@ export default function App() {
               }`}
             >
               <Sparkles className="h-3.5 w-3.5" />
-              {state.model_configured ? '模型已就绪' : '模型未配置'}
+              <span>
+                {state.model_configured
+                  ? `${state.route_summary?.active_vendor_name || '模型'} 已就绪`
+                  : '模型未配置'}
+              </span>
+              {state.model_configured && state.route_summary?.heterogeneous && (
+                <span className="rounded-full bg-indigo-100 px-1.5 py-0.2 text-[10px] font-semibold text-indigo-700">
+                  异构
+                </span>
+              )}
+              {state.model_configured && state.route_summary?.local_only && (
+                <span className="rounded-full bg-emerald-100 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-700">
+                  离线
+                </span>
+              )}
             </button>
           </div>
         </header>

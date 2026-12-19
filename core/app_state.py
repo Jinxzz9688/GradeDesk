@@ -88,8 +88,27 @@ def compute_step_states(project):
           if not run.get('comparison_only') and run.get('revision')==revision and run.get('submission') in active}
     results=[r for run in runs.values() for r in run.get('results',())]
     pending=sum(bool(review_issue(row)) for row in results)
+    def _run_requests_finished(run):
+        rows = run.get('results', ())
+        if not rows:
+            return False
+        d_items = ((run.get('dual_review') or {}).get('items')) or {}
+        p_items = ((run.get('precision_review') or {}).get('items')) or {}
+        is_precise = run.get('grading_mode') == 'precise'
+        for r in rows:
+            if r.get('teacher_verdict'):
+                continue
+            if r.get('model_request_failed'):
+                return False
+            qid = r.get('id')
+            if is_precise and (d_items.get(qid) or {}).get('state') == 'missing':
+                return False
+            if (p_items.get(qid) or {}).get('state') == 'missing':
+                return False
+        return True
+
     ready_answers=bool(questions) and all(q.get('confirmed') for q in questions)
-    grading_done=bool(active) and len(runs)==len(active) and all(run.get('results') for run in runs.values())
+    grading_done=bool(active) and len(runs)==len(active) and all(_run_requests_finished(run) for run in runs.values())
     review_done=grading_done and all(not output_issue(row) for row in results)
     active_faces={(s.get('batch_id'),side) for s in active.values() if s.get('batch_id') for side in s.get('mapping',())}
     finished=set()
@@ -111,12 +130,14 @@ def compute_step_states(project):
     return {'states':states,'pending_review':pending}
 
 
-def invalidate_print_jobs(project, *, faces=None, batch_ids=None,
+def invalidate_print_jobs(project, *, faces=None, batch_ids=None, revision=None,
                           reason='结果已更新，需重新打印'):
     """Mark matching print jobs (confirmed or unconfirmed) stale without deleting history."""
     changed = False
     for job in project.get('print_jobs', ()):
         if job.get('stale'):
+            continue
+        if revision is not None and job.get('revision') != revision:
             continue
         if batch_ids is not None and job.get('batch_id') not in batch_ids:
             continue

@@ -171,6 +171,64 @@ def select_work(project, batch_id, questions, mode, *, selected=None, full=False
             yield index,old,targets
 
 
+def grading_signatures(grader, reviewer, scope):
+    """Bind saved decisions to the stages that produced them, without saving credentials."""
+    from core.spending import request_profile, signature_key
+
+    def stage(config):
+        if not config:
+            return None
+        return {**request_profile(config), 'adaptive': config.get('_adaptive_stage'),
+                'fallback': stage(config.get('_review_fallback'))}
+
+    first = signature_key([grader.get('_grading_mode'), stage(grader), stage(grader.get('_text_grader')),
+                           bool(grader.get('_disable_auto_review')), bool(grader.get('_card_judge'))])
+    review = signature_key([scope, stage(reviewer), stage(grader.get('_tie_breaker'))])
+    return first, review
+
+
+def resume_review_input(old, ids, grader, signatures):
+    """Recover an interrupted review only from compatible, complete first passes."""
+    first_key, review_key = signatures
+    originals = {r['id']: r for r in old.get('original_results') or () if isinstance(r, dict) and r.get('id')}
+    current = {r['id']: r for r in old['results']}
+    dual = old.get('dual_review') or {}
+    items = dual.get('items') or {}
+    ties = (old.get('precision_review') or {}).get('items') or {}
+    mode = grader.get('_grading_mode')
+    for qid in ids:
+        first = originals.get(qid, {})
+        row = current.get(qid)
+        # An older project may have no signature or have been partially regraded
+        # with different models. Rebuild through the exact request cache then.
+        if (not row or first.get('initial_signature') != first_key or first.get('model_request_failed')
+                or row.get('model_request_failed') or row.get('region_stale') or row.get('teacher_transcription')):
+            return None
+        state = items.get(qid, {}).get('state')
+        if state == 'missing' or ties.get(qid, {}).get('state') == 'missing':
+            continue
+        if mode == 'precise' and (qid not in items or (
+                state in ('conflict', 'uncertain') and grader.get('_tie_breaker') and qid not in ties)):
+            continue
+        return None
+
+    # A replacement reviewer starts from the original decisions. Neither the
+    # old disagreement nor its unfinished arbitration belongs to this review.
+    same_review = all(items.get(qid, {}).get('review_signature') == review_key for qid in ids)
+    rows = current if same_review else originals
+    initial = {key: old[key] for key in ('registrations', 'review_pages', 'coordinate_space', 'pipeline_version')}
+    initial.update(results=[deepcopy(rows[k]) for k in originals if k in ids],
+                   original_results=[deepcopy(r) for k, r in originals.items() if k in ids], grading_mode=mode)
+    # The review planner excludes manual marks. A position edit alone must not
+    # suppress a pending decision. merge_results restores the teacher's box.
+    for row in initial['results']:
+        if not row.get('teacher_verdict'):
+            row.pop('manual_mark', None)
+    if same_review:
+        initial['dual_review'] = {**dual, 'items': {k: deepcopy(items[k]) for k in ids}}
+    return initial
+
+
 def merge_results(old,new,ids,questions,paper,*,preserve_teacher):
     if not old:return new
     if ids is not None:
@@ -186,8 +244,41 @@ def merge_results(old,new,ids,questions,paper,*,preserve_teacher):
                 rows=[r for r in before if r[key] not in change]+list(after)
                 return sorted(rows,key=lambda r:order.get(r[key],len(order)))
             return {**before,**after}
+        old_prim_m = ((old.get('grading_connection') or {}).get('model')) or old.get('model') or ''
+        old_rev_m = (((old.get('dual_review') or {}).get('reviewer') or {}).get('model')) or old.get('auto_review_model') or ''
+        old_arb_m = (((old.get('precision_review') or {}).get('model') or {}).get('model')) or ''
+
+        def _stamp_row_model(rows, fallback_m):
+            if not fallback_m:
+                return rows
+            stamped = []
+            for item in rows:
+                if isinstance(item, dict) and (item.get('id') not in ids or item.get('id') in protected) and not item.get('read_model'):
+                    stamped.append({**item, 'read_model': fallback_m})
+                else:
+                    stamped.append(item)
+            return stamped
+
+        def _stamp_audit_models(field_name, items_map):
+            out = {}
+            for k, entry in items_map.items():
+                if not isinstance(entry, dict):
+                    out[k] = entry
+                    continue
+                e = deepcopy(entry)
+                if field_name == 'dual_review':
+                    if isinstance(e.get('first'), dict) and old_prim_m and not e['first'].get('read_model'):
+                        e['first']['read_model'] = old_prim_m
+                    if isinstance(e.get('second'), dict) and old_rev_m and not e['second'].get('read_model'):
+                        e['second']['read_model'] = old_rev_m
+                elif field_name == 'precision_review':
+                    if isinstance(e.get('third'), dict) and old_arb_m and not e['third'].get('read_model'):
+                        e['third']['read_model'] = old_arb_m
+                out[k] = e
+            return out
+
         for field in ('results','original_results'):
-            new[field]=combine(old.get(field,()),new.get(field,()),key='id')
+            new[field]=combine(_stamp_row_model(old.get(field,()), old_prim_m),new.get(field,()),key='id')
         for field in ('review_pages','registrations'):
             if field in old or field in new:new[field]=combine(old.get(field,{}),new.get(field,{}))
         for field in ('revision_review','glyph_review'):
@@ -196,7 +287,10 @@ def merge_results(old,new,ids,questions,paper,*,preserve_teacher):
                 new[field]=combine(untouched,new.get(field,{}))
         for field in ('dual_review','precision_review'):
             previous,fresh=old.get(field,{}),new.get(field,{})
-            remaining={k:v for k,v in previous.get('items',{}).items() if k not in ids or k in protected}
+            remaining=_stamp_audit_models(
+                field,
+                {k:v for k,v in previous.get('items',{}).items() if k not in ids or k in protected},
+            )
             offered={k:v for k,v in fresh.get('items',{}).items() if k not in protected}
             if fresh or remaining:
                 new[field]={**previous,**fresh,'items':{**remaining,**offered}}
@@ -271,6 +365,8 @@ def merge_results(old,new,ids,questions,paper,*,preserve_teacher):
                     )
                     if 'mark_region_version' in saved:
                         row['mark_region_version'] = saved['mark_region_version']
+                    if saved.get('teacher_position'):
+                        row['teacher_position'] = True
                     if saved.get('check_style'):
                         row['check_style'] = saved['check_style']
                     if saved.get('verdict') != row.get('verdict'):
@@ -320,9 +416,14 @@ def replay_spelling(run,questions,targets,paper):
             result,state=_merge(first,with_partial(second) if second else None,q,
                                 recovery=item.get('recovery'),review_model=review_model,initial_model=run.get('model'))
         if review_issue(result) and (third:=ties.get(key,{}).get('third')):
+            from core.model_registry import canonical_model_key
             arbiter=(run.get('precision_review',{}).get('model') or {}).get('model')
-            result,state=reconcile_tie(result,first,second,with_partial(third),q,
-                                      arbiter_model=arbiter,initial_model=run.get('model'))
+            t_key=canonical_model_key(third.get('fallback_model') or third.get('read_model') or arbiter or '')
+            f_key=canonical_model_key((first or {}).get('fallback_model') or (first or {}).get('read_model') or run.get('model') or '')
+            s_key=canonical_model_key((second or {}).get('fallback_model') or (second or {}).get('read_model') or review_model or '')
+            if not (t_key and t_key in {m for m in (f_key,s_key) if m}):
+                result,state=reconcile_tie(result,first,second,with_partial(third),q,
+                                          arbiter_model=arbiter,initial_model=run.get('model'))
         if result.get('spacing_confirmed'):place_mark(result,q,paper)
         if state in ('resolved','agreed') and not review_issue(result):
             run['results'][index]=result

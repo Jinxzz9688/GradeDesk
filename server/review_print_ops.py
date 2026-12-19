@@ -234,6 +234,7 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
                 row['teacher_verdict'] = True
                 row['verdict_region_version'] = q_ver
                 row.pop('auto_approved', None)
+                row.pop('incomplete_review_hold', None)
                 row.pop('transcription_needs_verdict', None)
                 row['uncertain'] = False
                 row.pop('model_request_failed', None)
@@ -254,6 +255,7 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
                 row['teacher_verdict'] = True
                 row['verdict_region_version'] = q_ver
                 row.pop('auto_approved', None)
+                row.pop('incomplete_review_hold', None)
                 row.pop('transcription_needs_verdict', None)
                 row['uncertain'] = False
                 row.pop('model_request_failed', None)
@@ -358,6 +360,7 @@ def update_review_item(session, run_index: int, question_id: str, payload: dict)
                     session.project,
                     faces={int(row['page'])},
                     batch_ids={sub_bid},
+                    revision=run.get('revision'),
                     reason='教师复核已修改批注或判分，需重新打印',
                 )
         _checkpoint(session)
@@ -722,6 +725,17 @@ def confirm_print_job(session, job_id: str):
             raise ValueError(f"该打印记录已过期（{job.get('stale_reason') or '判分或批注已变更'}），请重新导出或打印后再确认完成。")
         if job.get('revision') != session.project.get('revision', 0):
             raise ValueError('该打印记录属于旧修订版本，请重新导出或打印后再确认完成。')
+        job_bid = job.get('batch_id')
+        job_side = job.get('side')
+        check_sides = (1, 2) if job_side == 0 else ((job_side,) if job_side in (1, 2) else ())
+        for check_side in check_sides:
+            try:
+                _face_plan_for_batch(session, job_bid, check_side)
+            except ValueError as exc:
+                job['stale'] = True
+                job['stale_reason'] = str(exc) or '当前批次仍存在待复核疑点或未完成批改'
+                _checkpoint(session)
+                raise ValueError(f'当前批次仍存在待复核疑点或未完成批改（{exc}），旧打印记录已标记为过期，请先完成复核并重新导出。') from exc
         job['status'] = '教师确认完成'
         _checkpoint(session)
         return {'print': get_print_state(session, job.get('batch_id')), 'state': session.state_summary()}

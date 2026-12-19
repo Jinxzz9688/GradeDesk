@@ -16,6 +16,7 @@ import {
   Users,
 } from 'lucide-react';
 import { api, mediaUrl, pickOpenFiles, submissionMediaUrl, subscribeTask } from '../api';
+import { gradeNotification, type GradeResult } from '../gradeNotification';
 import type {
   BackendConfig,
   BatchesState,
@@ -255,19 +256,17 @@ export function Step3GradingView({
         submission_index: singleOnly ? selectedSubIdx : null,
       });
       setTask(started);
-      const done = await subscribeTask<{ completed?: number; failed?: number; remaining?: number; failures?: string[] }>(
-        started.id,
-        (s) => setTask(s),
-      );
+      const done = await subscribeTask<GradeResult>(started.id, (s) => setTask(s));
       await load(activeBatch.id);
       onStateChange(await api.projectState());
       if (done.status === 'done') {
-        const c = done.result?.completed ?? 0;
-        const f = done.result?.failed ?? 0;
-        const r = done.result?.remaining ?? 0;
-        onNotify(`批改完成：成功 ${c} 份${f ? `，失败 ${f} 份` : ''}，待复核疑点 ${r} 题`);
-        if (done.result?.failures?.length) {
-          setError(done.result.failures.join('；'));
+        onNotify(gradeNotification(done.result));
+        const errNotes = [
+          ...(done.result?.stop_detail ? [done.result.stop_detail] : []),
+          ...(done.result?.failures ?? []),
+        ];
+        if (errNotes.length) {
+          setError(errNotes.join('；'));
         }
       } else if (done.status === 'error') {
         setError(done.error || '批改任务失败');
@@ -333,6 +332,31 @@ export function Step3GradingView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenModels}
+            title="点击打开 AI 模型中心切换厂商或复核策略"
+            className="inline-flex max-w-[320px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700 transition hover:border-teal-300 hover:bg-teal-50/50"
+          >
+            <span className="truncate font-medium">
+              {state.model_configured
+                ? (gradeMode === 'fast'
+                    ? state.route_summary?.fast_label
+                    : state.route_summary?.precise_label) || '模型已就绪'
+                : '点击配置批改模型'}
+            </span>
+            {state.model_configured && state.route_summary?.heterogeneous && (
+              <span className="shrink-0 rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
+                异构
+              </span>
+            )}
+            {state.model_configured && state.route_summary?.local_only && (
+              <span className="shrink-0 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                离线
+              </span>
+            )}
+          </button>
+
           <div className="flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
             {(['fast', 'precise'] as const).map((m) => (
               <button

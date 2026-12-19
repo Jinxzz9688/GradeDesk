@@ -7,7 +7,7 @@ import uuid
 
 from core.answers import confirm_rubric
 from core.app_state import invalidate_print_jobs
-from core.api_pool import batch_budget, concurrency, parse_keys
+from core.api_pool import batch_budget, concurrency, parse_keys, parse_parallel_limit, route_batch_budget
 from core.auto_review import grade_with_review
 from core.batching import (
     append_duplex_pdf,
@@ -23,16 +23,19 @@ from core.equipment import paper_mm, photo_order, read_photos
 from core.geometry import decode, encode, paper_ok
 from core.grading_modes import MODE_LABELS, OFFICIAL, RELAY_URL, connections as mode_connections
 from core.image_store import image_bytes
-from core.layout import apply_manual_box, review_issue, seed_layout
+from core.layout import apply_manual_box, enforce_run_review_holds, review_issue, row_incomplete_review_reason, seed_layout
 from core.layout_approval import approve as approve_layout_signature, approved as layout_is_approved
 from core.marks import DECIDED, valid_box
+from core.model_registry import build_hub_answer_config, build_hub_grade_connections
 from core.project_store import project_id
 from core.regrade import (
+    grading_signatures,
     merge_results,
     reconcile_teacher_transcription,
     replay_scores,
     replay_spelling,
     reshape_mark_for_verdict,
+    resume_review_input,
     retry_ids,
     select_work,
 )
@@ -106,11 +109,7 @@ def _build_base_config(session):
     except (TypeError, ValueError):
         max_calls = 500
         auto_calls = True
-    par_raw = str(fields.get('parallel_limit') or '自动').strip()
-    try:
-        parallel_limit = 0 if par_raw in ('', '自动') else max(1, int(par_raw))
-    except (TypeError, ValueError):
-        parallel_limit = 0
+    parallel_limit = parse_parallel_limit(fields.get('parallel_limit'))
     return {
         'provider': fields.get('provider', ''),
         'url': fields.get('url', ''),
@@ -130,6 +129,9 @@ def _build_base_config(session):
 def _build_grade_connections(session, mode: str):
     fields = session.model_profile['fields']
     base = _build_base_config(session)
+    hub = session.model_profile.get('hub') or {}
+    if hub.get('enabled'):
+        return build_hub_grade_connections(hub, base, mode)
     if fields.get('legacy_grade'):
         validate_connection(base, '主批改模型')
         reviewer = None
@@ -159,6 +161,9 @@ def _build_grade_connections(session, mode: str):
 def _answer_config(session):
     fields = session.model_profile['fields']
     base = _build_base_config(session)
+    hub = session.model_profile.get('hub') or {}
+    if hub.get('enabled'):
+        return build_hub_answer_config(hub, base)
     if not fields.get('legacy_grade') and fields.get('mode_flash_key', '').strip():
         from core.grading_modes import FLASH_URL
         return {
@@ -310,13 +315,12 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
         target_project = session.project
         target_gen = session.project_generation
         target_pid = project_id(session.project)
-        flash_key = str(session.model_profile['fields'].get('mode_flash_key', '')).strip() or None
 
     def work(report, cancel):
         from core.pdf_reference import apply_native_pages
         from core.reference_pair import STUDENT_REFERENCE, answer_source_pages, map_answer_geometry
         from core.table_slots import split_comparison_rows
-        from core.vision_layout import ENDPOINT, generate, primary_layout
+        from core.vision_layout import generate, primary_layout, uses_dashscope_official
 
         n = len(pages)
         mode = pages[0].get('answer_mode')
@@ -340,9 +344,8 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
                 '空白或辨认不清则answer为空且needs_context=true，说明原因。rubric记录可执行评分规则，不写“待确认”。'
             )
 
-        layout_key = flash_key
-        if not layout_key and config.get('url', '').rstrip('/').removesuffix('/chat/completions') == ENDPOINT:
-            layout_key = config.get('key')
+        # Strict isolation: only enable DashScope's qwen4-max auxiliary box locator when Stage 1 itself targets official DashScope.
+        layout_key = config.get('key') if uses_dashscope_official(config.get('url')) else None
 
         records = []
         report('正在发送试卷给模型识别题目与参考答案…', 0.15)
@@ -1052,30 +1055,78 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
         grader['grading_max_workers'] = workers
         if grader.get('_auto_max_calls', True):
             paper_count = sum(1 for s in session.project['submissions'] if s.get('batch_id') == batch_id and not s.get('excluded'))
-            grader['max_calls'] = batch_budget(paper_count, len(qs))
+            grader['max_calls'] = route_batch_budget(
+                paper_count,
+                len(qs),
+                mode=mode,
+                has_reviewer=bool(reviewer),
+                has_tie_breaker=bool(grader.get('_tie_breaker')),
+                disable_review=bool(grader.get('_disable_auto_review')),
+            )
 
         route = [p.get('model') for p in (grader, reviewer, grader.get('_tie_breaker')) if p and p.get('model')]
+        if grader.get('_text_grader') and grader['_text_grader'].get('model'):
+            route.append('语义判分:' + grader['_text_grader']['model'])
         if grader.get('_adaptive_stage'):
             route.insert(0, '按题型分流')
         if grader.get('_card_judge'):
             route.insert(0, '疑点终审')
+        signatures = grading_signatures(grader, reviewer, scope)
+        cache_dirty = {'flag': False}
         if full:
+            session.project['response_cache'] = {}
             grader['_cache_namespace'] = uuid.uuid4().hex
             grader['_cache_write'] = None
             grader['_cache'] = {}
         else:
-            grader['_cache_namespace'] = f'beta21:{mode}:{",".join(route)}'
+            # Unchanged OCR can be reused when only a downstream model changes.
+            # Each request key already includes the actual endpoint and payload.
+            grader['_cache_namespace'] = f'beta22:{mode}'
+            grader['_legacy_cache_namespace'] = f'beta21:{mode}:{",".join(route)}'
+            saved_cache = session.project.get('response_cache')
+            grader['_cache'] = copy.deepcopy(saved_cache) if isinstance(saved_cache, dict) else {}
+
         init_request_runtime(grader)
 
         rev = session.project['revision']
         target_project = session.project
         target_gen = session.project_generation
         target_pid = project_id(session.project)
+
+        if not full:
+            def _persist_cache_entry(cache_key, cache_entry):
+                with session._lock:
+                    if not _same_project_target(session, target_project, target_gen, target_pid):
+                        return
+                    if session.project.get('revision') != rev:
+                        return
+                    live_cache = session.project.setdefault('response_cache', {})
+                    if cache_entry is None:
+                        live_cache.pop(cache_key, None)
+                    else:
+                        live_cache[cache_key] = copy.deepcopy(cache_entry)
+                    cache_dirty['flag'] = True
+
+            grader['_cache_write'] = _persist_cache_entry
         started_q_versions = {q['id']: int(q.get('region_version', 0)) for q in qs}
         started_run_rows = {
             i: {r['id']: copy.deepcopy(r) for r in old.get('results', ()) if r.get('id')}
             for i, old, _ in requested if old
         }
+        started_old_runs = {
+            i: copy.deepcopy(old) for i, old, _ in requested if old
+        }
+        latest_prior_rev_runs: dict[int, dict] = {}
+        all_subs_live = session.project.get('submissions', ())
+        for prev_r in session.project.get('runs', ()):
+            if not isinstance(prev_r, dict) or prev_r.get('comparison_only'):
+                continue
+            s_idx = prev_r.get('submission')
+            if not isinstance(s_idx, int) or not (0 <= s_idx < len(all_subs_live)):
+                continue
+            s_obj = all_subs_live[s_idx]
+            if s_obj.get('batch_id') == batch_id and not s_obj.get('excluded') and prev_r.get('revision') != rev:
+                latest_prior_rev_runs[s_idx] = copy.deepcopy(prev_r)
         paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
         subs = copy.deepcopy(session.project['submissions'])
         work_items = [(i, copy.deepcopy(old), targets) for i, old, targets in requested]
@@ -1244,10 +1295,43 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                     for qid, live_row in live_by_id.items():
                         if qid not in seen_ids:
                             new_results.append(live_row)
-                    run_obj = {**run_obj, 'results': new_results}
+                    if prev_run is not None:
+                        keep_audit_ids = set(drifted)
+                        if touched_ids is not None:
+                            keep_audit_ids.update(qid for qid in live_by_id if qid not in touched_ids)
+                        if keep_audit_ids:
+                            prev_prim_m = ((prev_run.get('grading_connection') or {}).get('model')) or prev_run.get('model') or ''
+                            prev_rev_m = (((prev_run.get('dual_review') or {}).get('reviewer') or {}).get('model')) or prev_run.get('auto_review_model') or ''
+                            prev_arb_m = (((prev_run.get('precision_review') or {}).get('model') or {}).get('model')) or ''
+                            for audit_field in ('dual_review', 'precision_review'):
+                                prev_meta = prev_run.get(audit_field)
+                                cur_meta = run_obj.get(audit_field)
+                                if not isinstance(prev_meta, dict) and not isinstance(cur_meta, dict):
+                                    continue
+                                prev_items = (prev_meta or {}).get('items') or {}
+                                merged_items = copy.deepcopy((cur_meta or {}).get('items') or {})
+                                for qid in keep_audit_ids:
+                                    if qid in prev_items:
+                                        entry = copy.deepcopy(prev_items[qid])
+                                        if audit_field == 'dual_review' and isinstance(entry, dict):
+                                            if isinstance(entry.get('first'), dict) and prev_prim_m and not entry['first'].get('read_model'):
+                                                entry['first']['read_model'] = prev_prim_m
+                                            if isinstance(entry.get('second'), dict) and prev_rev_m and not entry['second'].get('read_model'):
+                                                entry['second']['read_model'] = prev_rev_m
+                                        elif audit_field == 'precision_review' and isinstance(entry, dict):
+                                            if isinstance(entry.get('third'), dict) and prev_arb_m and not entry['third'].get('read_model'):
+                                                entry['third']['read_model'] = prev_arb_m
+                                        merged_items[qid] = entry
+                                if merged_items or isinstance(cur_meta, dict):
+                                    run_obj = {
+                                        **run_obj,
+                                        audit_field: {**(prev_meta or {}), **(cur_meta or {}), 'items': merged_items},
+                                    }
                 else:
                     new_results = list(run_obj.get('results', ()))
-
+                run_obj = {**run_obj, 'results': new_results}
+                enforce_run_review_holds(run_obj)
+                new_results = list(run_obj.get('results', ()))
                 base_summary = run_obj.get('auto_review_summary') if isinstance(run_obj.get('auto_review_summary'), dict) else {}
                 final_summary = {
                     **base_summary,
@@ -1293,6 +1377,7 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                                 session.project,
                                 faces=changed_faces,
                                 batch_ids={sub_bid},
+                                revision=run_obj.get('revision'),
                                 reason='批改结果已更新，需重新打印',
                             )
 
@@ -1303,17 +1388,42 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                 if records_buf:
                     session.project.setdefault('records', []).extend(records_buf)
                     records_buf.clear()
+                cache_dirty['flag'] = False
                 _checkpoint(session)
                 return True, final_summary
 
+        def _run_has_unfinished_requests(run_dict: dict) -> bool:
+            d_map = ((run_dict.get('dual_review') or {}).get('items')) or {}
+            p_map = ((run_dict.get('precision_review') or {}).get('items')) or {}
+            is_prec = run_dict.get('grading_mode') == 'precise'
+            for row in run_dict.get('results', ()):
+                if row.get('teacher_verdict'):
+                    continue
+                if row.get('model_request_failed'):
+                    return True
+                qid = row.get('id')
+                if is_prec and (d_map.get(qid) or {}).get('state') == 'missing':
+                    return True
+                if (p_map.get(qid) or {}).get('state') == 'missing':
+                    return True
+            return False
+
         def process(item):
             ordinal, (idx, old, targets) = item
+            if cancel.is_set():
+                return idx, None, RuntimeError('批改任务已取消')
+            if request_stopped(grader):
+                return idx, None, SpendingStop(
+                    (grader.get('_meter') or {}).get('stop_reason')
+                    or '达到本次请求次数或 Token 预算上限，已停止新的付费调用。'
+                )
             label = subs[idx]['name']
             announce = lambda msg: report(f'第 {ordinal}/{len(work_items)} 份 · {label}：{msg}', completed / max(1, len(work_items)))
             local = {**grader}
             try:
                 prepared = None
                 local_fixed = 0
+                stale_ids: set[str] = set()
                 if targets is not None and old:
                     stale_ids = {r['id'] for r in old.get('results', ()) if r.get('region_stale')}
                     replayable = targets - stale_ids
@@ -1323,8 +1433,12 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                         saved, final_summary = save_partial_run(old, touched_ids=set(replayed))
                         if not saved:
                             return idx, None, RuntimeError('项目已切换、修订已变更或题框在批改期间已调整，本份结果未写入。')
-                        return idx, {'attempted': len(replayed), 'resolved': len(replayed),
-                                     'remaining': final_summary['remaining']}, None
+                        return idx, {
+                            'attempted': len(replayed),
+                            'resolved': len(replayed),
+                            'remaining': final_summary['remaining'],
+                            'partial_run': _run_has_unfinished_requests(old),
+                        }, None
                     historical = needs_saved_choice_check(old, qs)
                     before_recheck = {
                         r['id']: copy.deepcopy(r) for r in old.get('results', ()) if r.get('id')
@@ -1362,8 +1476,12 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                             if final_summary is not None
                             else sum(bool(review_issue(r)) for r in old['results'])
                         )
-                        return idx, {'attempted': local_fixed, 'resolved': local_fixed,
-                                     'remaining': rem_count}, None
+                        return idx, {
+                            'attempted': local_fixed,
+                            'resolved': local_fixed,
+                            'remaining': rem_count,
+                            'partial_run': _run_has_unfinished_requests(old),
+                        }, None
                     sides = {q['page'] for q in qs if q['id'] in targets}
                     stored = old.get('review_pages', {})
                     regs = old.get('registrations', {})
@@ -1373,11 +1491,54 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                     else:
                         targets = None
 
-                result = grade_with_review(
+                resume_initial = None
+                if reviewer and not local.get('_card_judge') and old and targets and prepared is not None:
+                    resume_initial = resume_review_input(old, targets, local, signatures)
+                raw_result = grade_with_review(
                     local, qs, templates, subs[idx], paper, record_fn, announce,
                     reviewer=reviewer, scope=scope, only_ids=targets, prepared=prepared,
+                    resume_initial=resume_initial,
                 )
-                result = merge_results(old, result, targets, qs, paper, preserve_teacher=preserve_teacher)
+                if resume_initial and resume_initial.get('dual_review') and not local_fixed:
+                    def state(run, field, qid):
+                        return ((run.get(field) or {}).get('items') or {}).get(qid, {}).get('state')
+
+                    advanced = any(
+                        state(raw_result, field, qid) != state(old, field, qid)
+                        for qid in targets for field in ('dual_review', 'precision_review')
+                    )
+                    if not advanced:
+                        if request_stopped(grader):
+                            return idx, None, SpendingStop(
+                                (grader.get('_meter') or {}).get('stop_reason')
+                                or '达到本次请求次数或 Token 预算上限，已停止新的付费调用。'
+                            )
+                        err_msg = (
+                            (raw_result.get('dual_review') or {}).get('error')
+                            or (raw_result.get('precision_review') or {}).get('error')
+                            or (raw_result.get('auto_review_summary') or {}).get('error')
+                            or '独立复判请求未完成，请检查模型配置或网络后重试。'
+                        )
+                        return idx, None, RuntimeError(err_msg)
+                else:
+                    fresh_rows = [
+                        r for r in raw_result.get('results', ())
+                        if targets is None or r.get('id') in targets
+                    ]
+                    if (not fresh_rows or all(r.get('model_request_failed') for r in fresh_rows)) and local_fixed == 0:
+                        if request_stopped(grader):
+                            return idx, None, SpendingStop(
+                                (grader.get('_meter') or {}).get('stop_reason')
+                                or '达到本次请求次数或 Token 预算上限，本份作业尚未开始识别。'
+                            )
+                        return idx, None, RuntimeError('模型请求未完成，未取得有效识别结果。')
+
+                # Stamp before merging so untouched questions retain their own route.
+                for first in raw_result.get('original_results', ()):
+                    first['initial_signature'] = signatures[0]
+                for item in ((raw_result.get('dual_review') or {}).get('items') or {}).values():
+                    item['review_signature'] = signatures[1]
+                result = merge_results(old, raw_result, targets, qs, paper, preserve_teacher=preserve_teacher)
                 q_versions = {q['id']: q.get('region_version', 0) for q in qs}
                 refreshed_ids = set(targets) if targets is not None else {r['id'] for r in result.get('results', [])}
                 for r in result.get('results', []):
@@ -1388,10 +1549,36 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                 if targets is not None and old:
                     result['auto_review_summary']['attempted'] += local_fixed
                     result['auto_review_summary']['resolved'] += local_fixed
+                dual_items = ((result.get('dual_review') or {}).get('items')) or {}
+                prec_items = ((result.get('precision_review') or {}).get('items')) or {}
                 for r in result.get('results', []):
-                    if not r.get('reviewed') and r.get('verdict') in DECIDED and not review_issue(r) and valid_box(r.get('mark_box')):
+                    qid = r.get('id')
+                    d_state = (dual_items.get(qid) or {}).get('state')
+                    p_state = (prec_items.get(qid) or {}).get('state')
+                    if ((mode == 'precise' and d_state == 'missing') or p_state == 'missing') and not r.get('teacher_verdict'):
+                        r['verdict'] = 'needs_review'
+                        r['reviewed'] = False
+                        r.pop('auto_approved', None)
+                        if not r.get('reason') or '未完成' not in str(r.get('reason')):
+                            r['reason'] = '精确批改独立复判或仲裁未完成，请教师复核或提高限额后继续批改'
+                        continue
+                    if (
+                        not r.get('reviewed')
+                        and r.get('verdict') in DECIDED
+                        and not review_issue(r)
+                        and not row_incomplete_review_reason(result, r)
+                        and valid_box(r.get('mark_box'))
+                        and not r.get('model_request_failed')
+                        and d_state != 'missing'
+                        and (d_state not in ('conflict', 'uncertain') or p_state == 'resolved')
+                        and p_state not in ('missing', 'conflict', 'uncertain')
+                    ):
                         r['reviewed'] = True
                         r['auto_approved'] = True
+                if isinstance(result.get('auto_review_summary'), dict):
+                    result['auto_review_summary']['remaining'] = sum(
+                        bool(review_issue(r)) for r in result.get('results', [])
+                    )
                 run_obj = {
                     **result,
                     'model_route': route,
@@ -1404,17 +1591,100 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                 saved, final_summary = save_partial_run(run_obj, touched_ids=refreshed_ids)
                 if not saved:
                     return idx, None, RuntimeError('项目已切换、修订已变更或题框在批改期间已调整，本份结果未写入。')
+                final_summary = {
+                    **final_summary,
+                    'partial_run': _run_has_unfinished_requests(run_obj),
+                }
                 return idx, final_summary, None
             except Exception as exc:
                 return idx, None, exc
 
+        def live_scope_counts(fallback: int) -> tuple[int, int, int, int]:
+            with session._lock:
+                if not _same_project_target(session, target_project, target_gen, target_pid):
+                    return fallback, fallback, 0, 0
+                if session.project.get('revision') != rev:
+                    return fallback, fallback, 0, 0
+                cur_runs = latest_runs(session.project, batch_id)
+                live_subs = session.project.get('submissions', ())
+                if submission_index is not None:
+                    scope_indices = [submission_index]
+                else:
+                    scope_indices = [
+                        idx for idx, s in enumerate(live_subs)
+                        if s.get('batch_id') == batch_id and not s.get('excluded')
+                    ]
+                cur_rem = 0
+                legacy_rem = 0
+                incomplete_regrade = 0
+                for sub_idx in scope_indices:
+                    run = cur_runs.get(sub_idx)
+                    if run is not None:
+                        cur_rem += sum(
+                            bool(review_issue(r) or row_incomplete_review_reason(run, r))
+                            for r in run.get('results', ())
+                        )
+                    else:
+                        incomplete_regrade += 1
+                        old_run = started_old_runs.get(sub_idx) or latest_prior_rev_runs.get(sub_idx)
+                        if old_run is not None:
+                            legacy_rem += sum(
+                                bool(review_issue(r) or row_incomplete_review_reason(old_run, r))
+                                for r in old_run.get('results', ())
+                            )
+                return cur_rem + legacy_rem, cur_rem, legacy_rem, incomplete_regrade
+
+        def _progress_fingerprint() -> tuple:
+            with session._lock:
+                if not _same_project_target(session, target_project, target_gen, target_pid):
+                    return ()
+                cur_runs = latest_runs(session.project, batch_id)
+                good_reads = sum(
+                    1
+                    for r_run in cur_runs.values()
+                    for row in r_run.get('results', ())
+                    if not row.get('model_request_failed')
+                )
+                done_duals = sum(
+                    1
+                    for r_run in cur_runs.values()
+                    for d_v in (((r_run.get('dual_review') or {}).get('items')) or {}).values()
+                    if isinstance(d_v, dict) and d_v.get('state') != 'missing'
+                )
+                done_precs = sum(
+                    1
+                    for r_run in cur_runs.values()
+                    for p_v in (((r_run.get('precision_review') or {}).get('items')) or {}).values()
+                    if isinstance(p_v, dict) and p_v.get('state') != 'missing'
+                )
+                cache_len = len(session.project.get('response_cache') or {})
+                return (len(cur_runs), good_reads, done_duals, done_precs, cache_len)
+
+        initial_fp = _progress_fingerprint()
+        # A stopped worker may have cached a new reading without finishing its
+        # score. Keep the sheet's saved progress even if it wasn't scheduled.
+        saved_partial = {
+            idx for idx, old, targets in work_items
+            if targets and old and _run_has_unfinished_requests(old)
+            and any(not r.get('model_request_failed') and not r.get('region_stale')
+                    for r in old.get('results', ()))
+        }
         report(f'{MODE_LABELS[mode]} · 准备批改 {len(work_items)} 份作业…', 0.02)
         pending_iter = iter(enumerate(work_items, 1))
         pool_size = min(len(work_items), max(1, min(workers, 4 + workers // 8)))
+        budget_stopped = False
+        stop_detail: str | None = None
+        fully_completed = partial = 0
+        cur_rem = legacy_rem = incomplete_regrade = 0
         with ThreadPoolExecutor(max_workers=pool_size) as executor:
             active = set()
             while True:
-                while len(active) < pool_size and not cancel.is_set() and not request_stopped(grader):
+                while (
+                    len(active) < pool_size
+                    and not cancel.is_set()
+                    and not budget_stopped
+                    and not request_stopped(grader)
+                ):
                     nxt = next(pending_iter, None)
                     if nxt is None:
                         break
@@ -1424,27 +1694,94 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
                 finished, active = wait(active, return_when=FIRST_COMPLETED)
                 for fut in finished:
                     idx, counts, err = fut.result()
+                    if not isinstance(err, SpendingStop):
+                        saved_partial.discard(idx)
                     if err is not None:
-                        failed += 1
-                        failures.append(f'{subs[idx]["name"]}：{err}')
                         if isinstance(err, SpendingStop):
-                            cancel.set()
+                            budget_stopped = True
+                            stop_detail = str(err)
+                        else:
+                            failed += 1
+                            failures.append(f'{subs[idx]["name"]}：{err}')
                     else:
                         completed += 1
+                        if counts.get('partial_run'):
+                            partial += 1
+                        else:
+                            fully_completed += 1
                         attempted += counts.get('attempted', 0)
                         resolved += counts.get('resolved', 0)
-                        remaining += counts.get('remaining', 0)
+                    remaining, cur_rem, legacy_rem, incomplete_regrade = live_scope_counts(remaining)
                     report(
-                        f'已完成 {completed}/{len(work_items)} 份（失败 {failed} 份，待复核 {remaining} 题）',
-                        (completed + failed) / max(1, len(work_items)),
+                        f'已处理 {completed}/{len(work_items)} 份（失败 {failed} 份，待复核 {remaining} 题）',
+                        (fully_completed + 0.5 * partial + failed) / max(1, len(work_items)),
                     )
+        with session._lock:
+            if _same_project_target(session, target_project, target_gen, target_pid):
+                need_ckpt = bool(cache_dirty['flag'] or records_buf)
+                if records_buf:
+                    session.project.setdefault('records', []).extend(records_buf)
+                    records_buf.clear()
+                if need_ckpt:
+                    cache_dirty['flag'] = False
+                    _checkpoint(session)
+        remaining, cur_rem, legacy_rem, incomplete_regrade = live_scope_counts(remaining)
+        budget_hit = bool(budget_stopped or request_stopped(grader))
+        # Previously saved sheets count toward coverage, not new work. A retry
+        # that made no progress must still report an insufficient budget.
+        made_progress = (_progress_fingerprint() != initial_fp) or completed > 0
+        if budget_hit:
+            partial += len(saved_partial)
+            completed += len(saved_partial)
+        unprocessed = max(0, len(work_items) - completed - failed)
+        stop_reason: str | None = None
+        if budget_hit and not made_progress:
+            stop_reason = 'budget_too_low'
+            stop_detail = '当前请求次数或 Token 预算上限过低，不足以完成下一道工序，请在模型中心调高限额后再继续批改。'
+        elif budget_hit and (unprocessed > 0 or partial > 0 or cur_rem > 0 or completed < len(work_items)):
+            stop_reason = 'budget_reached'
+            stop_detail = (
+                stop_detail
+                or (grader.get('_meter') or {}).get('stop_reason')
+                or '达到本次请求次数或 Token 预算上限，已停止新的付费调用。'
+            )
+        summary_message: str | None = None
+        if stop_reason == 'budget_too_low':
+            summary_message = '预算上限不足以推进下一道工序，请调高请求或 Token 上限后再继续批改'
+        elif unprocessed > 0 or partial > 0:
+            parts_msg = []
+            if fully_completed > 0 or partial == 0:
+                parts_msg.append(f'已完成 {fully_completed} 份')
+            if partial > 0:
+                parts_msg.append(f'部分完成 {partial} 份（初读已保存）')
+            if failed > 0:
+                parts_msg.append(f'失败 {failed} 份')
+            if unprocessed > 0:
+                parts_msg.append(f'剩余 {unprocessed} 份未批改')
+            if remaining > 0:
+                parts_msg.append(f'待复核 {remaining} 题')
+            if stop_reason == 'budget_reached':
+                summary_message = '已达预算上限暂停：' + '，'.join(parts_msg) + '，可继续批改'
+            else:
+                summary_message = '批改未完成：' + '，'.join(parts_msg) + '，请检查模型连接后继续批改'
+        elif failed > 0 and completed == 0:
+            summary_message = f'批改未完成：失败 {failed} 份，待复核 {remaining} 题'
         return {
             'completed': completed,
+            'fully_completed': fully_completed,
+            'partial': partial,
             'failed': failed,
+            'unprocessed': unprocessed,
             'total': len(work_items),
             'attempted': attempted,
             'resolved': resolved,
             'remaining': remaining,
+            'current_remaining': cur_rem,
+            'legacy_remaining': legacy_rem,
+            'incomplete_regrade': incomplete_regrade,
+            'stop_reason': stop_reason,
+            'stop_detail': stop_detail,
+            'summary_message': summary_message,
             'failures': failures,
         }
 

@@ -13,8 +13,37 @@ def batch_budget(papers,questions):
     return max(1,ceil(papers*questions*2.5))
 
 
+def route_batch_budget(papers,questions,*,mode='fast',has_reviewer=False,has_tie_breaker=False,disable_review=False):
+    p=max(1,int(papers or 1))
+    q=max(1,int(questions or 1))
+    # First pass needs at least 2 calls per paper when subjective questions trigger READ_PROMPT + GRADE_PROMPT.
+    per_paper=max(3,ceil(q*1.6)+1)
+    if not disable_review:
+        if mode=='precise':
+            if has_reviewer:
+                per_paper+=max(3,ceil(q*1.6)+1)
+            if has_tie_breaker:
+                per_paper+=max(2,ceil(q*1.1)+1)
+            per_paper=max(per_paper,10)
+        else:
+            per_paper+=max(2,ceil(q*1.1)+1)
+    baseline=max(2*p,ceil(p*q*1.6)) if disable_review else batch_budget(p,q)
+    return max(baseline,p*per_paper)
+
+
+def parse_parallel_limit(raw):
+    text=str(raw if raw is not None else '').strip()
+    if text in ('','0','自动','auto','AUTO'):
+        return 0
+    try:
+        val=int(text)
+        return 0 if val<=0 else val
+    except (TypeError,ValueError):
+        return 0
+
+
 def concurrency(keys,override=0):
-    return min(64,max(1,override or 8*max(1,keys)))
+    return min(64,max(1,parse_parallel_limit(override) or 8*max(1,keys)))
 
 
 class ApiKeyPool:

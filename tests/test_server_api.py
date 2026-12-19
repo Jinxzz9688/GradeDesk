@@ -9,12 +9,14 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from urllib import error as urlerror, request as urlrequest
 
 from PIL import Image
 import uvicorn
 
+from core import local_preferences as _local_preferences_mod
 from server.app import create_app
 
 
@@ -2793,6 +2795,3046 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(q1_after['verdict'], 'correct')
         self.assertFalse(q1_after.get('teacher_verdict'))
         self.assertEqual(q1_after['mark_box'], target_box)
+
+    def test_ai_hub_multivendor_4stage_routing_and_persistence(self):
+        from server.workflow_ops import _answer_config, _build_grade_connections
+
+        s_info, info = _http_json(self.base_url, '/api/system/info', token=self.token)
+        self.assertEqual(s_info, 200)
+        catalog_ids = {c['id'] for c in info['provider_catalog']}
+        self.assertTrue({'dashscope', 'volcengine', 'siliconflow', 'deepseek', 'openrouter',
+                         'gemini', 'anthropic', 'openai', 'ollama', 'lmstudio', 'custom'}.issubset(catalog_ids))
+        self.assertEqual([p['id'] for p in info['routing_presets']],
+                         ['smart_tier', 'cross_family', 'single_direct', 'custom_stages'])
+        self.assertEqual([st['id'] for st in info['stage_specs']],
+                         ['analyze', 'primary', 'review', 'judge'])
+
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = initial['hub']
+        hub['enabled'] = True
+        hub['preset'] = 'custom_stages'
+        hub['active_vendor'] = 'dashscope'
+        hub['vendors']['dashscope']['key'] = 'sk-ds-primary'
+        hub['vendors']['dashscope']['model'] = 'qwen3.8-flash'
+        hub['vendors']['gemini']['key'] = 'AIza-gemini-review'
+        hub['vendors']['gemini']['model'] = 'gemini-3.5-flash'
+        hub['vendors']['deepseek']['key'] = 'sk-deepseek-judge'
+        hub['vendors']['deepseek']['model'] = 'deepseek-v4-pro'
+        hub['stages'] = {
+            'analyze': {'vendor': 'gemini', 'model': 'gemini-3.8-flash', 'thinking': 'low'},
+            'primary': {'vendor': 'dashscope', 'model': 'qwen3.8-flash', 'thinking': 'off'},
+            'review': {'vendor': 'gemini', 'model': 'gemini-3.5-flash', 'thinking': 'off'},
+            'judge': {'vendor': 'deepseek', 'model': 'deepseek-v4-pro', 'thinking': 'low'},
+        }
+
+        s_put, saved = _http_json(
+            self.base_url, '/api/settings/models', method='PUT', token=self.token,
+            body={'fields': initial['fields'], 'hub': hub},
+        )
+        self.assertEqual(s_put, 200)
+        self.assertTrue(saved['configured'])
+        # Verify fresh WorkspaceSession decrypts and reloads full 14-vendor hub from OS Keychain
+        from server.session import WorkspaceSession
+        reloaded_sess = WorkspaceSession(data_dir=self.data_dir)
+        reloaded_hub = reloaded_sess.get_model_settings()['hub']
+        self.assertEqual(reloaded_hub['vendors']['gemini']['key'], 'AIza-gemini-review')
+        self.assertEqual(reloaded_hub['vendors']['deepseek']['key'], 'sk-deepseek-judge')
+        self.assertEqual(reloaded_hub['stages']['judge']['vendor'], 'deepseek')
+        summary = saved['route_summary']
+        self.assertTrue(summary['configured'])
+        self.assertTrue(summary['heterogeneous'])
+        self.assertFalse(summary['local_only'])
+        self.assertEqual(summary['analyze_label'], 'Gemini · gemini-3.8-flash')
+        self.assertIn('百炼 Qwen · qwen3.8-flash', summary['fast_label'])
+        self.assertIn('Gemini · gemini-3.5-flash', summary['fast_label'])
+        self.assertIn('判分 DeepSeek · deepseek-v4-pro', summary['fast_label'])
+
+        sess = self.app.state.session
+        ans_cfg = _answer_config(sess)
+        self.assertEqual(ans_cfg['protocol'], 'gemini')
+        self.assertEqual(ans_cfg['model'], 'gemini-3.8-flash')
+        self.assertEqual(ans_cfg['thinking_mode'], 'low')
+
+        fast_grader, fast_rev, fast_scope = _build_grade_connections(sess, 'fast')
+        self.assertEqual(fast_scope, 'issues')
+        self.assertEqual(fast_grader['protocol'], 'openai')
+        self.assertEqual(fast_grader['model'], 'qwen3.8-flash')
+        self.assertEqual(fast_rev['protocol'], 'gemini')
+        self.assertEqual(fast_rev['model'], 'gemini-3.5-flash')
+        self.assertEqual(fast_grader['_text_grader']['model'], 'deepseek-v4-pro')
+
+        # Precise mode: pure-text deepseek-v4-pro is wired ONLY to _text_grader, never as visual _tie_breaker
+        prec_grader, prec_rev, prec_scope = _build_grade_connections(sess, 'precise')
+        self.assertEqual(prec_scope, 'all')
+        self.assertEqual(prec_rev['model'], 'gemini-3.5-flash')
+        self.assertEqual(prec_grader['_text_grader']['model'], 'deepseek-v4-pro')
+        self.assertIsNone(prec_grader.get('_tie_breaker'))
+
+        # Reject non-vision model mistakenly assigned to Stage 2 primary
+        bad_hub = json.loads(json.dumps(hub))
+        bad_hub['stages']['primary'] = {'vendor': 'deepseek', 'model': 'deepseek-v4-pro', 'thinking': 'off'}
+        _, bad_saved = _http_json(
+            self.base_url, '/api/settings/models', method='PUT', token=self.token,
+            body={'fields': initial['fields'], 'hub': bad_hub},
+        )
+        self.assertFalse(bad_saved['configured'])
+        with self.assertRaises(ValueError):
+            _build_grade_connections(sess, 'fast')
+
+        # Clearing DashScope key must truly clear it (no resurrection from legacy mode_flash_key)
+        cleared_hub = json.loads(json.dumps(hub))
+        cleared_hub['vendors']['dashscope']['key'] = ''
+        _, cleared_res = _http_json(
+            self.base_url, '/api/settings/models', method='PUT', token=self.token,
+            body={'fields': saved['fields'], 'hub': cleared_hub},
+        )
+        self.assertEqual(cleared_res['hub']['vendors']['dashscope']['key'], '')
+        self.assertEqual(cleared_res['fields']['mode_flash_key'], '')
+
+    def test_ai_hub_native_gemini_and_anthropic_protocols_and_text_grader(self):
+        import io
+        from unittest.mock import patch
+        from PIL import Image
+        import numpy as np
+        from core.engine import call_model, grade
+        from core.geometry import encode
+
+        sample_page = encode(np.asarray(Image.new('RGB', (80, 40), 'white')), 'crop.png')
+        captured_reqs = []
+
+        class _FakeResp:
+            def __init__(self, payload: dict):
+                self._raw = json.dumps(payload).encode('utf-8')
+                self.status = 200
+                self.headers = {'Content-Type': 'application/json', 'x-request-id': 'req-mock-1'}
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _FakeOpener:
+            def open(self, req, timeout=None):
+                body = json.loads(req.data.decode('utf-8')) if req.data else {}
+                hdrs = {k.lower(): v for k, v in req.header_items()}
+                captured_reqs.append({'url': req.full_url, 'headers': hdrs, 'body': body})
+                if ':generateContent' in req.full_url:
+                    return _FakeResp({
+                        'responseId': 'gem-1',
+                        'candidates': [{
+                            'finishReason': 'STOP',
+                            'content': {'parts': [
+                                {'thought': True, 'text': 'internal reasoning'},
+                                {'text': '{"items":[{"id":"Q1","transcription":"hello","is_blank":false,"uncertain":false,"teacher_marks":"","note":""}]}'},
+                            ]},
+                        }],
+                        'usageMetadata': {'promptTokenCount': 120, 'candidatesTokenCount': 30, 'totalTokenCount': 150},
+                    })
+                if req.full_url.endswith('/messages'):
+                    return _FakeResp({
+                        'id': 'msg-claude-1',
+                        'stop_reason': 'end_turn',
+                        'content': [
+                            {'type': 'thinking', 'thinking': 'rubric check'},
+                            {'type': 'text', 'text': '{"items":[{"id":"Q1","verdict":"correct","confidence":"high","reason":"拼写与语义完全正确"}]}'},
+                        ],
+                        'usage': {'input_tokens': 90, 'output_tokens': 25},
+                    })
+                raise AssertionError(f'Unexpected URL: {req.full_url}')
+
+        with patch('urllib.request.build_opener', return_value=_FakeOpener()):
+            # 1) Gemini native vision transcription + Stage 4 Anthropic native pure-text grading inside engine.grade()
+            gem_primary = {
+                'provider': 'Google Gemini',
+                'protocol': 'gemini',
+                'url': 'https://generativelanguage.googleapis.com/v1beta',
+                'model': 'gemini-2.5-flash',
+                'key': 'AIza-secret-1',
+                'thinking_mode': 'off',
+                'stream': False,
+                'max_calls': 10,
+                'token_stop': 50000,
+                '_meter': {'calls': 0, 'tokens': 0},
+                '_text_grader': {
+                    'provider': 'Anthropic Claude',
+                    'protocol': 'anthropic',
+                    'url': 'https://api.anthropic.com/v1',
+                    'model': 'claude-sonnet-4-20250514',
+                    'key': 'sk-ant-secret-2',
+                    'thinking_mode': 'low',
+                    'stream': False,
+                },
+            }
+            questions = [{
+                'id': 'Q1', 'page': 1, 'label': '1', 'type': '填空',
+                'prompt': 'Translate 你好', 'answer': 'hello', 'rubric': '写 hello 给满分',
+                'mark_x': 0.3, 'mark_y': 0.3, 'write_box': [0.2, 0.2, 0.5, 0.28],
+            }]
+            records = []
+            results = grade(gem_primary, questions, [sample_page], record_callback=records.append)
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]['transcription'], 'hello')
+        self.assertEqual(results[0]['verdict'], 'correct')
+        self.assertEqual(len(captured_reqs), 2)
+
+        # Verify Gemini Native wire format
+        gem_req = captured_reqs[0]
+        self.assertEqual(
+            gem_req['url'],
+            'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+        )
+        self.assertEqual(gem_req['headers'].get('x-goog-api-key'), 'AIza-secret-1')
+        self.assertNotIn('authorization', gem_req['headers'])
+        self.assertEqual(gem_req['body']['generationConfig']['responseMimeType'], 'application/json')
+        self.assertEqual(gem_req['body']['generationConfig']['thinkingConfig']['thinkingBudget'], 0)
+        self.assertTrue(any('inlineData' in pt for pt in gem_req['body']['contents'][0]['parts']))
+
+        # Verify Anthropic Native wire format (used for Stage 4 pure-text GRADE_PROMPT)
+        ant_req = captured_reqs[1]
+        self.assertEqual(ant_req['url'], 'https://api.anthropic.com/v1/messages')
+        self.assertEqual(ant_req['headers'].get('x-api-key'), 'sk-ant-secret-2')
+        self.assertEqual(ant_req['headers'].get('anthropic-version'), '2023-06-01')
+        self.assertEqual(ant_req['body']['thinking'], {'type': 'enabled', 'budget_tokens': 1024})
+        self.assertEqual(records[0]['usage']['total_tokens'], 150)
+        self.assertEqual(records[1]['usage']['total_tokens'], 115)
+        self.assertEqual(gem_primary['_meter']['tokens'], 265)
+
+    def test_ai_hub_local_loopback_keyless_ollama_and_security_guards(self):
+        from core.dual_review import validate_connection
+
+        # Loopback HTTP without API key is allowed when allow_empty_key=True
+        validate_connection(
+            {'url': 'http://127.0.0.1:11434/v1', 'model': 'qwen2.5vl:7b', 'key': '', 'allow_empty_key': True},
+            '本地 Ollama',
+        )
+        # Non-loopback plain HTTP must still be blocked
+        with self.assertRaises(ValueError):
+            validate_connection(
+                {'url': 'http://evil.example.com/v1', 'model': 'qwen2.5vl:7b', 'key': 'sk-1', 'allow_empty_key': True},
+                '远程明文接口',
+            )
+        # Remote HTTPS without key must still be blocked
+        with self.assertRaises(ValueError):
+            validate_connection(
+                {'url': 'https://api.openai.com/v1', 'model': 'gpt-4.1-mini', 'key': '', 'allow_empty_key': True},
+                '远程无密钥接口',
+            )
+
+        # Save keyless Ollama single_direct profile and verify route_summary.local_only == True
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = initial['hub']
+        hub['enabled'] = True
+        hub['active_vendor'] = 'ollama'
+        hub['preset'] = 'single_direct'
+        hub['vendors']['ollama']['enabled'] = True
+        hub['vendors']['ollama']['url'] = 'http://127.0.0.1:11434/v1'
+        hub['vendors']['ollama']['key'] = ''
+        hub['vendors']['ollama']['model'] = 'qwen2.5vl:7b'
+        s_put, saved = _http_json(
+            self.base_url, '/api/settings/models', method='PUT', token=self.token,
+            body={'fields': initial['fields'], 'hub': hub},
+        )
+        self.assertEqual(s_put, 200)
+        self.assertTrue(saved['configured'])
+        from server.session import WorkspaceSession
+        reloaded_sess = WorkspaceSession(data_dir=self.data_dir)
+        self.assertEqual(reloaded_sess.get_model_settings()['hub']['active_vendor'], 'ollama')
+        self.assertTrue(reloaded_sess.model_is_configured())
+        self.assertTrue(saved['route_summary']['local_only'])
+        self.assertFalse(saved['route_summary']['heterogeneous'])
+
+    def test_ai_hub_live_discover_and_probe_endpoints_loopback(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from unittest.mock import patch
+
+        seen_headers = []
+
+        class _MockLoopbackVendor(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                seen_headers.append(dict(self.headers))
+                if self.path == '/v1/models':
+                    body = json.dumps({
+                        'object': 'list',
+                        'data': [{'id': 'qwen2.5vl:7b'}, {'id': 'deepseek-r1:14b'}],
+                    }).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_error(404)
+
+            def do_POST(self):
+                seen_headers.append(dict(self.headers))
+                length = int(self.headers.get('Content-Length') or 0)
+                payload = json.loads(self.rfile.read(length).decode('utf-8'))
+                raw_text = json.dumps(payload)
+                if 'image_url' in raw_text:
+                    reply = '{"digits": "58241"}'
+                else:
+                    reply = '{"sum": 42}'
+                resp = json.dumps({
+                    'id': 'chatcmpl-local',
+                    'choices': [{'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': reply}}],
+                    'usage': {'prompt_tokens': 12, 'completion_tokens': 6, 'total_tokens': 18},
+                }).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        mock_srv = ThreadingHTTPServer(('127.0.0.1', 0), _MockLoopbackVendor)
+        mock_thread = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        mock_thread.start()
+        mock_url = f'http://127.0.0.1:{mock_srv.server_address[1]}/v1'
+        try:
+            # 1) Model discovery without API key on loopback Ollama
+            s_disc, disc = _http_json(
+                self.base_url, '/api/settings/models/discover', method='POST', token=self.token,
+                body={'vendor_id': 'ollama', 'url': mock_url, 'key': '', 'protocol': 'openai'},
+            )
+            self.assertEqual(s_disc, 200)
+            self.assertTrue(disc['ok'])
+            self.assertEqual(disc['models'], ['qwen2.5vl:7b', 'deepseek-r1:14b'])
+
+            # 2) Vision 5-digit OCR self-test
+            with patch('secrets.randbelow', return_value=48241):
+                s_vis, vis = _http_json(
+                    self.base_url, '/api/settings/models/probe', method='POST', token=self.token,
+                    body={'vendor_id': 'ollama', 'url': mock_url, 'key': '', 'model': 'qwen2.5vl:7b'},
+                )
+            self.assertEqual(s_vis, 200)
+            self.assertTrue(vis['ok'])
+            self.assertTrue(vis['vision_tested'])
+            self.assertIn('连接和读图正常', vis['message'])
+
+            # 3) Pure-text JSON probe (e.g. DeepSeek-V3 on local gateway)
+            s_txt, txt = _http_json(
+                self.base_url, '/api/settings/models/probe', method='POST', token=self.token,
+                body={'vendor_id': 'lmstudio', 'url': mock_url, 'key': '', 'model': 'deepseek-chat'},
+            )
+            self.assertEqual(s_txt, 200)
+            self.assertTrue(txt['ok'])
+            self.assertFalse(txt['vision_tested'])
+            self.assertIn('纯文本 JSON 判分连接正常', txt['message'])
+            # Keyless loopback requests must not send empty "Authorization: Bearer " headers
+            self.assertTrue(all('Authorization' not in h for h in seen_headers))
+        finally:
+            mock_srv.shutdown()
+            mock_srv.server_close()
+
+    def test_audit_p0_1_offline_analyze_never_sends_public_dashscope_requests(self):
+        from unittest.mock import patch
+        from urllib.parse import urlsplit
+
+        blank = self._make_blank_pdf('p0_1_offline_blank.pdf', 1)
+        _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                   body={'kind': 'blank', 'paths': [str(blank)]})
+
+        requested_urls = []
+
+        class _FakeResp:
+            def __init__(self):
+                payload = {
+                    'id': 'cmpl-1',
+                    'choices': [{
+                        'finish_reason': 'stop',
+                        'message': {
+                            'role': 'assistant',
+                            'content': json.dumps({
+                                'notes': 'ok',
+                                'questions': [{
+                                    'id': 'P1-Q1-1', 'group': '一', 'page': 1, 'label': '1',
+                                    'type': '填空', 'prompt': 'Hello ___', 'answer': 'world',
+                                    'rubric': '写 world 得满分', 'needs_context': False, 'context_note': '',
+                                    'bbox': [0.15, 0.20, 0.55, 0.26], 'number_bbox': [0.10, 0.20, 0.14, 0.24],
+                                    'mark_x': 0.60, 'mark_y': 0.23,
+                                }],
+                            }),
+                        },
+                    }],
+                    'usage': {'prompt_tokens': 20, 'completion_tokens': 20, 'total_tokens': 40},
+                }
+                self._raw = json.dumps(payload).encode('utf-8')
+                self.status = 200
+                self.headers = {'Content-Type': 'application/json'}
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _InterceptOpener:
+            def open(self, req, timeout=None):
+                requested_urls.append(req.full_url)
+                return _FakeResp()
+
+        # Case 1: DashScope vendor modified to local loopback URL -> local_only=True & 100% loopback requests
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = initial['hub']
+        hub['enabled'] = True
+        hub['active_vendor'] = 'dashscope'
+        hub['preset'] = 'single_direct'
+        hub['vendors']['dashscope']['url'] = 'http://127.0.0.1:18123/v1'
+        hub['vendors']['dashscope']['key'] = 'local-token'
+        hub['vendors']['dashscope']['model'] = 'qwen2.5vl:7b'
+        s_put, saved = _http_json(
+            self.base_url, '/api/settings/models', method='PUT', token=self.token,
+            body={'fields': initial['fields'], 'hub': hub},
+        )
+        self.assertEqual(s_put, 200)
+        self.assertTrue(saved['route_summary']['local_only'])
+
+        with patch('urllib.request.build_opener', return_value=_InterceptOpener()):
+            s_an, task = _http_json(self.base_url, '/api/setup/analyze', method='POST', token=self.token, body={})
+            self.assertEqual(s_an, 200)
+            snap = self._wait_task(task['id'])
+            self.assertEqual(snap['status'], 'done', msg=str(snap))
+
+        self.assertGreaterEqual(len(requested_urls), 1)
+        self.assertTrue(
+            all(urlsplit(u).hostname == '127.0.0.1' for u in requested_urls),
+            msg=f'Leaked non-loopback URLs: {requested_urls}',
+        )
+
+        # Case 2: DashScope vendor modified to school private gateway -> 0 requests to dashscope.aliyuncs.com
+        requested_urls.clear()
+        hub['vendors']['dashscope']['url'] = 'https://gateway.school.invalid/v1'
+        _, saved_gw = _http_json(
+            self.base_url, '/api/settings/models', method='PUT', token=self.token,
+            body={'fields': initial['fields'], 'hub': hub},
+        )
+        self.assertFalse(saved_gw['route_summary']['local_only'])
+        with patch('urllib.request.build_opener', return_value=_InterceptOpener()):
+            s_an2, task2 = _http_json(self.base_url, '/api/setup/analyze', method='POST', token=self.token, body={})
+            self.assertEqual(s_an2, 200)
+            snap2 = self._wait_task(task2['id'])
+            self.assertEqual(snap2['status'], 'done', msg=str(snap2))
+
+        self.assertGreaterEqual(len(requested_urls), 1)
+        self.assertTrue(
+            all(urlsplit(u).hostname == 'gateway.school.invalid' for u in requested_urls),
+            msg=f'Leaked DashScope public URLs: {requested_urls}',
+        )
+
+    def test_audit_p0_2_precise_opposite_answers_budget_and_missing_review_block_pdf(self):
+        from unittest.mock import patch
+        import fitz
+
+        blank = self._make_blank_pdf('p0_2_blank.pdf', 1)
+        # Create student sheet sharing the template's printed header + dark handwriting strokes inside write_box
+        student_pdf = Path(self.tmp.name) / 'p0_2_student.pdf'
+        doc = fitz.open(blank)
+        pg = doc[0]
+        pg.insert_text((130, 195), 'It saves water', fontsize=15, color=(0, 0, 0))
+        doc.save(student_pdf)
+        doc.close()
+
+        _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                   body={'kind': 'blank', 'paths': [str(blank)], 'physical': True})
+        _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                   body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '开放问答',
+                         'prompt': 'Why turn off the tap?', 'answer': 'It saves water.',
+                         'rubric': '答出节约用水得满分，答浪费水判错。',
+                         'write_box': [0.18, 0.20, 0.65, 0.28], 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                   body={'side': 'fronts', 'paths': [str(student_pdf)]})
+        _, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                  body={'name': 'P02Batch'})
+        bid = committed['batch_id']
+
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = initial['hub']
+        hub['enabled'] = True
+        hub['preset'] = 'cross_family'
+        hub['active_vendor'] = 'gemini'
+        hub['secondary_vendor'] = 'openai'
+        hub['vendors']['gemini']['key'] = 'AIza-gem-p02'
+        hub['vendors']['gemini']['model'] = 'gemini-3.5-flash'
+        hub['vendors']['openai']['key'] = 'sk-oai-p02'
+        hub['vendors']['openai']['model'] = 'gpt-6-luna'
+        _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                   body={'fields': initial['fields'], 'hub': hub})
+
+        def opposite_transport(cfg, prompt, pages):
+            is_gem = 'gemini' in cfg['model']
+            if pages:
+                txt = 'It saves water' if is_gem else 'It wastes water'
+                out = json.dumps({'items': [{
+                    'id': 'Q1', 'transcription': txt, 'is_blank': False, 'uncertain': False,
+                    'answer_bbox': [0.20, 0.21, 0.48, 0.26], 'number_bbox': [0.14, 0.21, 0.17, 0.25],
+                    'teacher_marks': '', 'note': '',
+                }]})
+            else:
+                verdict = 'incorrect' if 'It wastes water' in prompt else 'correct'
+                out = json.dumps({'items': [{
+                    'id': 'Q1', 'verdict': verdict, 'confidence': 'high',
+                    'reason': '节约用水正确' if verdict == 'correct' else '含义相反',
+                }]})
+            return out, {'http_status': 200, 'finish_reason': 'stop', 'usage': {'total_tokens': 25}, 'seconds': 0.05}
+
+        sess = self.app.state.session
+        sub_page = sess.project['submissions'][0]['pages'][0]
+        fake_aligned = {1: (sub_page, {'alignment_checked': True})}
+        fake_ink = {'Q1': {'ink_state': 'ink', 'ink_bbox': [0.20, 0.21, 0.48, 0.26]}}
+        out_dir = Path(self.tmp.name) / 'p0_2_out'
+
+        # 1) Default automatic call budget: must allow >=4 calls, detect conflict, and BLOCK PDF export!
+        with patch('core.scan_alignment.prepare_submission', return_value=fake_aligned), \
+             patch('core.ink.analyze_ink', return_value=fake_ink), \
+             patch('core.engine._call_model_network', side_effect=opposite_transport):
+            s_g1, t1 = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                                  body={'mode': 'precise'})
+            self.assertEqual(s_g1, 200)
+            snap1 = self._wait_task(t1['id'])
+            self.assertEqual(snap1['status'], 'done', msg=str(snap1))
+            self.assertEqual(snap1['result']['failures'], [])
+
+        run1 = sess.project['runs'][0]
+        self.assertEqual(run1['dual_review']['items']['Q1']['state'], 'conflict')
+        self.assertEqual(run1['results'][0]['verdict'], 'needs_review')
+        self.assertFalse(run1['results'][0].get('auto_approved'))
+        self.assertEqual(snap1['result']['remaining'], 1)
+        s_pdf1, _ = _http_json(self.base_url, '/api/print/face-pdf', method='POST', token=self.token,
+                               body={'batch_id': bid, 'side': 1, 'action': 'export', 'folder': str(out_dir)})
+        self.assertEqual(s_pdf1, 400)
+
+        # 2) Forced tight budget (call_limit='3') causing dual_review state='missing': MUST STILL BLOCK auto-approve & PDF!
+        tight_fields = {**initial['fields'], 'call_limit': '3'}
+        _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                   body={'fields': tight_fields, 'hub': hub})
+
+        with patch('core.scan_alignment.prepare_submission', return_value=fake_aligned), \
+             patch('core.ink.analyze_ink', return_value=fake_ink), \
+             patch('core.engine._call_model_network', side_effect=opposite_transport):
+            s_g2, t2 = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                                  body={'mode': 'precise', 'full': True})
+            self.assertEqual(s_g2, 200)
+            snap2 = self._wait_task(t2['id'])
+            self.assertEqual(snap2['status'], 'done', msg=str(snap2))
+            self.assertEqual(snap2['result']['failures'], [])
+
+        run2 = sess.project['runs'][0]
+        self.assertEqual(run2['dual_review']['items']['Q1']['state'], 'missing')
+        self.assertEqual(run2['auto_review_summary']['unavailable'], 1)
+        self.assertEqual(run2['results'][0]['verdict'], 'needs_review')
+        self.assertFalse(run2['results'][0].get('reviewed'))
+        self.assertFalse(run2['results'][0].get('auto_approved'))
+        self.assertEqual(snap2['result']['remaining'], 1)
+        s_pdf2, _ = _http_json(self.base_url, '/api/print/face-pdf', method='POST', token=self.token,
+                               body={'batch_id': bid, 'side': 1, 'action': 'export', 'folder': str(out_dir)})
+        self.assertEqual(s_pdf2, 400)
+
+    def test_audit_p1_1_single_direct_and_disabled_review_make_no_extra_review_calls(self):
+        from unittest.mock import patch
+        import fitz
+
+        blank = self._make_blank_pdf('p1_1_blank.pdf', 1)
+        student_pdf = Path(self.tmp.name) / 'p1_1_student.pdf'
+        doc = fitz.open(blank)
+        pg = doc[0]
+        # Draw ambiguous overlapping strokes inside choice write_box so offline RapidOCR hands off to online primary reader
+        pg.draw_line((118, 182), (132, 198), color=(0, 0, 0), width=2.2)
+        pg.draw_line((132, 182), (118, 198), color=(0, 0, 0), width=2.2)
+        pg.draw_oval((116, 180, 135, 200), color=(0, 0, 0), width=1.8)
+        doc.save(student_pdf)
+        doc.close()
+
+        _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                   body={'kind': 'blank', 'paths': [str(blank)], 'physical': True})
+        _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                   body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '选择',
+                         'prompt': '( ) 1. A. cat  B. dog', 'answer': 'A', 'rubric': '选 A 得满分',
+                         'write_box': [0.18, 0.20, 0.28, 0.26], 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                   body={'side': 'fronts', 'paths': [str(student_pdf)]})
+        _, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                  body={'name': 'P11DirectBatch'})
+        bid = committed['batch_id']
+
+        sub_page = self.app.state.session.project['submissions'][0]['pages'][0]
+        fake_aligned = {1: (sub_page, {'alignment_checked': True})}
+        fake_ink = {'Q1': {'ink_state': 'ink', 'ink_bbox': [0.19, 0.21, 0.25, 0.25]}}
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+
+        for preset_kind in ('single_direct', 'custom_disabled'):
+            for mode in ('fast', 'precise'):
+                hub = json.loads(json.dumps(initial['hub']))
+                hub['enabled'] = True
+                hub['active_vendor'] = 'gemini'
+                hub['vendors']['gemini']['key'] = 'AIza-direct-1'
+                hub['vendors']['gemini']['model'] = 'gemini-3.5-flash'
+                if preset_kind == 'single_direct':
+                    hub['preset'] = 'single_direct'
+                else:
+                    hub['preset'] = 'custom_stages'
+                    hub['stages']['review'] = {'vendor': 'disabled', 'model': '', 'thinking': 'off'}
+                _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                           body={'fields': initial['fields'], 'hub': hub})
+
+                calls = []
+
+                def uncertain_transport(cfg, prompt, pages):
+                    calls.append((cfg['model'], bool(pages)))
+                    out = json.dumps({'items': [{
+                        'id': 'Q1', 'transcription': 'A?', 'is_blank': False, 'uncertain': True,
+                        'answer_bbox': [0.19, 0.21, 0.25, 0.25], 'number_bbox': [0.14, 0.21, 0.17, 0.25],
+                        'teacher_marks': '', 'note': '字迹模糊',
+                    }]})
+                    return out, {'http_status': 200, 'finish_reason': 'stop', 'usage': {'total_tokens': 15}, 'seconds': 0.02}
+
+                with patch('core.scan_alignment.prepare_submission', return_value=fake_aligned), \
+                     patch('core.ink.analyze_ink', return_value=fake_ink), \
+                     patch('core.local_choice.local_choice', return_value=None), \
+                     patch('core.engine._call_model_network', side_effect=uncertain_transport):
+                    s_g, task = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                                           body={'mode': mode, 'full': True})
+                    self.assertEqual(s_g, 200)
+                    snap = self._wait_task(task['id'])
+                    self.assertEqual(snap['status'], 'done')
+                    self.assertEqual(snap['result']['failures'], [])
+
+                # Exactly 1 single pass call, zero extra review / glyph / revision / tie-breaker calls!
+                self.assertEqual(len(calls), 1, msg=f'{preset_kind} {mode} made {len(calls)} calls: {calls}')
+                run = self.app.state.session.project['runs'][0]
+                self.assertEqual(run['auto_review_summary']['attempted'], 0)
+                self.assertEqual(run['results'][0]['verdict'], 'needs_review')
+
+    def test_audit_p1_2_ollama_and_openrouter_text_models_never_receive_images(self):
+        from core.model_registry import model_supports_vision
+        from server.workflow_ops import _build_grade_connections
+
+        self.assertFalse(model_supports_vision('deepseek', 'deepseek-chat'))
+        self.assertFalse(model_supports_vision('deepseek', 'deepseek-r1'))
+        self.assertFalse(model_supports_vision('ollama', 'deepseek-r1:14b'))
+        self.assertFalse(model_supports_vision('openrouter', 'deepseek/deepseek-r1'))
+        self.assertFalse(model_supports_vision('deepseek', 'deepseek-v4-pro'))
+        self.assertFalse(model_supports_vision('custom', 'some-vision-like-name', vision_override='no'))
+        self.assertTrue(model_supports_vision('custom', 'my-private-vl', vision_override='yes'))
+        self.assertTrue(model_supports_vision('ollama', 'qwen2.5vl:7b'))
+
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        for judge_vendor, judge_model in (('ollama', 'deepseek-r1:14b'), ('openrouter', 'deepseek/deepseek-r1')):
+            hub = json.loads(json.dumps(initial['hub']))
+            hub['enabled'] = True
+            hub['preset'] = 'custom_stages'
+            hub['active_vendor'] = 'gemini'
+            hub['vendors']['gemini']['key'] = 'AIza-vis'
+            hub['vendors']['gemini']['model'] = 'gemini-3.5-flash'
+            hub['vendors']['openrouter']['key'] = 'sk-or-1'
+            hub['vendors']['openrouter']['model'] = 'google/gemini-3.5-flash'
+            hub['vendors']['ollama']['enabled'] = True
+            hub['stages'] = {
+                'analyze': {'vendor': 'gemini', 'model': 'gemini-3.8-flash', 'thinking': 'low'},
+                'primary': {'vendor': 'gemini', 'model': 'gemini-3.5-flash', 'thinking': 'off'},
+                'review': {'vendor': 'openrouter', 'model': 'anthropic/claude-sonnet-5.5', 'thinking': 'off'},
+                'judge': {'vendor': judge_vendor, 'model': judge_model, 'thinking': 'low'},
+            }
+            _, saved = _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                                  body={'fields': initial['fields'], 'hub': hub})
+            self.assertTrue(saved['configured'])
+            grader, reviewer, _ = _build_grade_connections(self.app.state.session, 'precise')
+            # _text_grader gets the pure-text model, and pure-text model is NEVER attached as visual _tie_breaker!
+            self.assertEqual(grader['_text_grader']['model'], judge_model)
+            self.assertIsNone(grader.get('_tie_breaker'))
+
+    def test_audit_p1_3_unconfigured_local_daemons_excluded_and_same_family_not_heterogeneous(self):
+        from server.workflow_ops import _build_grade_connections
+
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = json.loads(json.dumps(initial['hub']))
+        hub['enabled'] = True
+        hub['active_vendor'] = 'dashscope'
+        hub['preset'] = 'smart_tier'
+        hub['vendors']['dashscope']['key'] = 'sk-only-dashscope'
+        _, saved = _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                              body={'fields': initial['fields'], 'hub': hub})
+
+        # Only DashScope is ready — untouched Ollama & LM Studio must NOT appear ready!
+        self.assertEqual(saved['route_summary']['ready_vendors'], ['dashscope'])
+
+        # Switching to cross_family with only 1 vendor ready must NOT silently pick Ollama
+        hub['preset'] = 'cross_family'
+        _, cross_res = _http_json(self.base_url, '/api/settings/models/preview', method='POST', token=self.token,
+                                  body={'fields': initial['fields'], 'hub': hub})
+        self.assertFalse(cross_res['configured'])
+        self.assertEqual(cross_res['effective_secondary'], '')
+        self.assertTrue(any('第 2 家' in w for w in cross_res['warnings']))
+
+        _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                   body={'fields': initial['fields'], 'hub': hub})
+        with self.assertRaises(ValueError):
+            _build_grade_connections(self.app.state.session, 'fast')
+
+        # Gemini official + OpenRouter google/gemini-3.5-flash share the 'gemini' model family -> heterogeneous=False!
+        hub['active_vendor'] = 'gemini'
+        hub['secondary_vendor'] = 'openrouter'
+        hub['vendors']['gemini']['key'] = 'AIza-1'
+        hub['vendors']['gemini']['model'] = 'gemini-3.5-flash'
+        hub['vendors']['openrouter']['key'] = 'sk-or-1'
+        hub['vendors']['openrouter']['model'] = 'google/gemini-3.5-flash'
+        _, same_fam = _http_json(self.base_url, '/api/settings/models/preview', method='POST', token=self.token,
+                                 body={'fields': initial['fields'], 'hub': hub})
+        self.assertTrue(same_fam['configured'])
+        self.assertFalse(same_fam['heterogeneous'])
+
+        # Switching OpenRouter to Claude Sonnet 5.5 makes it genuinely cross-family -> heterogeneous=True!
+        hub['vendors']['openrouter']['model'] = 'anthropic/claude-sonnet-5.5'
+        _, diff_fam = _http_json(self.base_url, '/api/settings/models/preview', method='POST', token=self.token,
+                                 body={'fields': initial['fields'], 'hub': hub})
+        self.assertTrue(diff_fam['configured'])
+        self.assertTrue(diff_fam['heterogeneous'])
+
+    def test_audit_p1_4_route_badge_preview_matches_actual_calls_and_qwen37_flash(self):
+        from server.workflow_ops import _build_grade_connections
+
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = json.loads(json.dumps(initial['hub']))
+        hub['enabled'] = True
+        hub['preset'] = 'custom_stages'
+        hub['active_vendor'] = 'ollama'
+        hub['vendors']['ollama']['enabled'] = True
+        hub['vendors']['ollama']['model'] = 'qwen2.5vl:7b'
+        hub['vendors']['gemini']['key'] = 'AIza-remote-judge'
+        hub['vendors']['gemini']['model'] = 'gemini-3.5-flash'
+        hub['stages'] = {
+            'analyze': {'vendor': 'ollama', 'model': 'qwen2.5vl:7b', 'thinking': 'off'},
+            'primary': {'vendor': 'ollama', 'model': 'qwen2.5vl:7b', 'thinking': 'off'},
+            'review': {'vendor': 'disabled', 'model': '', 'thinking': 'off'},
+            'judge': {'vendor': 'gemini', 'model': 'gemini-3.5-flash', 'thinking': 'low'},
+        }
+        s_prev, prev = _http_json(self.base_url, '/api/settings/models/preview', method='POST', token=self.token,
+                                  body={'fields': initial['fields'], 'hub': hub})
+        self.assertEqual(s_prev, 200)
+        self.assertFalse(prev['local_only'])
+        self.assertEqual(prev['fast_label'], '本地 Ollama · qwen2.5vl:7b → 判分 Gemini · gemini-3.5-flash')
+        self.assertEqual(prev['precise_label'], '本地 Ollama · qwen2.5vl:7b → 判分 Gemini · gemini-3.5-flash')
+
+        # DashScope smart_tier with qwen3.7-flash must keep primary model == qwen3.7-flash (not qwen3.8-flash)
+        hub2 = json.loads(json.dumps(initial['hub']))
+        hub2['enabled'] = True
+        hub2['preset'] = 'smart_tier'
+        hub2['active_vendor'] = 'dashscope'
+        hub2['vendors']['dashscope']['key'] = 'sk-ds-37'
+        hub2['vendors']['dashscope']['model'] = 'qwen3.7-flash'
+        _, saved2 = _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                               body={'fields': initial['fields'], 'hub': hub2})
+        self.assertIn('qwen3.7-flash', saved2['route_summary']['fast_label'])
+        grader, _, _ = _build_grade_connections(self.app.state.session, 'fast')
+        self.assertEqual(grader['model'], 'qwen3.7-flash')
+
+    def test_audit_p1_5_abnormal_gemini_and_claude_responses_still_deduct_token_budget(self):
+        from unittest.mock import patch
+        from core.dual_review import collect_usage
+        from core.engine import call_model
+        from core.spending import SpendingStop, init_request_runtime
+
+        class _FakeResp:
+            def __init__(self, payload: dict):
+                self._raw = json.dumps(payload).encode('utf-8')
+                self.status = 200
+                self.headers = {'Content-Type': 'application/json'}
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        cases = [
+            # 1) Gemini safety filter (empty candidates) with totalTokenCount=90
+            ('gemini', 'https://generativelanguage.googleapis.com/v1beta', 'gemini-3.5-flash',
+             {'candidates': [], 'usageMetadata': {'totalTokenCount': 90}}),
+            # 2) Gemini empty candidates with only promptTokenCount + candidatesTokenCount (no totalTokenCount)
+            ('gemini', 'https://generativelanguage.googleapis.com/v1beta', 'gemini-3.5-flash',
+             {'candidates': [], 'usageMetadata': {'promptTokenCount': 55, 'candidatesTokenCount': 35}}),
+            # 3) Claude max_tokens with thinking block only and no text block
+            ('anthropic', 'https://api.anthropic.com/v1', 'claude-sonnet-5-5',
+             {'id': 'msg-1', 'stop_reason': 'max_tokens',
+              'content': [{'type': 'thinking', 'thinking': 'long thought'}],
+              'usage': {'input_tokens': 50, 'output_tokens': 40}}),
+        ]
+
+        for protocol, url, model, payload in cases:
+            with self.subTest(protocol=protocol, payload=payload):
+                cfg = init_request_runtime({
+                    'provider': protocol,
+                    'protocol': protocol,
+                    'url': url,
+                    'model': model,
+                    'key': 'secret-key-1',
+                    'max_calls': 10,
+                    'token_stop': 50,
+                    '_meter': {'calls': 0, 'tokens': 0},
+                })
+                opener = type('_Op', (), {'open': lambda self, req, timeout=None, p=payload: _FakeResp(p)})()
+                with patch('urllib.request.build_opener', return_value=opener):
+                    _, rec = call_model(cfg, 'test prompt', [])
+                    self.assertEqual(rec['usage']['total_tokens'], 90)
+                    self.assertEqual(cfg['_meter']['tokens'], 90)
+                    with self.assertRaises(SpendingStop):
+                        call_model(cfg, 'second prompt must stop', [])
+
+        # Missing usage metadata altogether must set usage_known=False and count as unknown
+        cfg_no_usage = init_request_runtime({
+            'provider': 'gemini', 'protocol': 'gemini',
+            'url': 'https://generativelanguage.googleapis.com/v1beta',
+            'model': 'gemini-3.5-flash', 'key': 'secret-key-2',
+            'max_calls': 10, 'token_stop': 500, '_meter': {'calls': 0, 'tokens': 0},
+        })
+        opener_empty = type('_Op2', (), {'open': lambda self, req, timeout=None: _FakeResp({'candidates': []})})()
+        with patch('urllib.request.build_opener', return_value=opener_empty):
+            _, rec_unknown = call_model(cfg_no_usage, 'no usage', [])
+        self.assertFalse(rec_unknown['usage_known'])
+        self.assertEqual(collect_usage([rec_unknown])['grading']['unknown'], 1)
+
+    def test_audit_p1_6_legacy_relay_and_custom_configs_preserved_on_budget_edit(self):
+        from core.grading_modes import RELAY
+        from server.workflow_ops import _build_grade_connections
+
+        # 1) Legacy DashScope + Custom Relay
+        _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token, body={
+            'fields': {
+                'mode_connection': RELAY,
+                'mode_flash_key': 'sk-flash-legacy',
+                'mode_relay_url': 'https://relay.custom.invalid/v1',
+                'mode_relay_key': 'sk-relay-legacy',
+                'legacy_grade': False,
+                'token_limit': '100000',
+            },
+        })
+        _, loaded_relay = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        self.assertFalse(loaded_relay['hub']['enabled'])
+        # Simulate user opening ModelsModal, changing ONLY token_limit, and clicking Save
+        loaded_relay['fields']['token_limit'] = '300000'
+        s_save1, saved_relay = _http_json(
+            self.base_url, '/api/settings/models', method='PUT', token=self.token,
+            body={'fields': loaded_relay['fields'], 'hub': loaded_relay['hub']},
+        )
+        self.assertEqual(s_save1, 200)
+        self.assertTrue(saved_relay['configured'])
+        g1, r1, _ = _build_grade_connections(self.app.state.session, 'fast')
+        self.assertEqual(g1['token_stop'], 300000)
+        self.assertEqual(r1['url'], 'https://relay.custom.invalid/v1')
+        self.assertIn('_review_fallback', r1)
+
+        # 2) Legacy custom visual model + dual reviewer (legacy_grade=True)
+        _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token, body={
+            'fields': {
+                'legacy_grade': True,
+                'provider': '自定义 OpenAI兼容接口',
+                'url': 'https://primary.school.invalid/v1',
+                'model': 'school-vl-7b',
+                'key': 'sk-school-1',
+                'dual_enabled': True,
+                'rev_provider': '自定义 OpenAI兼容接口',
+                'rev_url': 'https://review.school.invalid/v1',
+                'rev_model': 'school-vl-72b',
+                'rev_key': 'sk-school-2',
+                'token_limit': '120000',
+            },
+        })
+        _, loaded_custom = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        self.assertFalse(loaded_custom['hub']['enabled'])
+        loaded_custom['fields']['token_limit'] = '450000'
+        s_save2, saved_custom = _http_json(
+            self.base_url, '/api/settings/models', method='PUT', token=self.token,
+            body={'fields': loaded_custom['fields'], 'hub': loaded_custom['hub']},
+        )
+        self.assertEqual(s_save2, 200)
+        self.assertTrue(saved_custom['configured'])
+        g2, r2, _ = _build_grade_connections(self.app.state.session, 'fast')
+        self.assertEqual(g2['url'], 'https://primary.school.invalid/v1')
+        self.assertEqual(g2['model'], 'school-vl-7b')
+        self.assertEqual(g2['token_stop'], 450000)
+        self.assertEqual(r2['url'], 'https://review.school.invalid/v1')
+        self.assertEqual(r2['model'], 'school-vl-72b')
+
+    def test_audit_p1_7_keychain_atomic_generational_chunks_cleanup_and_corrupt_recovery(self):
+        import base64
+        import os
+        import secrets
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from core.local_preferences import LocalPreferences
+        from server.session import WorkspaceSession
+
+        store: dict[str, str] = {}
+        fail_on_write_call = {'target': None, 'writes': 0}
+
+        def fake_security(cmd, *, input=None, capture_output=True, text=True, timeout=10):
+            if cmd == ['/usr/bin/security', '-i']:
+                for line in (input or '').splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parts = line.split()
+                    acct = parts[parts.index('-a') + 1]
+                    val = parts[parts.index('-w') + 1]
+                    fail_on_write_call['writes'] += 1
+                    if fail_on_write_call['target'] == fail_on_write_call['writes']:
+                        return SimpleNamespace(returncode=1, stdout='', stderr='simulated keychain write failure')
+                    store[acct] = val
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            action = cmd[1]
+            acct = cmd[cmd.index('-a') + 1]
+            if action == 'find-generic-password':
+                if acct not in store:
+                    return SimpleNamespace(returncode=44, stdout='', stderr='not found')
+                return SimpleNamespace(returncode=0, stdout=store[acct] + '\n', stderr='')
+            if action == 'delete-generic-password':
+                store.pop(acct, None)
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            raise AssertionError(f'Unexpected command: {cmd}')
+
+        pref_dir = Path(self.tmp.name) / 'kc_mock'
+        pref_dir.mkdir(parents=True, exist_ok=True)
+        pref_file = pref_dir / 'local_preferences.json'
+
+        with patch.multiple(_local_preferences_mod, os=SimpleNamespace(name='posix'), sys=SimpleNamespace(platform='darwin')), \
+             patch('core.local_preferences.subprocess.run', side_effect=fake_security):
+            prefs = LocalPreferences(pref_file)
+
+            # 1) Normal short config
+            short_cfg = {'fields': {'mode_flash_key': 'sk-short'}, 'tag': 'short'}
+            prefs.save_models(short_cfg)
+            self.assertEqual(prefs.load_models(), short_cfg)
+            self.assertEqual(len(store), 1)
+
+            # 2) Compressed config (>3000 base64 raw, <3000 after zlib)
+            comp_cfg = {'fields': {'url': 'https://example.com/v1/' * 180}, 'tag': 'compressed'}
+            prefs.save_models(comp_cfg)
+            self.assertEqual(prefs.load_models(), comp_cfg)
+            self.assertEqual(len(store), 1)
+
+            # 3) Multi-chunk high-entropy config (>3000 even after zlib)
+            big_blob_1 = base64.b64encode(secrets.token_bytes(6500)).decode('ascii')
+            long_cfg_1 = {'fields': {'key': big_blob_1}, 'tag': 'chunked_v1'}
+            prefs.save_models(long_cfg_1)
+            self.assertEqual(prefs.load_models(), long_cfg_1)
+            self.assertGreater(len(store), 2)
+            v1_keys = set(store.keys())
+
+            # 4) Simulated mid-chunk failure on update -> rolls back new chunks & preserves long_cfg_1 intact!
+            big_blob_2 = base64.b64encode(secrets.token_bytes(7000)).decode('ascii')
+            long_cfg_2 = {'fields': {'key': big_blob_2}, 'tag': 'chunked_v2'}
+            fail_on_write_call['writes'] = 0
+            fail_on_write_call['target'] = 2
+            with self.assertRaises(OSError):
+                prefs.save_models(long_cfg_2)
+            fail_on_write_call['target'] = None
+            self.assertEqual(prefs.load_models(), long_cfg_1)
+            self.assertEqual(set(store.keys()), v1_keys)
+
+            # 5) Replacing multi-chunk config with short config deletes ALL old chunks!
+            prefs.save_models(short_cfg)
+            self.assertEqual(prefs.load_models(), short_cfg)
+            self.assertEqual(len(store), 1)
+
+            # 6) Re-save multi-chunk config and call clear_models() -> 0 residual entries!
+            prefs.save_models(long_cfg_2)
+            self.assertGreater(len(store), 2)
+            prefs.clear_models()
+            self.assertEqual(len(store), 0)
+
+            # 7) Corrupted GDZ1 payload must NOT crash WorkspaceSession startup with uncaught zlib.error
+            prefs.save_models(comp_cfg)
+            only_acct = next(iter(store))
+            store[only_acct] = base64.b64encode(b'GDZ1not-valid-zlib-stream').decode('ascii')
+            recovered_session = WorkspaceSession(data_dir=pref_dir)
+            self.assertIsNotNone(recovered_session.state_summary()['model_error'])
+            self.assertFalse(recovered_session.model_is_configured())
+
+    def test_audit_p1_8_malformed_ipv6_url_rejected_and_never_bricks_startup(self):
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        good_hub = json.loads(json.dumps(initial['hub']))
+        good_hub['enabled'] = True
+        good_hub['active_vendor'] = 'dashscope'
+        good_hub['vendors']['dashscope']['key'] = 'sk-good-1'
+        s_ok, _ = _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                             body={'fields': initial['fields'], 'hub': good_hub})
+        self.assertEqual(s_ok, 200)
+
+        # Attempt saving incomplete IPv6 URL in inactive custom vendor -> rejected with 400 before persisting
+        bad_hub = json.loads(json.dumps(good_hub))
+        bad_hub['vendors']['custom']['url'] = 'https://[2001:db8'
+        s_bad, err_body = _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                                     body={'fields': initial['fields'], 'hub': bad_hub})
+        self.assertEqual(s_bad, 400)
+        self.assertIn('格式无效', err_body.get('detail', ''))
+
+        # State and model settings remain 200 and preserve good_hub
+        s_get, after = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        self.assertEqual(s_get, 200)
+        self.assertEqual(after['hub']['vendors']['custom']['url'], 'https://')
+
+        # Even if forcibly mutated in memory, state & model endpoints still return HTTP 200
+        self.app.state.session.model_profile['hub']['vendors']['custom']['url'] = 'https://[2001:db8'
+        self.assertEqual(_http_json(self.base_url, '/api/projects/state', token=self.token)[0], 200)
+        self.assertEqual(_http_json(self.base_url, '/api/settings/models', token=self.token)[0], 200)
+
+    def test_audit_p1_9_p2_1_p2_2_catalog_lifecycle_custom_stage_ready_and_auto_parallel(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from server.workflow_ops import _build_grade_connections
+
+        # P1-9: Official catalog must not recommend retired/deprecated 2026 model IDs
+        _, info = _http_json(self.base_url, '/api/system/info', token=self.token)
+        retired_ids = {
+            'deepseek-chat', 'deepseek-reasoner',
+            'claude-sonnet-4-20250514', 'claude-3-5-haiku-latest',
+            'gemini-2.5-pro', 'gemini-2.5-flash', 'o4-mini',
+        }
+        catalog_models = {m['id'] for c in info['provider_catalog'] for m in c['models']}
+        self.assertTrue(retired_ids.isdisjoint(catalog_models), msg=f'Found retired models: {retired_ids & catalog_models}')
+
+        # Discovery cross-checks current_model against live /models response and warns if retired/missing
+        class _ModelsHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                raw = json.dumps({'data': [{'id': 'deepseek-v4-pro'}, {'id': 'deepseek-flash'}]}).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), _ModelsHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            s_d, disc = _http_json(
+                self.base_url, '/api/settings/models/discover', method='POST', token=self.token,
+                body={
+                    'vendor_id': 'ollama',
+                    'url': f'http://127.0.0.1:{srv.server_address[1]}/v1',
+                    'key': '',
+                    'model': 'deepseek-chat',
+                },
+            )
+            self.assertEqual(s_d, 200)
+            self.assertFalse(disc['current_model_available'])
+            self.assertIn('2026-07-24', disc['warning'])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # P2-1: Custom vendor with blank vendor.model='' but explicit stage.model='my-judge-v1' is configured=True
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = json.loads(json.dumps(initial['hub']))
+        hub['enabled'] = True
+        hub['preset'] = 'custom_stages'
+        hub['active_vendor'] = 'dashscope'
+        hub['vendors']['dashscope']['key'] = 'sk-k1\nsk-k2\nsk-k3'
+        hub['vendors']['custom']['url'] = 'https://custom-judge.school.invalid/v1'
+        hub['vendors']['custom']['key'] = 'sk-custom-judge'
+        hub['vendors']['custom']['model'] = ''
+        hub['stages'] = {
+            'analyze': {'vendor': 'inherit', 'model': '', 'thinking': 'low'},
+            'primary': {'vendor': 'inherit', 'model': '', 'thinking': 'off'},
+            'review': {'vendor': 'inherit', 'model': '', 'thinking': 'off'},
+            'judge': {'vendor': 'custom', 'model': 'my-judge-v1', 'thinking': 'low'},
+        }
+
+        # P2-2: parallel_limit '0', '', and '自动' all auto-scale concurrency across the 3 DashScope + 1 Custom keys
+        for par_val in ('0', '', '自动'):
+            fields = {**initial['fields'], 'parallel_limit': par_val}
+            s_save, saved = _http_json(
+                self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                body={'fields': fields, 'hub': hub},
+            )
+            self.assertEqual(s_save, 200)
+            self.assertTrue(saved['configured'])
+            grader, _, _ = _build_grade_connections(self.app.state.session, 'fast')
+            self.assertEqual(grader['_text_grader']['model'], 'my-judge-v1')
+            self.assertGreaterEqual(grader['grading_max_workers'], 24)
+
+    def test_r2_p0_1_same_canonical_model_across_gateways_cannot_break_ties(self):
+        from unittest.mock import patch
+        import fitz
+        from server.workflow_ops import _build_grade_connections
+
+        blank = self._make_blank_pdf('r2_p01_blank.pdf', 1)
+        student_pdf = Path(self.tmp.name) / 'r2_p01_student.pdf'
+        doc = fitz.open(blank)
+        doc[0].insert_text((130, 195), 'It saves water', fontsize=15, color=(0, 0, 0))
+        doc.save(student_pdf)
+        doc.close()
+
+        _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                   body={'kind': 'blank', 'paths': [str(blank)], 'physical': True})
+        _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                   body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '开放问答',
+                         'prompt': 'Why turn off the tap?', 'answer': 'It saves water.',
+                         'rubric': '答出节约用水得满分，答浪费水判错。',
+                         'write_box': [0.18, 0.20, 0.65, 0.28], 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                   body={'side': 'fronts', 'paths': [str(student_pdf)]})
+        _, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                  body={'name': 'R2P01Batch'})
+        bid = committed['batch_id']
+
+        sess = self.app.state.session
+        sub_page = sess.project['submissions'][0]['pages'][0]
+        fake_aligned = {1: (sub_page, {'alignment_checked': True})}
+        fake_ink = {'Q1': {'ink_state': 'ink', 'ink_bbox': [0.20, 0.21, 0.48, 0.26]}}
+        out_dir = Path(self.tmp.name) / 'r2_p01_out'
+
+        def opposite_transport(cfg, prompt, pages):
+            is_gem = 'gemini' in cfg['model']
+            if pages:
+                # Gemini reads wrong, GPT-6 Luna reads right -> if GPT-6 Luna could vote twice via another gateway it would wrongly award credit!
+                txt = 'It wastes water' if is_gem else 'It saves water'
+                out = json.dumps({'items': [{
+                    'id': 'Q1', 'transcription': txt, 'is_blank': False, 'uncertain': False,
+                    'answer_bbox': [0.20, 0.21, 0.48, 0.26], 'number_bbox': [0.14, 0.21, 0.17, 0.25],
+                    'teacher_marks': '', 'note': '',
+                }]})
+            else:
+                verdict = 'incorrect' if 'It wastes water' in prompt else 'correct'
+                out = json.dumps({'items': [{
+                    'id': 'Q1', 'verdict': verdict, 'confidence': 'high',
+                    'reason': '含义相反' if verdict == 'incorrect' else '节约用水正确',
+                }]})
+            return out, {'http_status': 200, 'finish_reason': 'stop', 'usage': {'total_tokens': 20}, 'seconds': 0.03}
+
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        # Test BOTH Custom Gateway GPT-6 Luna AND OpenRouter openai/gpt-6-luna as Stage 4 judge
+        for judge_vid, judge_model in (('custom', 'gpt-6-luna'), ('openrouter', 'openai/gpt-6-luna')):
+            hub = json.loads(json.dumps(initial['hub']))
+            hub['enabled'] = True
+            hub['preset'] = 'custom_stages'
+            hub['active_vendor'] = 'gemini'
+            hub['vendors']['gemini']['key'] = 'AIza-p01'
+            hub['vendors']['gemini']['model'] = 'gemini-3.5-flash'
+            hub['vendors']['openai']['key'] = 'sk-oai-p01'
+            hub['vendors']['openai']['model'] = 'gpt-6-luna'
+            hub['vendors']['custom']['url'] = 'https://custom-relay.school.invalid/v1'
+            hub['vendors']['custom']['key'] = 'sk-custom-p01'
+            hub['vendors']['custom']['model'] = 'gpt-6-luna'
+            hub['vendors']['openrouter']['key'] = 'sk-or-p01'
+            hub['vendors']['openrouter']['model'] = 'openai/gpt-6-luna'
+            hub['stages'] = {
+                'analyze': {'vendor': 'gemini', 'model': 'gemini-3.8-flash', 'thinking': 'low'},
+                'primary': {'vendor': 'gemini', 'model': 'gemini-3.5-flash', 'thinking': 'off'},
+                'review': {'vendor': 'openai', 'model': 'gpt-6-luna', 'thinking': 'off'},
+                'judge': {'vendor': judge_vid, 'model': judge_model, 'thinking': 'low'},
+            }
+            _, saved = _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                                  body={'fields': initial['fields'], 'hub': hub})
+            self.assertTrue(saved['configured'])
+            grader, _, _ = _build_grade_connections(sess, 'precise')
+            self.assertIsNone(grader.get('_tie_breaker'), msg=f'{judge_vid}:{judge_model} must not become _tie_breaker')
+
+            with patch('core.scan_alignment.prepare_submission', return_value=fake_aligned), \
+                 patch('core.ink.analyze_ink', return_value=fake_ink), \
+                 patch('core.engine._call_model_network', side_effect=opposite_transport):
+                s_g, task = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                                       body={'mode': 'precise', 'full': True})
+                self.assertEqual(s_g, 200)
+                snap = self._wait_task(task['id'])
+                self.assertEqual(snap['status'], 'done')
+
+            run = sess.project['runs'][0]
+            self.assertEqual(run['dual_review']['items']['Q1']['state'], 'conflict')
+            self.assertEqual(run['results'][0]['verdict'], 'needs_review')
+            self.assertFalse(run['results'][0].get('reviewed'))
+            self.assertEqual(snap['result']['remaining'], 1)
+            s_pdf, _ = _http_json(self.base_url, '/api/print/face-pdf', method='POST', token=self.token,
+                                  body={'batch_id': bid, 'side': 1, 'action': 'export', 'folder': str(out_dir)})
+            self.assertEqual(s_pdf, 400)
+
+    def test_r2_p0_2_interrupted_partial_regrade_with_local_ocr_preserves_missing_precise_hold(self):
+        from unittest.mock import patch
+        import fitz
+
+        # Build synthetic choice template + student sheet with crisp printed 'A' inside write_box for real RapidOCR
+        blank = Path(self.tmp.name) / 'r2_p02_blank.pdf'
+        with fitz.open() as doc:
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((72, 72), 'Unit 2 Quiz')
+            pg.insert_text((80, 188), '(     ) 1. A. apple   B. pear')
+            doc.save(blank)
+
+        student = Path(self.tmp.name) / 'r2_p02_student.pdf'
+        with fitz.open(blank) as doc:
+            doc[0].insert_text((95, 188), 'A', fontsize=14, color=(0, 0, 0))
+            doc.save(student)
+
+        _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                   body={'kind': 'blank', 'paths': [str(blank)], 'physical': True})
+        _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                   body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '选择',
+                         'prompt': '( ) 1. A. apple  B. pear', 'answer': 'A', 'rubric': '选 A 得满分',
+                         'write_box': [0.145, 0.205, 0.195, 0.235], 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                   body={'side': 'fronts', 'paths': [str(student)]})
+        _, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                  body={'name': 'R2P02ChoiceBatch'})
+        bid = committed['batch_id']
+
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = json.loads(json.dumps(initial['hub']))
+        hub['enabled'] = True
+        hub['preset'] = 'cross_family'
+        hub['active_vendor'] = 'gemini'
+        hub['secondary_vendor'] = 'openai'
+        hub['vendors']['gemini']['key'] = 'AIza-p02'
+        hub['vendors']['gemini']['model'] = 'gemini-3.5-flash'
+        hub['vendors']['openai']['key'] = 'sk-oai-p02'
+        hub['vendors']['openai']['model'] = 'gpt-6-luna'
+
+        # Step 1: Precise grading hits call_limit='1' -> Pass 1 finishes, Pass 2 review is state='missing'
+        _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                   body={'fields': {**initial['fields'], 'call_limit': '1'}, 'hub': hub})
+
+        sess = self.app.state.session
+        sub_page = sess.project['submissions'][0]['pages'][0]
+        fake_aligned = {1: (sub_page, {'alignment_checked': True})}
+        fake_ink = {'Q1': {'ink_state': 'ink', 'ink_bbox': [0.155, 0.212, 0.175, 0.228], 'ink_core_fraction': 1.0}}
+
+        def first_pass_transport(cfg, prompt, pages):
+            out = json.dumps({'items': [{
+                'id': 'Q1', 'transcription': 'A', 'is_blank': False, 'uncertain': False,
+                'answer_bbox': [0.155, 0.212, 0.175, 0.228], 'number_bbox': [0.20, 0.21, 0.22, 0.23],
+                'teacher_marks': '', 'note': '',
+            }]})
+            return out, {'http_status': 200, 'finish_reason': 'stop', 'usage': {'total_tokens': 15}, 'seconds': 0.02}
+
+        with patch('core.scan_alignment.prepare_submission', return_value=fake_aligned), \
+             patch('core.ink.analyze_ink', return_value=fake_ink), \
+             patch('core.local_choice.local_choice', return_value=None), \
+             patch('core.engine._call_model_network', side_effect=first_pass_transport):
+            _, t1 = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                               body={'mode': 'precise'})
+            snap1 = self._wait_task(t1['id'])
+            self.assertEqual(snap1['status'], 'done')
+
+        self.assertEqual(sess.project['runs'][0]['dual_review']['items']['Q1']['state'], 'missing')
+        self.assertEqual(sess.project['runs'][0]['results'][0]['verdict'], 'needs_review')
+        out_dir = Path(self.tmp.name) / 'r2_p02_out'
+        self.assertEqual(
+            _http_json(self.base_url, '/api/print/face-pdf', method='POST', token=self.token,
+                       body={'batch_id': bid, 'side': 1, 'action': 'export', 'folder': str(out_dir)})[0],
+            400,
+        )
+
+        # Step 2: Raise budget, run partial regrade where real RapidOCR recheck_saved_choices executes, then grade_with_review interrupts!
+        _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                   body={'fields': {**initial['fields'], 'call_limit': '自动'}, 'hub': hub})
+
+        with patch('server.workflow_ops.grade_with_review', side_effect=RuntimeError('模拟网络中断')):
+            _, t2 = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                               body={'mode': 'precise'})
+            snap2 = self._wait_task(t2['id'])
+            self.assertEqual(snap2['status'], 'done')
+            self.assertEqual(snap2['result']['failed'], 1)
+
+        # Step 3: Save and reopen project from disk -> missing precise review MUST still hold Q1 and block PDF export!
+        proj_path = Path(self.tmp.name) / 'r2_p02_reopen.gradedesk.json'
+        _http_json(self.base_url, '/api/projects/save', method='POST', token=self.token,
+                   body={'path': str(proj_path)})
+        _http_json(self.base_url, '/api/projects/open', method='POST', token=self.token,
+                   body={'path': str(proj_path)})
+
+        reopened_run = sess.project['runs'][0]
+        self.assertEqual(reopened_run['dual_review']['items']['Q1']['state'], 'missing')
+        self.assertEqual(reopened_run['results'][0]['verdict'], 'needs_review')
+        self.assertFalse(reopened_run['results'][0].get('reviewed'))
+        self.assertEqual(reopened_run['auto_review_summary']['remaining'], 1)
+        s_pdf, _ = _http_json(self.base_url, '/api/print/face-pdf', method='POST', token=self.token,
+                              body={'batch_id': bid, 'side': 1, 'action': 'export', 'folder': str(out_dir)})
+        self.assertEqual(s_pdf, 400)
+
+        # Even if an interrupted disk file had verdict='correct' while dual_review state='missing', reopen + print_plan MUST hold & block!
+        disk_raw = json.loads(proj_path.read_text(encoding='utf-8'))
+        disk_raw['runs'][0]['results'][0].update(verdict='correct', reviewed=False, local_choice_confirmed=True)
+        disk_raw['runs'][0]['results'][0].pop('incomplete_review_hold', None)
+        proj_path.write_text(json.dumps(disk_raw, ensure_ascii=False), encoding='utf-8')
+        _http_json(self.base_url, '/api/projects/open', method='POST', token=self.token,
+                   body={'path': str(proj_path), 'discard_unsaved': True})
+        self.assertEqual(sess.project['runs'][0]['results'][0]['verdict'], 'needs_review')
+        self.assertEqual(sess.project['runs'][0]['auto_review_summary']['remaining'], 1)
+        self.assertEqual(
+            _http_json(self.base_url, '/api/print/face-pdf', method='POST', token=self.token,
+                       body={'batch_id': bid, 'side': 1, 'action': 'export', 'folder': str(out_dir)})[0],
+            400,
+        )
+
+        # Once teacher explicitly confirms verdict, PDF export is unblocked
+        _http_json(self.base_url, '/api/review/runs/0/items/Q1', method='PUT', token=self.token,
+                   body={'verdict': 'correct', 'reviewed': True})
+        s_pdf_ok, _ = _http_json(self.base_url, '/api/print/face-pdf', method='POST', token=self.token,
+                                 body={'batch_id': bid, 'side': 1, 'action': 'export', 'folder': str(out_dir)})
+        self.assertEqual(s_pdf_ok, 200)
+
+    def test_r2_claude55_adaptive_thinking_and_legacy_claude_compatibility(self):
+        from unittest.mock import patch
+        from core.engine import call_model
+
+        captured = []
+
+        class _FakeResp:
+            status = 200
+            headers = {'Content-Type': 'application/json'}
+
+            def read(self):
+                return json.dumps({
+                    'id': 'msg-c55',
+                    'stop_reason': 'end_turn',
+                    'content': [{'type': 'text', 'text': '{"ok": true}'}],
+                    'usage': {'input_tokens': 20, 'output_tokens': 10},
+                }).encode('utf-8')
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _Op:
+            def open(self, req, timeout=None):
+                captured.append(json.loads(req.data.decode('utf-8')))
+                return _FakeResp()
+
+        with patch('urllib.request.build_opener', return_value=_Op()):
+            for th in ('off', 'low', 'auto'):
+                call_model({
+                    'provider': 'Anthropic Claude',
+                    'protocol': 'anthropic',
+                    'url': 'https://api.anthropic.com/v1',
+                    'model': 'claude-sonnet-5-5',
+                    'key': 'sk-ant-55',
+                    'thinking_mode': th,
+                }, 'test', [])
+
+        # Claude 5.5 must NEVER send budget_tokens or thinking.type in ('enabled', 'disabled')
+        body_off, body_low, body_auto = captured
+        self.assertNotIn('thinking', body_off)
+        self.assertEqual(body_off.get('output_config'), {'effort': 'low'})
+        self.assertEqual(body_low.get('thinking'), {'type': 'adaptive'})
+        self.assertEqual(body_low.get('output_config'), {'effort': 'low'})
+        self.assertNotIn('budget_tokens', json.dumps(body_low))
+        self.assertEqual(body_auto.get('thinking'), {'type': 'adaptive'})
+        self.assertEqual(body_auto.get('output_config'), {'effort': 'medium'})
+
+    def test_r2_dual_custom_gateways_migration_preserves_both_urls_after_stage_edit(self):
+        from server.workflow_ops import _build_grade_connections
+
+        _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token, body={
+            'fields': {
+                'legacy_grade': True,
+                'provider': '自定义 OpenAI兼容接口',
+                'url': 'https://gw-primary.school.invalid/v1',
+                'model': 'school-vl-fast',
+                'key': 'sk-gw-1',
+                'dual_enabled': True,
+                'rev_provider': '自定义 OpenAI兼容接口',
+                'rev_url': 'https://gw-review.school.invalid/v1',
+                'rev_model': 'school-vl-pro',
+                'rev_key': 'sk-gw-2',
+            },
+        })
+        _, loaded = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = loaded['hub']
+        # User enables Hub in Tab 2 and edits Stage 4 thinking mode -> both gateway URLs must remain separate!
+        hub['enabled'] = True
+        hub['stages']['judge']['thinking'] = 'auto'
+        s_put, saved = _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                                  body={'fields': loaded['fields'], 'hub': hub})
+        self.assertEqual(s_put, 200)
+        self.assertTrue(saved['configured'])
+        grader, reviewer, _ = _build_grade_connections(self.app.state.session, 'fast')
+        self.assertEqual(grader['url'], 'https://gw-primary.school.invalid/v1')
+        self.assertEqual(grader['model'], 'school-vl-fast')
+        self.assertEqual(reviewer['url'], 'https://gw-review.school.invalid/v1')
+        self.assertEqual(reviewer['model'], 'school-vl-pro')
+
+    def test_r2_openai_sse_stream_without_total_tokens_enforces_token_budget(self):
+        from unittest.mock import patch
+        from core.engine import call_model
+        from core.spending import SpendingStop, init_request_runtime
+
+        sse_lines = [
+            b'data: {"id":"chat-1","choices":[{"index":0,"delta":{"content":"{\\"ok\\":true}"},"finish_reason":null}]}\n',
+            b'\n',
+            b'data: {"id":"chat-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":10}}\n',
+            b'\n',
+            b'data: [DONE]\n',
+            b'\n',
+        ]
+
+        class _FakeStreamResp:
+            status = 200
+            headers = {'Content-Type': 'text/event-stream'}
+
+            def __iter__(self):
+                return iter(sse_lines)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        cfg = init_request_runtime({
+            'provider': 'Qwen（百炼官方）',
+            'protocol': 'openai',
+            'url': 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+            'model': 'qwen3.8-flash',
+            'key': 'sk-sse-test',
+            'stream': True,
+            'max_calls': 10,
+            'token_stop': 50,
+            '_meter': {'calls': 0, 'tokens': 0},
+        })
+        opener = type('_SseOp', (), {'open': lambda self, req, timeout=None: _FakeStreamResp()})()
+        with patch('urllib.request.build_opener', return_value=opener):
+            out, rec = call_model(cfg, 'stream test', [])
+            self.assertEqual(out, '{"ok":true}')
+            self.assertEqual(rec['usage']['total_tokens'], 90)
+            self.assertEqual(cfg['_meter']['tokens'], 90)
+            with self.assertRaises(SpendingStop):
+                call_model(cfg, 'second call must stop on token_stop=50', [])
+
+    def test_r2_keychain_post_commit_timeout_keeps_new_chunks_and_ollama_disable_toggle_persists(self):
+        import base64
+        import os
+        import secrets
+        import subprocess
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from core.local_preferences import LocalPreferences, _keychain_account
+
+        # Part A: Keychain master record written just before subprocess.TimeoutExpired -> new chunks MUST NOT be deleted!
+        store: dict[str, str] = {}
+        pref_dir = Path(self.tmp.name) / 'kc_timeout'
+        pref_dir.mkdir(parents=True, exist_ok=True)
+        pref_file = pref_dir / 'local_preferences.json'
+        master_acct = _keychain_account(pref_file)
+        timeout_on_master = {'armed': False}
+
+        def fake_security(cmd, *, input=None, capture_output=True, text=True, timeout=10):
+            if cmd == ['/usr/bin/security', '-i']:
+                for line in (input or '').splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parts = line.split()
+                    acct = parts[parts.index('-a') + 1]
+                    val = parts[parts.index('-w') + 1]
+                    store[acct] = val
+                    if timeout_on_master['armed'] and acct == master_acct:
+                        raise subprocess.TimeoutExpired(cmd, timeout)
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            action = cmd[1]
+            acct = cmd[cmd.index('-a') + 1]
+            if action == 'find-generic-password':
+                if acct not in store:
+                    return SimpleNamespace(returncode=44, stdout='', stderr='not found')
+                return SimpleNamespace(returncode=0, stdout=store[acct] + '\n', stderr='')
+            if action == 'delete-generic-password':
+                store.pop(acct, None)
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            raise AssertionError(f'Unexpected command: {cmd}')
+
+        with patch.multiple(_local_preferences_mod, os=SimpleNamespace(name='posix'), sys=SimpleNamespace(platform='darwin')), \
+             patch('core.local_preferences.subprocess.run', side_effect=fake_security):
+            prefs = LocalPreferences(pref_file)
+            cfg_v1 = {'fields': {'key': base64.b64encode(secrets.token_bytes(6200)).decode('ascii')}, 'v': 1}
+            prefs.save_models(cfg_v1)
+
+            cfg_v2 = {'fields': {'key': base64.b64encode(secrets.token_bytes(6500)).decode('ascii')}, 'v': 2}
+            timeout_on_master['armed'] = True
+            prefs.save_models(cfg_v2)
+            timeout_on_master['armed'] = False
+            # Restarting and loading must succeed with complete cfg_v2 (new chunks were preserved!)
+            self.assertEqual(LocalPreferences(pref_file).load_models(), cfg_v2)
+
+        # Part B: Disabling active Ollama in UI and saving MUST persist enabled=False & configured=False!
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = json.loads(json.dumps(initial['hub']))
+        hub['enabled'] = True
+        hub['active_vendor'] = 'ollama'
+        hub['preset'] = 'single_direct'
+        hub['vendors']['ollama']['enabled'] = True
+        _, enabled_res = _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                                    body={'fields': initial['fields'], 'hub': hub})
+        self.assertTrue(enabled_res['configured'])
+        self.assertTrue(enabled_res['hub']['vendors']['ollama']['enabled'])
+
+        disabled_hub = json.loads(json.dumps(enabled_res['hub']))
+        disabled_hub['vendors']['ollama']['enabled'] = False
+        _, disabled_res = _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                                     body={'fields': initial['fields'], 'hub': disabled_hub})
+        self.assertFalse(disabled_res['hub']['vendors']['ollama']['enabled'])
+        self.assertFalse(disabled_res['configured'])
+
+        # Part C: Stage-level vision='no' override on Stage 2 primary blocks vision requirement
+        stage_vis_hub = json.loads(json.dumps(enabled_res['hub']))
+        stage_vis_hub['preset'] = 'custom_stages'
+        stage_vis_hub['stages']['primary'] = {'vendor': 'ollama', 'model': 'qwen2.5vl:7b', 'thinking': 'off', 'vision': 'no'}
+        _, prev_vis = _http_json(self.base_url, '/api/settings/models/preview', method='POST', token=self.token,
+                                 body={'fields': initial['fields'], 'hub': stage_vis_hub})
+        self.assertFalse(prev_vis['configured'])
+        self.assertFalse(prev_vis['resolved_stages']['primary']['vision'])
+
+    def test_r3_p0_1_iso_date_suffix_same_model_blocks_duplicate_arbitration_and_reopen_pdf(self):
+        from unittest.mock import patch
+        import fitz
+        from core.model_registry import canonical_model_key
+        from server.workflow_ops import _build_grade_connections
+
+        self.assertEqual(canonical_model_key('gpt-4.1-mini'), 'gpt-4-1-mini')
+        self.assertEqual(canonical_model_key('gpt-4.1-mini-2025-04-14'), 'gpt-4-1-mini')
+        self.assertEqual(canonical_model_key('openai/gpt-4.1-mini-2025-04-14:free'), 'gpt-4-1-mini')
+        self.assertEqual(canonical_model_key('doubao-seed-2.0-pro'), canonical_model_key('doubao-seed-2-0-pro-260428'))
+
+        blank = Path(self.tmp.name) / 'r3_p01_blank.pdf'
+        with fitz.open() as doc:
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((72, 72), 'R3 P0-1 Date Suffix Test')
+            pg.insert_text((80, 188), '1. Explain water conservation: ______________________')
+            doc.save(blank)
+
+        student = Path(self.tmp.name) / 'r3_p01_student.pdf'
+        with fitz.open(blank) as doc:
+            doc[0].insert_text((245, 188), 'It saves water', fontsize=12)
+            doc.save(student)
+
+        _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                   body={'kind': 'blank', 'paths': [str(blank)], 'physical': True})
+        _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                   body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '简答',
+                         'prompt': 'Explain water conservation', 'answer': 'It saves water',
+                         'rubric': '答出节约用水得满分，浪费水不得分',
+                         'write_box': [0.38, 0.19, 0.85, 0.25], 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                   body={'side': 'fronts', 'paths': [str(student)]})
+        _, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                  body={'name': 'R3P01Batch'})
+        bid = committed['batch_id']
+
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = json.loads(json.dumps(initial['hub']))
+        hub['enabled'] = True
+        hub['preset'] = 'custom_stages'
+        hub['active_vendor'] = 'gemini'
+        hub['vendors']['gemini']['key'] = 'AIza-r3p01'
+        hub['vendors']['gemini']['model'] = 'gemini-3.5-flash'
+        hub['vendors']['openai']['key'] = 'sk-oai-r3p01'
+        hub['vendors']['openai']['model'] = 'gpt-4.1-mini'
+        hub['vendors']['custom']['url'] = 'https://relay.school.invalid/v1'
+        hub['vendors']['custom']['key'] = 'sk-relay-r3p01'
+        hub['vendors']['custom']['model'] = 'gpt-4.1-mini-2025-04-14'
+        hub['stages'] = {
+            'analyze': {'vendor': 'gemini', 'model': 'gemini-3.5-flash', 'thinking': 'low', 'vision': 'auto'},
+            'primary': {'vendor': 'gemini', 'model': 'gemini-3.5-flash', 'thinking': 'off', 'vision': 'auto'},
+            'review': {'vendor': 'openai', 'model': 'gpt-4.1-mini', 'thinking': 'off', 'vision': 'yes'},
+            'judge': {'vendor': 'custom', 'model': 'gpt-4.1-mini-2025-04-14', 'thinking': 'low', 'vision': 'yes'},
+        }
+        _, saved = _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                              body={'fields': initial['fields'], 'hub': hub})
+        self.assertTrue(saved['configured'])
+
+        sess = self.app.state.session
+        grader, _, _ = _build_grade_connections(sess, 'precise')
+        self.assertIsNone(grader.get('_tie_breaker'))
+
+        sub_page = sess.project['submissions'][0]['pages'][0]
+        fake_aligned = {1: (sub_page, {'alignment_checked': True})}
+        fake_ink = {'Q1': {'ink_state': 'ink', 'ink_bbox': [0.42, 0.20, 0.72, 0.24], 'ink_core_fraction': 1.0}}
+
+        def opposite_transport(cfg, prompt, pages):
+            is_openai_side = 'gpt-4.1-mini' in cfg.get('model', '')
+            if pages:
+                txt = 'It wastes water' if is_openai_side else 'It saves water'
+                out = json.dumps({'items': [{
+                    'id': 'Q1', 'transcription': txt, 'is_blank': False, 'uncertain': False,
+                    'answer_bbox': [0.42, 0.20, 0.72, 0.24], 'number_bbox': [0.12, 0.20, 0.16, 0.24],
+                    'teacher_marks': '', 'note': '',
+                }]})
+            else:
+                verdict = 'incorrect' if 'It wastes water' in prompt else 'correct'
+                out = json.dumps({'items': [{'id': 'Q1', 'verdict': verdict, 'reason': '模拟判分'}]})
+            return out, {'http_status': 200, 'finish_reason': 'stop', 'usage': {'total_tokens': 20}, 'seconds': 0.02}
+
+        with patch('core.scan_alignment.prepare_submission', return_value=fake_aligned), \
+             patch('core.ink.analyze_ink', return_value=fake_ink), \
+             patch('core.model_registry.call_gemini_network', side_effect=lambda cfg, p, imgs, sys: opposite_transport(cfg, p, imgs)), \
+             patch('core.engine._call_model_network', side_effect=opposite_transport):
+            s_g, task = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                                   body={'mode': 'precise', 'full': True})
+            self.assertEqual(s_g, 200)
+            snap = self._wait_task(task['id'])
+            self.assertEqual(snap['status'], 'done')
+            self.assertEqual(snap['result']['remaining'], 1)
+
+        proj_path = Path(self.tmp.name) / 'r3_p01_reopen.gradedesk.json'
+        _http_json(self.base_url, '/api/projects/save', method='POST', token=self.token, body={'path': str(proj_path)})
+        _http_json(self.base_url, '/api/projects/open', method='POST', token=self.token, body={'path': str(proj_path)})
+
+        run = sess.project['runs'][0]
+        self.assertEqual(run['results'][0]['verdict'], 'needs_review')
+        self.assertFalse(run['results'][0].get('reviewed'))
+        out_dir = Path(self.tmp.name) / 'r3_p01_out'
+        s_pdf, _ = _http_json(self.base_url, '/api/print/face-pdf', method='POST', token=self.token,
+                              body={'batch_id': bid, 'side': 1, 'action': 'export', 'folder': str(out_dir)})
+        self.assertEqual(s_pdf, 400)
+
+    def test_r3_p0_2_historical_uncertain_dual_review_with_duplicate_arbiter_blocks_pdf_on_reopen(self):
+        import fitz
+
+        blank = Path(self.tmp.name) / 'r3_p02_blank.pdf'
+        with fitz.open() as doc:
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((72, 72), 'Historical Uncertain Run')
+            pg.insert_text((80, 188), '(     ) 1. A. cat   B. dog')
+            doc.save(blank)
+
+        student = Path(self.tmp.name) / 'r3_p02_student.pdf'
+        with fitz.open(blank) as doc:
+            doc[0].insert_text((95, 188), 'A', fontsize=13)
+            doc.save(student)
+
+        _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                   body={'kind': 'blank', 'paths': [str(blank)], 'physical': True})
+        _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                   body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '选择',
+                         'prompt': '( ) 1. A. cat B. dog', 'answer': 'A', 'rubric': '选 A 得满分',
+                         'write_box': [0.145, 0.205, 0.195, 0.235], 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                   body={'side': 'fronts', 'paths': [str(student)]})
+        _, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                  body={'name': 'R3P02HistBatch'})
+        bid = committed['batch_id']
+
+        proj_path = Path(self.tmp.name) / 'r3_p02_historical.gradedesk.json'
+        _http_json(self.base_url, '/api/projects/save', method='POST', token=self.token, body={'path': str(proj_path)})
+
+        # Inject a historical precise run where dual_review state was 'uncertain' and 3rd-pass precision_review
+        # marked 'resolved' + verdict='correct' using the SAME underlying model as Pass 1 via gateway/date alias.
+        disk_raw = json.loads(proj_path.read_text(encoding='utf-8'))
+        rev = disk_raw['revision']
+        disk_raw['runs'] = [{
+            'submission': 0,
+            'revision': rev,
+            'grading_mode': 'precise',
+            'model': 'gpt-4.1-mini',
+            'provider': 'OpenAI 官方',
+            'grading_connection': {'model': 'gpt-4.1-mini', 'provider': 'OpenAI 官方'},
+            'auto_review_model': 'gemini-3.5-flash',
+            'auto_review_summary': {'attempted': 2, 'resolved': 1, 'remaining': 0},
+            'results': [{
+                'id': 'Q1',
+                'page': 1,
+                'label': '1',
+                'transcription': 'A',
+                'is_blank': False,
+                'uncertain': False,
+                'verdict': 'correct',
+                'reviewed': True,
+                'auto_approved': True,
+                'reason': '旧版重复三审通过',
+                'mark_box': [0.15, 0.20, 0.20, 0.24],
+            }],
+            'dual_review': {
+                'scope': 'all',
+                'reviewer': {'model': 'gemini-3.5-flash', 'provider': 'Google Gemini'},
+                'items': {
+                    'Q1': {
+                        'state': 'uncertain',
+                        'first': {'transcription': 'A', 'verdict': 'correct', 'uncertain': False},
+                        'second': {'transcription': 'A', 'verdict': 'needs_review', 'uncertain': True},
+                    },
+                },
+            },
+            'precision_review': {
+                'model': {'model': 'openai/gpt-4.1-mini-2025-04-14', 'provider': 'OpenRouter'},
+                'items': {
+                    'Q1': {
+                        'state': 'resolved',
+                        'third': {'transcription': 'A', 'verdict': 'correct', 'uncertain': False},
+                    },
+                },
+            },
+        }]
+        proj_path.write_text(json.dumps(disk_raw, ensure_ascii=False), encoding='utf-8')
+
+        s_open, _ = _http_json(self.base_url, '/api/projects/open', method='POST', token=self.token,
+                               body={'path': str(proj_path), 'discard_unsaved': True})
+        self.assertEqual(s_open, 200)
+        reopened_run = self.app.state.session.project['runs'][0]
+        self.assertEqual(reopened_run['results'][0]['verdict'], 'needs_review')
+        self.assertFalse(reopened_run['results'][0].get('reviewed'))
+        self.assertTrue(reopened_run['results'][0].get('incomplete_review_hold'))
+        self.assertEqual(reopened_run['auto_review_summary']['remaining'], 1)
+
+        out_dir = Path(self.tmp.name) / 'r3_p02_out'
+        s_pdf, _ = _http_json(self.base_url, '/api/print/face-pdf', method='POST', token=self.token,
+                              body={'batch_id': bid, 'side': 1, 'action': 'export', 'folder': str(out_dir)})
+        self.assertEqual(s_pdf, 400)
+
+    def test_r3_p1_3_disabled_local_service_with_optional_key_never_ready_or_auto_selected(self):
+        from core.model_registry import build_hub_grade_connections, normalize_hub_config
+
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = json.loads(json.dumps(initial['hub']))
+        hub['enabled'] = True
+        hub['active_vendor'] = 'dashscope'
+        hub['preset'] = 'cross_family'
+        hub['secondary_vendor'] = ''
+        hub['vendors']['dashscope']['key'] = 'sk-ds-only'
+        # Both local services have optional keys filled in, yet enabled=False!
+        hub['vendors']['ollama']['key'] = 'ollama-local-token'
+        hub['vendors']['ollama']['enabled'] = False
+        hub['vendors']['lmstudio']['key'] = 'lms-local-token'
+        hub['vendors']['lmstudio']['enabled'] = False
+
+        s_prev, preview = _http_json(self.base_url, '/api/settings/models/preview', method='POST', token=self.token,
+                                     body={'fields': initial['fields'], 'hub': hub})
+        self.assertEqual(s_prev, 200)
+        self.assertEqual(preview['ready_vendors'], ['dashscope'])
+        self.assertEqual(preview['effective_secondary'], '')
+        self.assertFalse(preview['configured'])
+
+        norm = normalize_hub_config(hub, initial['fields'])
+        with self.assertRaisesRegex(ValueError, '跨厂商异构双盲模式需要配置并启用第 2 家'):
+            build_hub_grade_connections(norm, {'timeout_seconds': 60, 'parallel_limit': 0}, 'fast')
+
+        # Even if active_vendor directly points to disabled Ollama with an optional key, it must refuse to call it
+        hub_direct = json.loads(json.dumps(hub))
+        hub_direct['active_vendor'] = 'ollama'
+        hub_direct['preset'] = 'single_direct'
+        _, prev_direct = _http_json(self.base_url, '/api/settings/models/preview', method='POST', token=self.token,
+                                    body={'fields': initial['fields'], 'hub': hub_direct})
+        self.assertFalse(prev_direct['configured'])
+        with self.assertRaisesRegex(ValueError, '停用'):
+            build_hub_grade_connections(
+                normalize_hub_config(hub_direct, initial['fields']),
+                {'timeout_seconds': 60, 'parallel_limit': 0},
+                'fast',
+            )
+
+    def test_r3_p1_4_streaming_error_chunk_with_usage_deducts_tokens_and_enforces_budget(self):
+        from unittest.mock import patch
+        from core.engine import call_model
+        from core.spending import SpendingStop, init_request_runtime
+
+        sse_error_with_usage = [
+            b'data: {"id":"chat-err-1","error":{"message":"upstream content filter"},"usage":{"prompt_tokens":80,"completion_tokens":10}}\n',
+            b'\n',
+            b'data: [DONE]\n',
+            b'\n',
+        ]
+
+        class _ErrStreamResp:
+            status = 200
+            headers = {'Content-Type': 'text/event-stream'}
+
+            def __iter__(self):
+                return iter(sse_error_with_usage)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        cfg = init_request_runtime({
+            'provider': 'Qwen（百炼官方）',
+            'protocol': 'openai',
+            'url': 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+            'model': 'qwen3.8-flash',
+            'key': 'sk-sse-err-budget',
+            'stream': True,
+            'max_calls': 10,
+            'token_stop': 50,
+            '_meter': {'calls': 0, 'tokens': 0},
+        })
+        opener = type('_ErrSseOp', (), {'open': lambda self, req, timeout=None: _ErrStreamResp()})()
+        with patch('urllib.request.build_opener', return_value=opener):
+            _, rec = call_model(cfg, 'stream error with usage', [])
+            self.assertTrue(rec.get('error'))
+            self.assertEqual(rec['usage']['total_tokens'], 90)
+            self.assertEqual(cfg['_meter']['tokens'], 90)
+            with self.assertRaises(SpendingStop):
+                call_model(cfg, 'must stop immediately after error usage exceeded 50 tokens', [])
+
+    def test_r3_p1_5_keychain_consecutive_write_and_readback_timeouts_preserve_all_new_chunks(self):
+        import base64
+        import os
+        import secrets
+        import subprocess
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from core.local_preferences import LocalPreferences, _keychain_account
+
+        store: dict[str, str] = {}
+        deleted_accounts: list[str] = []
+        pref_dir = Path(self.tmp.name) / 'kc_double_timeout'
+        pref_dir.mkdir(parents=True, exist_ok=True)
+        pref_file = pref_dir / 'local_preferences.json'
+        master_acct = _keychain_account(pref_file)
+        double_timeout = {'armed': False}
+
+        def fake_security(cmd, *, input=None, capture_output=True, text=True, timeout=10):
+            if cmd == ['/usr/bin/security', '-i']:
+                for line in (input or '').splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parts = line.split()
+                    acct = parts[parts.index('-a') + 1]
+                    val = parts[parts.index('-w') + 1]
+                    store[acct] = val
+                    if double_timeout['armed'] and acct == master_acct:
+                        raise subprocess.TimeoutExpired(cmd, timeout)
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            action = cmd[1]
+            acct = cmd[cmd.index('-a') + 1]
+            if action == 'find-generic-password':
+                if double_timeout['armed'] and acct == master_acct:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                if acct not in store:
+                    return SimpleNamespace(returncode=44, stdout='', stderr='could not be found')
+                return SimpleNamespace(returncode=0, stdout=store[acct] + '\n', stderr='')
+            if action == 'delete-generic-password':
+                deleted_accounts.append(acct)
+                store.pop(acct, None)
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            raise AssertionError(f'Unexpected command: {cmd}')
+
+        with patch.multiple(_local_preferences_mod, os=SimpleNamespace(name='posix'), sys=SimpleNamespace(platform='darwin')), \
+             patch('core.local_preferences.subprocess.run', side_effect=fake_security):
+            prefs = LocalPreferences(pref_file)
+            cfg_v1 = {'fields': {'key': base64.b64encode(secrets.token_bytes(6100)).decode('ascii')}, 'v': 1}
+            prefs.save_models(cfg_v1)
+            deleted_accounts.clear()
+
+            cfg_v2 = {'fields': {'key': base64.b64encode(secrets.token_bytes(6400)).decode('ascii')}, 'v': 2}
+            double_timeout['armed'] = True
+            with self.assertRaisesRegex(OSError, '超时'):
+                prefs.save_models(cfg_v2)
+            # Zero chunks may be deleted when both master write and readback time out!
+            self.assertEqual(deleted_accounts, [])
+
+            # Once Keychain stops timing out on restart, all 3 new chunks are present and cfg_v2 loads intact!
+            double_timeout['armed'] = False
+            self.assertEqual(LocalPreferences(pref_file).load_models(), cfg_v2)
+
+            # A subsequent clean save sweeps the stale v1 chunks so no orphan chunks remain
+            cfg_v3 = {'fields': {'key': 'short-v3'}, 'v': 3}
+            prefs.save_models(cfg_v3)
+            self.assertEqual(list(store.keys()), [master_acct])
+            self.assertEqual(LocalPreferences(pref_file).load_models(), cfg_v3)
+
+    def test_r3_p1_6_keychain_read_timeout_on_startup_does_not_crash_create_app(self):
+        import os
+        import subprocess
+        from unittest.mock import patch
+        from core.project_store import write_json_atomic
+        from server.app import create_app
+
+        ws_dir = Path(self.tmp.name) / 'startup_kc_timeout_ws'
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(ws_dir / 'local_preferences.json', {'models_keychain': 'deadbeef' * 4})
+
+        def timeout_security(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, kwargs.get('timeout', 10))
+
+        with patch.multiple(_local_preferences_mod, os=SimpleNamespace(name='posix'), sys=SimpleNamespace(platform='darwin')), \
+             patch('core.local_preferences.subprocess.run', side_effect=timeout_security):
+            booted_app = create_app(data_dir=ws_dir)
+            sess = booted_app.state.session
+            self.assertTrue(sess._model_error)
+            state = sess.state_summary()
+            self.assertFalse(state['model_configured'])
+            models_payload = sess.get_model_settings()
+            self.assertTrue(models_payload.get('error'))
+
+    def test_r3_p2_7_interrupted_regrade_reports_live_remaining_review_count(self):
+        from unittest.mock import patch
+        import fitz
+
+        blank = Path(self.tmp.name) / 'r3_p27_blank.pdf'
+        with fitz.open() as doc:
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((72, 72), 'R3 P2-7 Regrade Failure Count')
+            pg.insert_text((80, 188), '(     ) 1. A. red   B. blue')
+            doc.save(blank)
+
+        student = Path(self.tmp.name) / 'r3_p27_student.pdf'
+        with fitz.open(blank) as doc:
+            doc[0].insert_text((95, 188), 'A', fontsize=13)
+            doc.save(student)
+
+        _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                   body={'kind': 'blank', 'paths': [str(blank)], 'physical': True})
+        _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                   body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '选择',
+                         'prompt': '( ) 1. A. red B. blue', 'answer': 'A', 'rubric': '选 A 得满分',
+                         'write_box': [0.145, 0.205, 0.195, 0.235], 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                   body={'side': 'fronts', 'paths': [str(student)]})
+        _, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                  body={'name': 'R3P27Batch'})
+        bid = committed['batch_id']
+
+        _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                   body={'fields': {'mode_flash_key': 'sk-r3p27'}})
+
+        sess = self.app.state.session
+        sess.project['layout_engine_version'] = 86
+        sess.project['runs'] = [{
+            'submission': 0,
+            'revision': sess.project['revision'],
+            'grading_mode': 'fast',
+            'model': 'qwen3.8-flash',
+            'provider': 'Qwen（百炼官方）',
+            'auto_review_summary': {'attempted': 1, 'resolved': 0, 'remaining': 1},
+            'results': [{
+                'id': 'Q1',
+                'page': 1,
+                'label': '1',
+                'transcription': 'A或B',
+                'is_blank': False,
+                'uncertain': True,
+                'verdict': 'needs_review',
+                'reviewed': False,
+                'reason': '字迹存在涂改待复核',
+                'mark_box': [0.15, 0.20, 0.20, 0.24],
+            }],
+        }]
+
+        with patch('server.workflow_ops.grade_with_review', side_effect=RuntimeError('模拟重批中途断网')):
+            s_g, task = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                                   body={'mode': 'fast'})
+            self.assertEqual(s_g, 200)
+            snap = self._wait_task(task['id'])
+            self.assertEqual(snap['status'], 'done')
+            self.assertEqual(snap['result']['completed'], 0)
+            self.assertEqual(snap['result']['failed'], 1)
+            self.assertEqual(snap['result']['remaining'], 1)
+
+        out_dir = Path(self.tmp.name) / 'r3_p27_out'
+        s_pdf, _ = _http_json(self.base_url, '/api/print/face-pdf', method='POST', token=self.token,
+                              body={'batch_id': bid, 'side': 1, 'action': 'export', 'folder': str(out_dir)})
+        self.assertEqual(s_pdf, 400)
+
+    def test_r4_p1_1_partial_regrade_with_switched_reviewer_preserves_other_question_arbitration(self):
+        from unittest.mock import patch
+        import fitz
+
+        blank = Path(self.tmp.name) / 'r4_p11_blank.pdf'
+        with fitz.open() as doc:
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((72, 72), 'R4 P1-1 Cross-Model Partial Regrade')
+            pg.insert_text((80, 188), '1. Water conservation: ______________________')
+            pg.insert_text((80, 268), '(     ) 2. A. sun   B. moon')
+            doc.save(blank)
+
+        student = Path(self.tmp.name) / 'r4_p11_student.pdf'
+        with fitz.open(blank) as doc:
+            doc[0].insert_text((240, 188), 'It saves water', fontsize=12)
+            doc[0].insert_text((95, 268), 'A', fontsize=12)
+            doc.save(student)
+
+        _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                   body={'kind': 'blank', 'paths': [str(blank)], 'physical': True})
+        _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                   body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '简答',
+                         'prompt': 'Water conservation', 'answer': 'It saves water',
+                         'rubric': '答出节约用水得满分，浪费水不得分',
+                         'write_box': [0.38, 0.19, 0.85, 0.25], 'confirm': True})
+        _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                   body={'id': 'Q2', 'page': 1, 'label': '2', 'type': '选择',
+                         'prompt': '( ) 2. A. sun B. moon', 'answer': 'A', 'rubric': '选 A 得满分',
+                         'write_box': [0.145, 0.30, 0.195, 0.335], 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                   body={'side': 'fronts', 'paths': [str(student)]})
+        _, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                  body={'name': 'R4P11Batch'})
+        bid = committed['batch_id']
+
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = json.loads(json.dumps(initial['hub']))
+        hub['enabled'] = True
+        hub['preset'] = 'custom_stages'
+        hub['active_vendor'] = 'gemini'
+        hub['vendors']['gemini']['key'] = 'AIza-r4p11'
+        hub['vendors']['gemini']['model'] = 'gemini-3.5-flash'
+        hub['vendors']['openai']['key'] = 'sk-oai-r4p11'
+        hub['vendors']['openai']['model'] = 'gpt-6-luna'
+        hub['vendors']['anthropic']['key'] = 'sk-ant-r4p11'
+        hub['vendors']['anthropic']['model'] = 'claude-sonnet-5-5'
+        hub['stages'] = {
+            'analyze': {'vendor': 'gemini', 'model': 'gemini-3.5-flash', 'thinking': 'low', 'vision': 'auto'},
+            'primary': {'vendor': 'gemini', 'model': 'gemini-3.5-flash', 'thinking': 'off', 'vision': 'auto'},
+            'review': {'vendor': 'openai', 'model': 'gpt-6-luna', 'thinking': 'off', 'vision': 'auto'},
+            'judge': {'vendor': 'anthropic', 'model': 'claude-sonnet-5-5', 'thinking': 'low', 'vision': 'auto'},
+        }
+        _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                   body={'fields': initial['fields'], 'hub': hub})
+
+        sess = self.app.state.session
+        sub_page = sess.project['submissions'][0]['pages'][0]
+        fake_aligned = {1: (sub_page, {'alignment_checked': True})}
+        fake_ink = {
+            'Q1': {'ink_state': 'ink', 'ink_bbox': [0.42, 0.20, 0.72, 0.24], 'ink_core_fraction': 1.0},
+            'Q2': {'ink_state': 'ink', 'ink_bbox': [0.155, 0.308, 0.175, 0.328], 'ink_core_fraction': 1.0},
+        }
+        requested_qids: list[list[str]] = []
+
+        def _extract_qids_from_prompt(prompt: str) -> list[str]:
+            out = []
+            for qid in ('Q1', 'Q2'):
+                if f'"{qid}"' in prompt:
+                    out.append(qid)
+            return out
+
+        def fake_transport(cfg, prompt, pages):
+            model_name = cfg.get('model', '')
+            qids = _extract_qids_from_prompt(prompt)
+            if pages:
+                requested_qids.append(qids)
+                items = []
+                for qid in qids:
+                    if qid == 'Q1':
+                        # Gemini & Claude read 'It saves water' (correct); OpenAI reads 'It wastes water' (conflict -> Claude breaks tie!)
+                        txt = 'It wastes water' if 'gpt-' in model_name else 'It saves water'
+                        items.append({
+                            'id': 'Q1', 'transcription': txt, 'is_blank': False, 'uncertain': False,
+                            'answer_bbox': [0.42, 0.20, 0.72, 0.24], 'number_bbox': [0.12, 0.20, 0.16, 0.24],
+                            'teacher_marks': '', 'note': '',
+                        })
+                    elif qid == 'Q2':
+                        items.append({
+                            'id': 'Q2', 'transcription': 'A', 'is_blank': False, 'uncertain': False,
+                            'answer_bbox': [0.155, 0.308, 0.175, 0.328], 'number_bbox': [0.20, 0.305, 0.22, 0.328],
+                            'teacher_marks': '', 'note': '',
+                        })
+                out = json.dumps({'items': items})
+            else:
+                verdict = 'incorrect' if 'It wastes water' in prompt else 'correct'
+                out = json.dumps({'items': [{'id': 'Q1', 'verdict': verdict, 'reason': '语义评分'}]})
+            return out, {'http_status': 200, 'finish_reason': 'stop', 'usage': {'total_tokens': 25}, 'seconds': 0.02}
+
+        with patch('core.scan_alignment.prepare_submission', return_value=fake_aligned), \
+             patch('core.ink.analyze_ink', return_value=fake_ink), \
+             patch('core.local_choice.local_choice', return_value=None), \
+             patch('core.model_registry.call_gemini_network', side_effect=lambda cfg, p, imgs, sys: fake_transport(cfg, p, imgs)), \
+             patch('core.model_registry.call_anthropic_network', side_effect=lambda cfg, p, imgs, sys: fake_transport(cfg, p, imgs)), \
+             patch('core.engine._call_model_network', side_effect=fake_transport):
+            _, t1 = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                               body={'mode': 'precise', 'full': True})
+            snap1 = self._wait_task(t1['id'])
+            self.assertEqual(snap1['status'], 'done')
+            self.assertEqual(snap1['result']['remaining'], 0)
+
+        run1 = sess.project['runs'][0]
+        by_id1 = {r['id']: r for r in run1['results']}
+        self.assertEqual(by_id1['Q1']['verdict'], 'correct')
+        self.assertEqual(by_id1['Q2']['verdict'], 'correct')
+        self.assertEqual(run1['precision_review']['items']['Q1']['state'], 'resolved')
+        out_dir = Path(self.tmp.name) / 'r4_p11_out'
+        self.assertEqual(
+            _http_json(self.base_url, '/api/print/face-pdf', method='POST', token=self.token,
+                       body={'batch_id': bid, 'side': 1, 'action': 'export', 'folder': str(out_dir)})[0],
+            200,
+        )
+
+        # Now adjust ONLY Q2's write_box and switch Stage 3 review to Claude!
+        _http_json(self.base_url, '/api/questions/Q2', method='PUT', token=self.token,
+                   body={'write_box': [0.140, 0.298, 0.200, 0.338], 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        hub['stages']['review'] = {'vendor': 'anthropic', 'model': 'claude-sonnet-5-5', 'thinking': 'off', 'vision': 'auto'}
+        _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                   body={'fields': initial['fields'], 'hub': hub})
+
+        requested_qids.clear()
+        with patch('core.scan_alignment.prepare_submission', return_value=fake_aligned), \
+             patch('core.ink.analyze_ink', return_value=fake_ink), \
+             patch('core.local_choice.local_choice', return_value=None), \
+             patch('core.model_registry.call_gemini_network', side_effect=lambda cfg, p, imgs, sys: fake_transport(cfg, p, imgs)), \
+             patch('core.model_registry.call_anthropic_network', side_effect=lambda cfg, p, imgs, sys: fake_transport(cfg, p, imgs)), \
+             patch('core.engine._call_model_network', side_effect=fake_transport):
+            _, t2 = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                               body={'mode': 'precise'})
+            snap2 = self._wait_task(t2['id'])
+            self.assertEqual(snap2['status'], 'done')
+            self.assertEqual(snap2['result']['remaining'], 0)
+
+        # Confirm ONLY Q2 was sent during partial regrade
+        self.assertTrue(requested_qids)
+        for q_batch in requested_qids:
+            self.assertEqual(q_batch, ['Q2'])
+
+        # Q1's valid Claude 3rd-pass arbitration (against Gemini + GPT) MUST remain valid!
+        proj_path = Path(self.tmp.name) / 'r4_p11_reopen.gradedesk.json'
+        _http_json(self.base_url, '/api/projects/save', method='POST', token=self.token, body={'path': str(proj_path)})
+        _http_json(self.base_url, '/api/projects/open', method='POST', token=self.token, body={'path': str(proj_path)})
+
+        run2 = sess.project['runs'][0]
+        by_id2 = {r['id']: r for r in run2['results']}
+        self.assertEqual(by_id2['Q1']['verdict'], 'correct')
+        self.assertTrue(by_id2['Q1']['reviewed'])
+        self.assertEqual(by_id2['Q2']['verdict'], 'correct')
+        self.assertTrue(by_id2['Q2']['reviewed'])
+        self.assertEqual(run2['auto_review_summary']['remaining'], 0)
+        s_pdf2, _ = _http_json(self.base_url, '/api/print/face-pdf', method='POST', token=self.token,
+                               body={'batch_id': bid, 'side': 1, 'action': 'export', 'folder': str(out_dir)})
+        self.assertEqual(s_pdf2, 200)
+
+    def test_r4_p1_2_batch_budget_exhaustion_reports_unprocessed_count_and_stop_reason(self):
+        from unittest.mock import patch
+        import fitz
+
+        blank = Path(self.tmp.name) / 'r4_p12_blank.pdf'
+        with fitz.open() as doc:
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((72, 72), 'R4 P1-2 Batch Budget Stop')
+            pg.insert_text((80, 188), '(     ) 1. A. yes   B. no')
+            doc.save(blank)
+
+        student_paths = []
+        for idx in range(10):
+            sp = Path(self.tmp.name) / f'r4_p12_student_{idx}.pdf'
+            with fitz.open(blank) as doc:
+                doc[0].insert_text((95, 188), 'A', fontsize=12)
+                doc.save(sp)
+            student_paths.append(str(sp))
+
+        _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                   body={'kind': 'blank', 'paths': [str(blank)], 'physical': True})
+        _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                   body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '选择',
+                         'prompt': '( ) 1. A. yes B. no', 'answer': 'A', 'rubric': '选 A 得满分',
+                         'write_box': [0.145, 0.205, 0.195, 0.235], 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                   body={'side': 'fronts', 'paths': student_paths})
+        _, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                  body={'name': 'R4P12Batch10'})
+        bid = committed['batch_id']
+
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = json.loads(json.dumps(initial['hub']))
+        hub['enabled'] = True
+        hub['preset'] = 'cross_family'
+        hub['active_vendor'] = 'gemini'
+        hub['secondary_vendor'] = 'openai'
+        hub['vendors']['gemini']['key'] = 'AIza-r4p12'
+        hub['vendors']['gemini']['model'] = 'gemini-3.5-flash'
+        hub['vendors']['openai']['key'] = 'sk-oai-r4p12'
+        hub['vendors']['openai']['model'] = 'gpt-6-luna'
+        _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token, body={
+            'fields': {**initial['fields'], 'parallel_limit': '1', 'call_limit': '1'},
+            'hub': hub,
+        })
+
+        sess = self.app.state.session
+        sub_page = sess.project['submissions'][0]['pages'][0]
+        fake_aligned = {1: (sub_page, {'alignment_checked': True})}
+        fake_ink = {'Q1': {'ink_state': 'ink', 'ink_bbox': [0.155, 0.212, 0.175, 0.228], 'ink_core_fraction': 1.0}}
+
+        def one_call_transport(cfg, prompt, pages):
+            out = json.dumps({'items': [{
+                'id': 'Q1', 'transcription': 'A', 'is_blank': False, 'uncertain': False,
+                'answer_bbox': [0.155, 0.212, 0.175, 0.228], 'number_bbox': [0.20, 0.21, 0.22, 0.23],
+                'teacher_marks': '', 'note': '',
+            }]})
+            return out, {'http_status': 200, 'finish_reason': 'stop', 'usage': {'total_tokens': 15}, 'seconds': 0.01}
+
+        with patch('core.scan_alignment.prepare_submission', return_value=fake_aligned), \
+             patch('core.ink.analyze_ink', return_value=fake_ink), \
+             patch('core.local_choice.local_choice', return_value=None), \
+             patch('core.model_registry.call_gemini_network', side_effect=lambda cfg, p, imgs, sys: one_call_transport(cfg, p, imgs)), \
+             patch('core.engine._call_model_network', side_effect=one_call_transport):
+            s_g, task = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                                   body={'mode': 'precise'})
+            self.assertEqual(s_g, 200)
+            snap = self._wait_task(task['id'])
+
+        self.assertEqual(snap['status'], 'done')
+        self.assertEqual(snap['result']['total'], 10)
+        self.assertEqual(snap['result']['completed'], 1)
+        self.assertEqual(snap['result']['failed'], 0)
+        self.assertEqual(snap['result']['unprocessed'], 9)
+        self.assertEqual(snap['result']['stop_reason'], 'budget_reached')
+        self.assertLess(snap['progress'], 1.0)
+        self.assertNotEqual(snap['message'], '已完成')
+        self.assertIn('剩余 9 份未批改', snap['message'])
+        self.assertEqual(len(sess.project['runs']), 1)
+
+    def test_r4_p1_3_split_chunks_zero_tail_empty_outer_and_http_429_multiline_sse_enforce_token_budget(self):
+        import io
+        import urllib.error
+        from email.message import Message
+        from unittest.mock import patch
+        from core.engine import call_model
+        from core.spending import SpendingStop, init_request_runtime
+
+        def _make_cfg(stream=True):
+            return init_request_runtime({
+                'provider': 'Qwen（百炼官方）',
+                'protocol': 'openai',
+                'url': 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+                'model': 'qwen3.8-flash',
+                'key': 'sk-r4-p13',
+                'stream': stream,
+                'max_calls': 10,
+                'token_stop': 50,
+                '_meter': {'calls': 0, 'tokens': 0},
+            })
+
+        class _LinesResp:
+            status = 200
+            headers = {'Content-Type': 'text/event-stream'}
+
+            def __init__(self, lines):
+                self._buf = io.BytesIO(b''.join(lines))
+
+            def __iter__(self):
+                return iter(self._buf)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # Case 1: Input (80) and output (10) usage split across two separate SSE chunks
+        split_lines = [
+            b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"{\\"ok\\":true}"},"finish_reason":null}],"usage":{"prompt_tokens":80}}\n\n',
+            b'data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":10}}\n\n',
+            b'data: [DONE]\n\n',
+        ]
+        cfg1 = _make_cfg(stream=True)
+        op1 = type('_Op1', (), {'open': lambda self, req, timeout=None: _LinesResp(split_lines)})()
+        with patch('urllib.request.build_opener', return_value=op1):
+            _, rec1 = call_model(cfg1, 'split usage', [])
+            self.assertEqual(rec1['usage']['total_tokens'], 90)
+            self.assertEqual(cfg1['_meter']['tokens'], 90)
+            with self.assertRaises(SpendingStop):
+                call_model(cfg1, 'must stop after split 90 tokens', [])
+
+        # Case 2: Full usage (90) followed by trailing zero-usage chunk
+        zero_tail_lines = [
+            b'data: {"id":"c2","choices":[{"index":0,"delta":{"content":"{\\"ok\\":true}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":10,"total_tokens":90}}\n\n',
+            b'data: {"id":"c2","choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}\n\n',
+            b'data: [DONE]\n\n',
+        ]
+        cfg2 = _make_cfg(stream=True)
+        op2 = type('_Op2', (), {'open': lambda self, req, timeout=None: _LinesResp(zero_tail_lines)})()
+        with patch('urllib.request.build_opener', return_value=op2):
+            _, rec2 = call_model(cfg2, 'zero tail', [])
+            self.assertEqual(rec2['usage']['total_tokens'], 90)
+            self.assertEqual(cfg2['_meter']['tokens'], 90)
+            with self.assertRaises(SpendingStop):
+                call_model(cfg2, 'must stop after zero-tail 90 tokens', [])
+
+        # Case 3: Outer usage={} while error object carries complete usage (both SSE & JSON)
+        empty_outer_lines = [
+            b'data: {"id":"c3","usage":{},"error":{"message":"upstream abort","usage":{"prompt_tokens":80,"completion_tokens":10}}}\n\n',
+            b'data: [DONE]\n\n',
+        ]
+        cfg3 = _make_cfg(stream=True)
+        op3 = type('_Op3', (), {'open': lambda self, req, timeout=None: _LinesResp(empty_outer_lines)})()
+        with patch('urllib.request.build_opener', return_value=op3):
+            _, rec3 = call_model(cfg3, 'empty outer usage', [])
+            self.assertEqual(rec3['usage']['total_tokens'], 90)
+            self.assertEqual(cfg3['_meter']['tokens'], 90)
+            with self.assertRaises(SpendingStop):
+                call_model(cfg3, 'must stop after error.usage 90 tokens', [])
+
+        # Case 4: HTTP 429 returning multi-line SSE usage event
+        multiline_sse_429 = (
+            b'event: error\n'
+            b'data: {\n'
+            b'data:   "error": {"message": "rate limit after generation"},\n'
+            b'data:   "usage": {"prompt_tokens": 80,\n'
+            b'data:             "completion_tokens": 10}\n'
+            b'data: }\n\n'
+            b'data: [DONE]\n\n'
+        )
+        hdrs = Message()
+        hdrs['Content-Type'] = 'text/event-stream'
+
+        def raise_429(self, req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 429, 'Too Many Requests', hdrs, io.BytesIO(multiline_sse_429))
+
+        cfg4 = _make_cfg(stream=True)
+        op4 = type('_Op4', (), {'open': raise_429})()
+        with patch('urllib.request.build_opener', return_value=op4):
+            _, rec4 = call_model(cfg4, 'http 429 multiline sse', [])
+            self.assertEqual(rec4['http_status'], 429)
+            self.assertEqual(rec4['usage']['total_tokens'], 90)
+            self.assertEqual(cfg4['_meter']['tokens'], 90)
+            with self.assertRaises(SpendingStop):
+                call_model(cfg4, 'must stop after HTTP 429 multiline SSE 90 tokens', [])
+
+        # Bonus check: Cumulative usage chunks (80+5=85 then 80+10=90) must record 90, NOT double-count 175!
+        cum_lines = [
+            b'data: {"id":"c5","choices":[{"index":0,"delta":{"content":"{\\"ok\\":"},"finish_reason":null}],"usage":{"prompt_tokens":80,"completion_tokens":5,"total_tokens":85}}\n\n',
+            b'data: {"id":"c5","choices":[{"index":0,"delta":{"content":"true}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":10,"total_tokens":90}}\n\n',
+            b'data: [DONE]\n\n',
+        ]
+        cfg5 = _make_cfg(stream=True)
+        op5 = type('_Op5', (), {'open': lambda self, req, timeout=None: _LinesResp(cum_lines)})()
+        with patch('urllib.request.build_opener', return_value=op5):
+            _, rec5 = call_model(cfg5, 'cumulative chunks', [])
+            self.assertEqual(rec5['usage']['total_tokens'], 90)
+            self.assertEqual(cfg5['_meter']['tokens'], 90)
+
+    def test_r4_p1_4_keychain_early_chunk_timeout_and_first_short_save_timeout_leave_zero_orphans(self):
+        import base64
+        import os
+        import secrets
+        import subprocess
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from core.local_preferences import LocalPreferences, _keychain_account
+
+        # Part A: Chunk #2 (idx=1) writes to simulated Keychain and immediately times out before returning!
+        store: dict[str, str] = {}
+        pref_dir = Path(self.tmp.name) / 'kc_early_chunk_timeout'
+        pref_dir.mkdir(parents=True, exist_ok=True)
+        pref_file = pref_dir / 'local_preferences.json'
+        master_acct = _keychain_account(pref_file)
+        trap = {'chunk_idx_1_timeout': False, 'delete_also_timeout_once': False}
+
+        def fake_security_a(cmd, *, input=None, capture_output=True, text=True, timeout=10):
+            if cmd == ['/usr/bin/security', '-i']:
+                for line in (input or '').splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parts = line.split()
+                    acct = parts[parts.index('-a') + 1]
+                    val = parts[parts.index('-w') + 1]
+                    store[acct] = val
+                    if trap['chunk_idx_1_timeout'] and acct.endswith(':1'):
+                        trap['chunk_idx_1_timeout'] = False
+                        raise subprocess.TimeoutExpired(cmd, timeout)
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            action = cmd[1]
+            acct = cmd[cmd.index('-a') + 1]
+            if action == 'find-generic-password':
+                if acct not in store:
+                    return SimpleNamespace(returncode=44, stdout='', stderr='could not be found')
+                return SimpleNamespace(returncode=0, stdout=store[acct] + '\n', stderr='')
+            if action == 'delete-generic-password':
+                if trap['delete_also_timeout_once'] and acct.endswith(':1'):
+                    trap['delete_also_timeout_once'] = False
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                store.pop(acct, None)
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            raise AssertionError(f'Unexpected command: {cmd}')
+
+        with patch.multiple(_local_preferences_mod, os=SimpleNamespace(name='posix'), sys=SimpleNamespace(platform='darwin')), \
+             patch('core.local_preferences.subprocess.run', side_effect=fake_security_a):
+            prefs = LocalPreferences(pref_file)
+            cfg_v1 = {'fields': {'key': base64.b64encode(secrets.token_bytes(6200)).decode('ascii')}, 'v': 1}
+            prefs.save_models(cfg_v1)
+            v1_keys = set(store.keys())
+
+            # Sub-test A1: Chunk #2 writes then times out -> rollback immediately deletes both chunk 0 and chunk 1!
+            cfg_v2 = {'fields': {'key': base64.b64encode(secrets.token_bytes(6500)).decode('ascii')}, 'v': 2}
+            trap['chunk_idx_1_timeout'] = True
+            with self.assertRaisesRegex(OSError, '超时'):
+                prefs.save_models(cfg_v2)
+            self.assertEqual(LocalPreferences(pref_file).load_models(), cfg_v1)
+            self.assertEqual(set(store.keys()), v1_keys, 'Zero orphan chunks may remain after chunk-2 write timeout!')
+
+            # Sub-test A2: Even if rollback delete ALSO timed out on chunk #2, next save / short save / clear_models sweeps it!
+            trap['chunk_idx_1_timeout'] = True
+            trap['delete_also_timeout_once'] = True
+            with self.assertRaisesRegex(OSError, '超时'):
+                prefs.save_models(cfg_v2)
+            self.assertEqual(LocalPreferences(pref_file).load_models(), cfg_v1)
+            short_cfg = {'fields': {'key': 'short-clean'}, 'v': 3}
+            prefs.save_models(short_cfg)
+            self.assertEqual(set(store.keys()), {master_acct})
+            prefs.clear_models()
+            self.assertEqual(store, {})
+
+        # Part B: First-time short config save where master writes and then times out
+        store_b: dict[str, str] = {}
+        pref_file_b = pref_dir / 'fresh_short_preferences.json'
+        master_b = _keychain_account(pref_file_b)
+        short_trap = {'write_timeout': True, 'post_write_read_timeout': True}
+
+        def fake_security_b(cmd, *, input=None, capture_output=True, text=True, timeout=10):
+            if cmd == ['/usr/bin/security', '-i']:
+                for line in (input or '').splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parts = line.split()
+                    acct = parts[parts.index('-a') + 1]
+                    val = parts[parts.index('-w') + 1]
+                    store_b[acct] = val
+                    if short_trap['write_timeout'] and acct == master_b:
+                        short_trap['write_timeout'] = False
+                        raise subprocess.TimeoutExpired(cmd, timeout)
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            action = cmd[1]
+            acct = cmd[cmd.index('-a') + 1]
+            if action == 'find-generic-password':
+                if short_trap['post_write_read_timeout'] and acct == master_b and master_b in store_b:
+                    short_trap['post_write_read_timeout'] = False
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                if acct not in store_b:
+                    return SimpleNamespace(returncode=44, stdout='', stderr='could not be found')
+                return SimpleNamespace(returncode=0, stdout=store_b[acct] + '\n', stderr='')
+            if action == 'delete-generic-password':
+                store_b.pop(acct, None)
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            raise AssertionError(f'Unexpected command: {cmd}')
+
+        with patch.multiple(_local_preferences_mod, os=SimpleNamespace(name='posix'), sys=SimpleNamespace(platform='darwin')), \
+             patch('core.local_preferences.subprocess.run', side_effect=fake_security_b):
+            prefs_b = LocalPreferences(pref_file_b)
+            first_short = {'fields': {'mode_flash_key': 'sk-first-short'}}
+            # B1: Consecutive write + post-write readback timeout raises OSError, yet restart loads intact & clear_models wipes store!
+            with self.assertRaisesRegex(OSError, '超时'):
+                prefs_b.save_models(first_short)
+            restarted_b = LocalPreferences(pref_file_b)
+            self.assertEqual(restarted_b.load_models(), first_short)
+            restarted_b.clear_models()
+            self.assertEqual(store_b, {})
+
+            # B2: Write timeout with working post-write readback auto-recovers & clear_models wipes store!
+            pref_file_b2 = pref_dir / 'fresh_short_preferences_2.json'
+            master_b = _keychain_account(pref_file_b2)
+            short_trap['write_timeout'] = True
+            short_trap['post_write_read_timeout'] = False
+            prefs_b2 = LocalPreferences(pref_file_b2)
+            prefs_b2.save_models(first_short)
+            self.assertEqual(LocalPreferences(pref_file_b2).load_models(), first_short)
+            prefs_b2.clear_models()
+            self.assertEqual(store_b, {})
+
+    def test_r4_p2_1_reopened_duplicate_arbitration_project_invalidates_historical_print_job(self):
+        import fitz
+
+        blank = Path(self.tmp.name) / 'r4_p21_blank.pdf'
+        with fitz.open() as doc:
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((72, 72), 'R4 P2-1 Historical Print Job')
+            pg.insert_text((80, 188), '(     ) 1. A. one   B. two')
+            doc.save(blank)
+
+        student = Path(self.tmp.name) / 'r4_p21_student.pdf'
+        with fitz.open(blank) as doc:
+            doc[0].insert_text((95, 188), 'A', fontsize=12)
+            doc.save(student)
+
+        _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                   body={'kind': 'blank', 'paths': [str(blank)], 'physical': True})
+        _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                   body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '选择',
+                         'prompt': '( ) 1. A. one B. two', 'answer': 'A', 'rubric': '选 A 得满分',
+                         'write_box': [0.145, 0.205, 0.195, 0.235], 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                   body={'side': 'fronts', 'paths': [str(student)]})
+        _, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                  body={'name': 'R4P21Batch'})
+        bid = committed['batch_id']
+
+        proj_path = Path(self.tmp.name) / 'r4_p21_hist_print.gradedesk.json'
+        _http_json(self.base_url, '/api/projects/save', method='POST', token=self.token, body={'path': str(proj_path)})
+
+        disk_raw = json.loads(proj_path.read_text(encoding='utf-8'))
+        rev = disk_raw['revision']
+        disk_raw['runs'] = [{
+            'submission': 0,
+            'revision': rev,
+            'grading_mode': 'precise',
+            'model': 'gpt-4.1-mini',
+            'provider': 'OpenAI 官方',
+            'auto_review_summary': {'attempted': 2, 'resolved': 1, 'remaining': 0},
+            'results': [{
+                'id': 'Q1', 'page': 1, 'label': '1', 'transcription': 'A',
+                'is_blank': False, 'uncertain': False, 'verdict': 'correct',
+                'reviewed': True, 'auto_approved': True, 'reason': '旧版重复三审通过',
+                'mark_box': [0.15, 0.20, 0.20, 0.24],
+            }],
+            'dual_review': {
+                'scope': 'all',
+                'reviewer': {'model': 'gemini-3.5-flash', 'provider': 'Google Gemini'},
+                'items': {
+                    'Q1': {
+                        'state': 'conflict',
+                        'first': {'transcription': 'A', 'verdict': 'correct', 'uncertain': False},
+                        'second': {'transcription': 'B', 'verdict': 'incorrect', 'uncertain': False},
+                    },
+                },
+            },
+            'precision_review': {
+                'model': {'model': 'openai/gpt-4.1-mini-2025-04-14', 'provider': 'OpenRouter'},
+                'items': {
+                    'Q1': {
+                        'state': 'resolved',
+                        'third': {'transcription': 'A', 'verdict': 'correct', 'uncertain': False},
+                    },
+                },
+            },
+        }]
+        disk_raw['print_jobs'] = [{
+            'id': 'hist-job-dup-arb',
+            'batch_id': bid,
+            'side': 1,
+            'mode': 'simplex',
+            'path': str(Path(self.tmp.name) / 'old_exported.pdf'),
+            'order': ['第1份'],
+            'status': '已导出未确认打印',
+            'revision': rev,
+            'sha256': '00' * 32,
+        }]
+        proj_path.write_text(json.dumps(disk_raw, ensure_ascii=False), encoding='utf-8')
+
+        s_open, _ = _http_json(self.base_url, '/api/projects/open', method='POST', token=self.token,
+                               body={'path': str(proj_path), 'discard_unsaved': True})
+        self.assertEqual(s_open, 200)
+        sess = self.app.state.session
+        self.assertEqual(sess.project['runs'][0]['results'][0]['verdict'], 'needs_review')
+        self.assertTrue(sess.project['print_jobs'][0].get('stale'))
+
+        s_conf, _ = _http_json(self.base_url, '/api/print/jobs/hist-job-dup-arb/confirm', method='POST', token=self.token)
+        self.assertEqual(s_conf, 400)
+        self.assertNotEqual(sess.project['print_jobs'][0]['status'], '教师确认完成')
+
+    def test_r4_p2_2_answer_revision_bump_followed_by_failed_regrade_reports_legacy_remaining_and_incomplete(self):
+        from unittest.mock import patch
+        import fitz
+
+        blank = Path(self.tmp.name) / 'r4_p22_blank.pdf'
+        with fitz.open() as doc:
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((72, 72), 'R4 P2-2 Revision Bump Regrade Fail')
+            pg.insert_text((80, 188), '(     ) 1. A. cat   B. dog')
+            doc.save(blank)
+
+        student = Path(self.tmp.name) / 'r4_p22_student.pdf'
+        with fitz.open(blank) as doc:
+            doc[0].insert_text((95, 188), 'A', fontsize=12)
+            doc.save(student)
+
+        _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                   body={'kind': 'blank', 'paths': [str(blank)], 'physical': True})
+        _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                   body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '选择',
+                         'prompt': '( ) 1. A. cat B. dog', 'answer': 'A', 'rubric': '选 A 得满分',
+                         'write_box': [0.145, 0.205, 0.195, 0.235], 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                   body={'side': 'fronts', 'paths': [str(student)]})
+        _, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                  body={'name': 'R4P22Batch'})
+        bid = committed['batch_id']
+        _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                   body={'fields': {'mode_flash_key': 'sk-r4p22'}})
+
+        sess = self.app.state.session
+        sess.project['layout_engine_version'] = 86
+        rev0 = sess.project['revision']
+        sess.project['runs'] = [{
+            'submission': 0,
+            'revision': rev0,
+            'grading_mode': 'fast',
+            'model': 'qwen3.8-flash',
+            'provider': 'Qwen（百炼官方）',
+            'auto_review_summary': {'attempted': 1, 'resolved': 0, 'remaining': 1},
+            'results': [{
+                'id': 'Q1', 'page': 1, 'label': '1', 'transcription': 'A或B',
+                'is_blank': False, 'uncertain': True, 'verdict': 'needs_review',
+                'reviewed': False, 'reason': '涂改待复核',
+                'mark_box': [0.15, 0.20, 0.20, 0.24],
+            }],
+        }]
+
+        # Bump project revision by changing Q1's reference answer from A to B!
+        _http_json(self.base_url, '/api/questions/Q1', method='PUT', token=self.token,
+                   body={'answer': 'B', 'rubric': '选 B 得满分', 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        self.assertGreater(sess.project['revision'], rev0)
+
+        with patch('server.workflow_ops.grade_with_review', side_effect=RuntimeError('修改答案后重批失败')):
+            s_g, task = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                                   body={'mode': 'fast'})
+            self.assertEqual(s_g, 200)
+            snap = self._wait_task(task['id'])
+
+        self.assertEqual(snap['status'], 'done')
+        self.assertEqual(snap['result']['completed'], 0)
+        self.assertEqual(snap['result']['failed'], 1)
+        self.assertEqual(snap['result']['remaining'], 1)
+        self.assertEqual(snap['result']['current_remaining'], 0)
+        self.assertEqual(snap['result']['legacy_remaining'], 1)
+        self.assertEqual(snap['result']['incomplete_regrade'], 1)
+
+    def test_r5_p1_1_default_auto_concurrency_budget_stop_never_counts_unstarted_placeholder_papers(self):
+        from threading import Lock
+        from unittest.mock import patch
+        import fitz
+        from core.app_state import WORKING
+
+        for paper_count in (5, 10):
+            with self.subTest(paper_count=paper_count):
+                _http_json(self.base_url, '/api/projects/new', method='POST', token=self.token,
+                           body={'discard_unsaved': True})
+                blank = Path(self.tmp.name) / f'r5_p11_blank_{paper_count}.pdf'
+                with fitz.open() as doc:
+                    pg = doc.new_page(width=595, height=842)
+                    pg.insert_text((72, 72), f'R5 P1-1 Auto Concurrency ({paper_count})')
+                    pg.insert_text((80, 188), '(     ) 1. A. yes   B. no')
+                    doc.save(blank)
+
+                student_paths = []
+                for idx in range(paper_count):
+                    sp = Path(self.tmp.name) / f'r5_p11_student_{paper_count}_{idx}.pdf'
+                    with fitz.open(blank) as doc:
+                        # Distinct handwriting placement/stroke inside write_box so every sheet's crop hash is unique
+                        doc[0].insert_text((89 + idx * 1.3, 187 + (idx % 4) * 0.8), 'A', fontsize=11 + (idx % 3) * 0.4)
+                        doc.save(sp)
+                    student_paths.append(str(sp))
+
+                _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                           body={'kind': 'blank', 'paths': [str(blank)], 'physical': True})
+                _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                           body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '选择',
+                                 'prompt': '( ) 1. A. yes B. no', 'answer': 'A', 'rubric': '选 A 得满分',
+                                 'write_box': [0.145, 0.205, 0.195, 0.235], 'confirm': True})
+                _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+                _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                           body={'side': 'fronts', 'paths': student_paths})
+                _, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                          body={'name': f'R5P11_{paper_count}'})
+                bid = committed['batch_id']
+
+                _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+                hub = json.loads(json.dumps(initial['hub']))
+                hub['enabled'] = True
+                hub['preset'] = 'cross_family'
+                hub['active_vendor'] = 'gemini'
+                hub['secondary_vendor'] = 'openai'
+                hub['vendors']['gemini']['key'] = 'AIza-r5p11'
+                hub['vendors']['gemini']['model'] = 'gemini-3.5-flash'
+                hub['vendors']['openai']['key'] = 'sk-oai-r5p11'
+                hub['vendors']['openai']['model'] = 'gpt-6-luna'
+                # Use software DEFAULT automatic concurrency ('自动') + call_limit='1'!
+                _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token, body={
+                    'fields': {**initial['fields'], 'parallel_limit': '自动', 'call_limit': '1'},
+                    'hub': hub,
+                })
+
+                call_counter = {'n': 0}
+                call_lock = Lock()
+                fake_ink = {'Q1': {'ink_state': 'ink', 'ink_bbox': [0.155, 0.212, 0.175, 0.228], 'ink_core_fraction': 1.0}}
+
+                def fake_prepare(templates, sub, planned, progress):
+                    return {1: (sub['pages'][0], {'alignment_checked': True})}
+
+                def fake_transport(cfg, prompt, pages):
+                    with call_lock:
+                        call_counter['n'] += 1
+                    out = json.dumps({'items': [{
+                        'id': 'Q1', 'transcription': 'A', 'is_blank': False, 'uncertain': False,
+                        'answer_bbox': [0.155, 0.212, 0.175, 0.228], 'number_bbox': [0.20, 0.21, 0.22, 0.23],
+                        'teacher_marks': '', 'note': '',
+                    }]})
+                    return out, {'http_status': 200, 'finish_reason': 'stop', 'usage': {'total_tokens': 15}, 'seconds': 0.02}
+
+                with patch('core.scan_alignment.prepare_submission', side_effect=fake_prepare), \
+                     patch('core.ink.analyze_ink', return_value=fake_ink), \
+                     patch('core.local_choice.local_choice', return_value=None), \
+                     patch('core.model_registry.call_gemini_network', side_effect=lambda cfg, p, imgs, sys: fake_transport(cfg, p, imgs)), \
+                     patch('core.engine._call_model_network', side_effect=fake_transport):
+                    s_g, task = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                                           body={'mode': 'precise'})
+                    self.assertEqual(s_g, 200)
+                    snap = self._wait_task(task['id'])
+
+                sess = self.app.state.session
+                self.assertEqual(call_counter['n'], 1)
+                self.assertEqual(len(sess.project['runs']), 1)
+                self.assertEqual(snap['result']['fully_completed'], 0)
+                self.assertEqual(snap['result']['partial'], 1)
+                self.assertEqual(snap['result']['completed'], 1)
+                self.assertEqual(snap['result']['unprocessed'], paper_count - 1)
+                self.assertEqual(snap['result']['stop_reason'], 'budget_reached')
+                self.assertLess(snap['progress'], 1.0)
+                self.assertNotEqual(snap['message'], '已完成')
+                # Step 3 MUST remain WORKING (never DONE when 4 or 9 papers haven't even started!)
+                state_sum = sess.state_summary()
+                self.assertEqual(state_sum['steps']['states'][2], WORKING)
+
+    def test_r5_p1_2_budget_paused_continue_and_reopen_reuse_pass1_without_duplicate_requests(self):
+        from unittest.mock import patch
+        import fitz
+        from core.image_store import image_base64_hash
+
+        blank = Path(self.tmp.name) / 'r5_p12_blank.pdf'
+        with fitz.open() as doc:
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((72, 72), 'R5 P1-2 Resume Without Duplicate Billing')
+            pg.insert_text((80, 188), '(     ) 1. A. apple   B. pear')
+            doc.save(blank)
+
+        student_paths = []
+        for idx in range(10):
+            sp = Path(self.tmp.name) / f'r5_p12_student_{idx}.pdf'
+            with fitz.open(blank) as doc:
+                # Distinct handwriting placement inside write_box so every student sheet has a unique crop hash
+                doc[0].insert_text((89 + idx * 1.3, 187 + (idx % 4) * 0.8), 'A', fontsize=11 + (idx % 3) * 0.4)
+                doc.save(sp)
+            student_paths.append(str(sp))
+
+        _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                   body={'kind': 'blank', 'paths': [str(blank)], 'physical': True})
+        _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                   body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '选择',
+                         'prompt': '( ) 1. A. apple B. pear', 'answer': 'A', 'rubric': '选 A 得满分',
+                         'write_box': [0.145, 0.205, 0.195, 0.235], 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                   body={'side': 'fronts', 'paths': student_paths})
+        _, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                  body={'name': 'R5P12Resume10'})
+        bid = committed['batch_id']
+
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = json.loads(json.dumps(initial['hub']))
+        hub['enabled'] = True
+        hub['preset'] = 'cross_family'
+        hub['active_vendor'] = 'gemini'
+        hub['secondary_vendor'] = 'openai'
+        hub['vendors']['gemini']['key'] = 'AIza-r5p12'
+        hub['vendors']['gemini']['model'] = 'gemini-3.5-flash'
+        hub['vendors']['openai']['key'] = 'sk-oai-r5p12'
+        hub['vendors']['openai']['model'] = 'gpt-6-luna'
+        _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token, body={
+            'fields': {**initial['fields'], 'parallel_limit': '1', 'call_limit': '1'},
+            'hub': hub,
+        })
+
+        seen_requests: list[tuple] = []
+        fake_ink = {'Q1': {'ink_state': 'ink', 'ink_bbox': [0.155, 0.212, 0.175, 0.228], 'ink_core_fraction': 1.0}}
+
+        def fake_prepare(templates, sub, planned, progress):
+            return {1: (sub['pages'][0], {'alignment_checked': True})}
+
+        def tracking_transport(cfg, prompt, pages):
+            sig = (cfg.get('model'), prompt, tuple(image_base64_hash(p) for p in pages))
+            seen_requests.append(sig)
+            out = json.dumps({'items': [{
+                'id': 'Q1', 'transcription': 'A', 'is_blank': False, 'uncertain': False,
+                'answer_bbox': [0.155, 0.212, 0.175, 0.228], 'number_bbox': [0.20, 0.21, 0.22, 0.23],
+                'teacher_marks': '', 'note': '',
+            }]})
+            return out, {'http_status': 200, 'finish_reason': 'stop', 'usage': {'total_tokens': 15}, 'seconds': 0.01}
+
+        sess = self.app.state.session
+        proj_path = Path(self.tmp.name) / 'r5_p12_resume.gradedesk.json'
+
+        with patch('core.scan_alignment.prepare_submission', side_effect=fake_prepare), \
+             patch('core.ink.analyze_ink', return_value=fake_ink), \
+             patch('core.local_choice.local_choice', return_value=None), \
+             patch('core.model_registry.call_gemini_network', side_effect=lambda cfg, p, imgs, sys: tracking_transport(cfg, p, imgs)), \
+             patch('core.engine._call_model_network', side_effect=tracking_transport):
+            # Step 1: First run (call_limit=1) -> Paper 1 Pass 1 (Gemini)
+            _, t1 = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                               body={'mode': 'precise'})
+            snap1 = self._wait_task(t1['id'])
+            self.assertEqual(len(seen_requests), 1)
+            self.assertEqual(seen_requests[0][0], 'gemini-3.5-flash')
+            self.assertEqual(len(sess.project['runs']), 1)
+            self.assertEqual(snap1['result']['partial'], 1)
+            self.assertEqual(snap1['result']['unprocessed'], 9)
+
+            # Step 2: Click Continue WITHOUT raising call_limit=1 -> MUST advance to Paper 1 Pass 2 (OpenAI), NOT repeat Pass 1!
+            _, t2 = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                               body={'mode': 'precise'})
+            snap2 = self._wait_task(t2['id'])
+            self.assertEqual(len(seen_requests), 2)
+            self.assertEqual(seen_requests[1][0], 'gpt-6-luna')
+            self.assertNotEqual(seen_requests[1], seen_requests[0])
+            self.assertEqual(snap2['result']['fully_completed'], 1)
+            self.assertEqual(snap2['result']['partial'], 0)
+            self.assertEqual(snap2['result']['unprocessed'], 9)
+            self.assertTrue(sess.project['runs'][0]['results'][0]['reviewed'])
+
+            # Step 3: Save & reopen project, click Continue (still call_limit=1) -> MUST advance to Paper 2 Pass 1!
+            _http_json(self.base_url, '/api/projects/save', method='POST', token=self.token, body={'path': str(proj_path)})
+            _http_json(self.base_url, '/api/projects/open', method='POST', token=self.token, body={'path': str(proj_path)})
+            _, t3 = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                               body={'mode': 'precise'})
+            snap3 = self._wait_task(t3['id'])
+            self.assertEqual(len(seen_requests), 3)
+            self.assertEqual(seen_requests[2][0], 'gemini-3.5-flash')
+            self.assertNotEqual(seen_requests[2], seen_requests[0], 'Must grade Paper 2, NOT re-read Paper 1!')
+            self.assertEqual(len(sess.project['runs']), 2)
+            self.assertEqual(snap3['result']['unprocessed'], 8)
+
+            # Step 4: Raise call_limit to 100 and continue -> completes Paper 2 Pass 2 + Papers 3..10 with ZERO duplicate requests!
+            _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token, body={
+                'fields': {**initial['fields'], 'parallel_limit': '1', 'call_limit': '100'},
+                'hub': hub,
+            })
+            _, t4 = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                               body={'mode': 'precise'})
+            snap4 = self._wait_task(t4['id'])
+            self.assertEqual(snap4['result']['unprocessed'], 0)
+            self.assertEqual(snap4['result']['partial'], 0)
+            self.assertEqual(len(sess.project['runs']), 10)
+            # Total calls for 10 single-question papers in 2-pass precise mode MUST be exactly 20 (zero duplicates!)
+            self.assertEqual(len(seen_requests), 20)
+            self.assertEqual(len(set(seen_requests)), 20)
+
+    def test_r5_p1_3_clear_models_chunk_delete_timeout_retains_tracking_and_cleans_on_retry_or_resave(self):
+        import base64
+        import os
+        import secrets
+        import subprocess
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from core.local_preferences import LocalPreferences
+
+        store: dict[str, str] = {}
+        pref_dir = Path(self.tmp.name) / 'kc_clear_timeout'
+        pref_dir.mkdir(parents=True, exist_ok=True)
+        pref_file = pref_dir / 'local_preferences.json'
+        trap = {'timeout_chunk_1_delete': False}
+
+        def fake_security(cmd, *, input=None, capture_output=True, text=True, timeout=10):
+            if cmd == ['/usr/bin/security', '-i']:
+                for line in (input or '').splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parts = line.split()
+                    acct = parts[parts.index('-a') + 1]
+                    val = parts[parts.index('-w') + 1]
+                    store[acct] = val
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            action = cmd[1]
+            acct = cmd[cmd.index('-a') + 1]
+            if action == 'find-generic-password':
+                if acct not in store:
+                    return SimpleNamespace(returncode=44, stdout='', stderr='could not be found')
+                return SimpleNamespace(returncode=0, stdout=store[acct] + '\n', stderr='')
+            if action == 'delete-generic-password':
+                if trap['timeout_chunk_1_delete'] and acct.endswith(':1'):
+                    trap['timeout_chunk_1_delete'] = False
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                store.pop(acct, None)
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            raise AssertionError(f'Unexpected command: {cmd}')
+
+        with patch.multiple(_local_preferences_mod, os=SimpleNamespace(name='posix'), sys=SimpleNamespace(platform='darwin')), \
+             patch('core.local_preferences.subprocess.run', side_effect=fake_security):
+            prefs = LocalPreferences(pref_file)
+            long_cfg = {'fields': {'key': base64.b64encode(secrets.token_bytes(6400)).decode('ascii')}, 'v': 1}
+
+            # Path A: Clear hits timeout on chunk #2 (:1) -> retains tracking -> retry clear_models() deletes the last chunk!
+            prefs.save_models(long_cfg)
+            self.assertEqual(len([k for k in store if ':g' in k]), 3)
+            trap['timeout_chunk_1_delete'] = True
+            res1 = prefs.clear_models()
+            self.assertFalse(res1['cleared'])
+            self.assertEqual(res1['remaining_chunks'], 1)
+            self.assertTrue(res1['warning'])
+            self.assertTrue(prefs.pending_cleanup_warning())
+            raw_pref = json.loads(pref_file.read_text(encoding='utf-8'))
+            self.assertEqual(len(raw_pref.get('models_keychain_chunks', [])), 1)
+
+            res2 = prefs.clear_models()
+            self.assertTrue(res2['cleared'])
+            self.assertIsNone(res2['warning'])
+            self.assertEqual(store, {})
+            self.assertNotIn('models_keychain_chunks', json.loads(pref_file.read_text(encoding='utf-8')))
+
+            # Path B: Clear hits timeout on chunk #2 (:1) -> user saves a new config and clears -> 0 residual chunks!
+            prefs.save_models(long_cfg)
+            trap['timeout_chunk_1_delete'] = True
+            self.assertFalse(prefs.clear_models()['cleared'])
+            self.assertEqual(len(store), 1)
+            long_cfg_2 = {'fields': {'key': base64.b64encode(secrets.token_bytes(6400)).decode('ascii')}, 'v': 2}
+            prefs.save_models(long_cfg_2)
+            self.assertIsNone(prefs.pending_cleanup_warning())
+            res3 = prefs.clear_models()
+            self.assertTrue(res3['cleared'])
+            self.assertEqual(store, {})
+
+    def test_r5_p2_1_old_revision_duplicate_arbitration_never_invalidates_current_revision_confirmed_print(self):
+        from unittest.mock import patch
+        import fitz
+        from core.app_state import DONE
+
+        blank = Path(self.tmp.name) / 'r5_p21_blank.pdf'
+        with fitz.open() as doc:
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((72, 72), 'R5 P2-1 Multi-Revision Print Protection')
+            pg.insert_text((80, 188), '(     ) 1. A. one   B. two')
+            doc.save(blank)
+
+        student = Path(self.tmp.name) / 'r5_p21_student.pdf'
+        with fitz.open(blank) as doc:
+            doc[0].insert_text((95, 188), 'A', fontsize=12)
+            doc.save(student)
+
+        _http_json(self.base_url, '/api/setup/import', method='POST', token=self.token,
+                   body={'kind': 'blank', 'paths': [str(blank)], 'physical': True})
+        _http_json(self.base_url, '/api/questions', method='POST', token=self.token,
+                   body={'id': 'Q1', 'page': 1, 'label': '1', 'type': '选择',
+                         'prompt': '( ) 1. A. one B. two', 'answer': 'A', 'rubric': '选 A 得满分',
+                         'write_box': [0.145, 0.205, 0.195, 0.235], 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        _http_json(self.base_url, '/api/batches/pending/import', method='POST', token=self.token,
+                   body={'side': 'fronts', 'paths': [str(student)]})
+        _, committed = _http_json(self.base_url, '/api/batches/pending/commit', method='POST', token=self.token,
+                                  body={'name': 'R5P21Batch'})
+        bid = committed['batch_id']
+
+        sess = self.app.state.session
+        rev0 = sess.project['revision']
+        # Step 1: Historical revision 0 run has a duplicate-arbitration record
+        sess.project['runs'] = [{
+            'submission': 0,
+            'revision': rev0,
+            'grading_mode': 'precise',
+            'model': 'gpt-4.1-mini',
+            'provider': 'OpenAI 官方',
+            'auto_review_summary': {'attempted': 2, 'resolved': 1, 'remaining': 0},
+            'results': [{
+                'id': 'Q1', 'page': 1, 'label': '1', 'transcription': 'A',
+                'is_blank': False, 'uncertain': False, 'verdict': 'correct',
+                'reviewed': True, 'auto_approved': True, 'reason': '旧版重复三审通过',
+                'mark_box': [0.15, 0.20, 0.20, 0.24],
+            }],
+            'dual_review': {
+                'scope': 'all',
+                'reviewer': {'model': 'gemini-3.5-flash', 'provider': 'Google Gemini'},
+                'items': {
+                    'Q1': {
+                        'state': 'conflict',
+                        'first': {'transcription': 'A', 'verdict': 'correct', 'uncertain': False},
+                        'second': {'transcription': 'B', 'verdict': 'incorrect', 'uncertain': False},
+                    },
+                },
+            },
+            'precision_review': {
+                'model': {'model': 'openai/gpt-4.1-mini-2025-04-14', 'provider': 'OpenRouter'},
+                'items': {
+                    'Q1': {
+                        'state': 'resolved',
+                        'third': {'transcription': 'A', 'verdict': 'correct', 'uncertain': False},
+                    },
+                },
+            },
+        }]
+
+        # Step 2: Upgrade rubric to revision 1
+        _http_json(self.base_url, '/api/questions/Q1', method='PUT', token=self.token,
+                   body={'rubric': '选 A 得满分（新细则）', 'confirm': True})
+        _http_json(self.base_url, '/api/questions/approve-layout', method='POST', token=self.token)
+        rev1 = sess.project['revision']
+        self.assertGreater(rev1, rev0)
+
+        # Step 3: Grade revision 1 with 3 truly independent models (Gemini + OpenAI + Claude)
+        _, initial = _http_json(self.base_url, '/api/settings/models', token=self.token)
+        hub = json.loads(json.dumps(initial['hub']))
+        hub['enabled'] = True
+        hub['preset'] = 'custom_stages'
+        hub['active_vendor'] = 'gemini'
+        hub['vendors']['gemini']['key'] = 'AIza-r5p21'
+        hub['vendors']['gemini']['model'] = 'gemini-3.5-flash'
+        hub['vendors']['openai']['key'] = 'sk-oai-r5p21'
+        hub['vendors']['openai']['model'] = 'gpt-6-luna'
+        hub['vendors']['anthropic']['key'] = 'sk-ant-r5p21'
+        hub['vendors']['anthropic']['model'] = 'claude-sonnet-5-5'
+        hub['stages'] = {
+            'analyze': {'vendor': 'gemini', 'model': 'gemini-3.5-flash', 'thinking': 'low', 'vision': 'auto'},
+            'primary': {'vendor': 'gemini', 'model': 'gemini-3.5-flash', 'thinking': 'off', 'vision': 'auto'},
+            'review': {'vendor': 'openai', 'model': 'gpt-6-luna', 'thinking': 'off', 'vision': 'auto'},
+            'judge': {'vendor': 'anthropic', 'model': 'claude-sonnet-5-5', 'thinking': 'low', 'vision': 'auto'},
+        }
+        _http_json(self.base_url, '/api/settings/models', method='PUT', token=self.token,
+                   body={'fields': initial['fields'], 'hub': hub})
+
+        sub_page = sess.project['submissions'][0]['pages'][0]
+        fake_aligned = {1: (sub_page, {'alignment_checked': True})}
+        fake_ink = {'Q1': {'ink_state': 'ink', 'ink_bbox': [0.155, 0.212, 0.175, 0.228], 'ink_core_fraction': 1.0}}
+
+        def agree_transport(cfg, prompt, pages):
+            out = json.dumps({'items': [{
+                'id': 'Q1', 'transcription': 'A', 'is_blank': False, 'uncertain': False,
+                'answer_bbox': [0.155, 0.212, 0.175, 0.228], 'number_bbox': [0.20, 0.21, 0.22, 0.23],
+                'teacher_marks': '', 'note': '',
+            }]})
+            return out, {'http_status': 200, 'finish_reason': 'stop', 'usage': {'total_tokens': 15}, 'seconds': 0.01}
+
+        with patch('core.scan_alignment.prepare_submission', return_value=fake_aligned), \
+             patch('core.ink.analyze_ink', return_value=fake_ink), \
+             patch('core.local_choice.local_choice', return_value=None), \
+             patch('core.model_registry.call_gemini_network', side_effect=lambda cfg, p, imgs, sys: agree_transport(cfg, p, imgs)), \
+             patch('core.model_registry.call_anthropic_network', side_effect=lambda cfg, p, imgs, sys: agree_transport(cfg, p, imgs)), \
+             patch('core.engine._call_model_network', side_effect=agree_transport):
+            _, tg = _http_json(self.base_url, f'/api/batches/{bid}/grade', method='POST', token=self.token,
+                               body={'mode': 'precise'})
+            snap = self._wait_task(tg['id'])
+            self.assertEqual(snap['result']['remaining'], 0)
+
+        # Step 4: Export new PDF at revision 1 and confirm print completed
+        out_dir = Path(self.tmp.name) / 'r5_p21_out'
+        s_exp, exp_res = _http_json(self.base_url, '/api/print/face-pdf', method='POST', token=self.token,
+                                    body={'batch_id': bid, 'side': 1, 'action': 'export', 'folder': str(out_dir)})
+        self.assertEqual(s_exp, 200)
+        job_id = exp_res['job']['id']
+        s_conf, conf_res = _http_json(self.base_url, f'/api/print/jobs/{job_id}/confirm', method='POST', token=self.token)
+        self.assertEqual(s_conf, 200)
+        self.assertEqual(conf_res['state']['steps']['states'][4], DONE)
+
+        # Step 5: Save & reopen project -> revision 0's auto-hold MUST NOT invalidate revision 1's confirmed print job!
+        proj_path = Path(self.tmp.name) / 'r5_p21_reopen.gradedesk.json'
+        _http_json(self.base_url, '/api/projects/save', method='POST', token=self.token, body={'path': str(proj_path)})
+        s_open, reopened_state = _http_json(self.base_url, '/api/projects/open', method='POST', token=self.token,
+                                            body={'path': str(proj_path)})
+        self.assertEqual(s_open, 200)
+        self.assertEqual(reopened_state['steps']['pending_review'], 0)
+        self.assertEqual(reopened_state['steps']['states'][4], DONE)
+        rev1_job = next(j for j in sess.project['print_jobs'] if j['id'] == job_id)
+        self.assertFalse(rev1_job.get('stale'))
+        self.assertEqual(rev1_job['status'], '教师确认完成')
 
 
 if __name__ == '__main__':
