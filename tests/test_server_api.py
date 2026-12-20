@@ -3709,7 +3709,7 @@ class AuditRegressionTests(unittest.TestCase):
         pref_file = pref_dir / 'local_preferences.json'
 
         with patch('core.local_preferences.sys.platform', 'darwin'), \
-             patch.object(os, 'name', 'posix'), \
+             patch('core.local_preferences.os', type('MacOS', (), {**vars(os), 'name': 'posix'})), \
              patch('core.local_preferences.subprocess.run', side_effect=fake_security):
             prefs = LocalPreferences(pref_file)
 
@@ -4260,7 +4260,7 @@ class AuditRegressionTests(unittest.TestCase):
             raise AssertionError(f'Unexpected command: {cmd}')
 
         with patch('core.local_preferences.sys.platform', 'darwin'), \
-             patch.object(os, 'name', 'posix'), \
+             patch('core.local_preferences.os', type('MacOS', (), {**vars(os), 'name': 'posix'})), \
              patch('core.local_preferences.subprocess.run', side_effect=fake_security):
             prefs = LocalPreferences(pref_file)
             cfg_v1 = {'fields': {'key': base64.b64encode(secrets.token_bytes(6200)).decode('ascii')}, 'v': 1}
@@ -4630,7 +4630,7 @@ class AuditRegressionTests(unittest.TestCase):
             raise AssertionError(f'Unexpected command: {cmd}')
 
         with patch('core.local_preferences.sys.platform', 'darwin'), \
-             patch.object(os, 'name', 'posix'), \
+             patch('core.local_preferences.os', type('MacOS', (), {**vars(os), 'name': 'posix'})), \
              patch('core.local_preferences.subprocess.run', side_effect=fake_security):
             prefs = LocalPreferences(pref_file)
             cfg_v1 = {'fields': {'key': base64.b64encode(secrets.token_bytes(6100)).decode('ascii')}, 'v': 1}
@@ -4669,7 +4669,7 @@ class AuditRegressionTests(unittest.TestCase):
             raise subprocess.TimeoutExpired(cmd, kwargs.get('timeout', 10))
 
         with patch('core.local_preferences.sys.platform', 'darwin'), \
-             patch.object(os, 'name', 'posix'), \
+             patch('core.local_preferences.os', type('MacOS', (), {**vars(os), 'name': 'posix'})), \
              patch('core.local_preferences.subprocess.run', side_effect=timeout_security):
             booted_app = create_app(data_dir=ws_dir)
             sess = booted_app.state.session
@@ -5161,7 +5161,7 @@ class AuditRegressionTests(unittest.TestCase):
             raise AssertionError(f'Unexpected command: {cmd}')
 
         with patch('core.local_preferences.sys.platform', 'darwin'), \
-             patch.object(os, 'name', 'posix'), \
+             patch('core.local_preferences.os', type('MacOS', (), {**vars(os), 'name': 'posix'})), \
              patch('core.local_preferences.subprocess.run', side_effect=fake_security_a):
             prefs = LocalPreferences(pref_file)
             cfg_v1 = {'fields': {'key': base64.b64encode(secrets.token_bytes(6200)).decode('ascii')}, 'v': 1}
@@ -5223,7 +5223,7 @@ class AuditRegressionTests(unittest.TestCase):
             raise AssertionError(f'Unexpected command: {cmd}')
 
         with patch('core.local_preferences.sys.platform', 'darwin'), \
-             patch.object(os, 'name', 'posix'), \
+             patch('core.local_preferences.os', type('MacOS', (), {**vars(os), 'name': 'posix'})), \
              patch('core.local_preferences.subprocess.run', side_effect=fake_security_b):
             prefs_b = LocalPreferences(pref_file_b)
             first_short = {'fields': {'mode_flash_key': 'sk-first-short'}}
@@ -5665,7 +5665,7 @@ class AuditRegressionTests(unittest.TestCase):
             raise AssertionError(f'Unexpected command: {cmd}')
 
         with patch('core.local_preferences.sys.platform', 'darwin'), \
-             patch.object(os, 'name', 'posix'), \
+             patch('core.local_preferences.os', type('MacOS', (), {**vars(os), 'name': 'posix'})), \
              patch('core.local_preferences.subprocess.run', side_effect=fake_security):
             prefs = LocalPreferences(pref_file)
             long_cfg = {'fields': {'key': base64.b64encode(secrets.token_bytes(6400)).decode('ascii')}, 'v': 1}
