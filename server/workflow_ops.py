@@ -181,6 +181,7 @@ def get_setup_state(session):
         blank = session.project.get('blank', [])
         context = session.project.get('context', [])
         return {
+            'card_mode': bool(session.project.get('card_mode')),
             'blank': [_page_meta(p, i) for i, p in enumerate(blank)],
             'context': [_page_meta(p, i) for i, p in enumerate(context)],
             'teacher_answers': bool(session.project.get('teacher_answer_source', False)),
@@ -193,27 +194,29 @@ def get_setup_state(session):
 
 
 def import_setup_files(session, *, kind: str, paths: list[str], teacher_reference: bool = False,
-                       physical: bool = False, answer_key: bool = False):
+                       physical: bool = False, answer_key: bool = False, scan=False, duplex=False):
     from server.session import ProjectConflictError
     if kind not in ('blank', 'context'):
         raise ValueError('不支持的导入类型。')
-    if not paths:
+    if not paths and not scan:
         raise ValueError('请至少选择一个文件。')
     with session.project_operation() as (target_project, target_gen, target_pid, op_token):
         with session._lock:
             if kind == 'blank':
                 session._ensure_no_active_project_task('替换试卷模板', exclude=op_token)
             paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
-        pages = []
-        for raw in paths:
+        pages = capture(session,paper,duplex) if scan else []
+        for raw in ([] if scan else paths):
             target = Path(raw).expanduser()
             if not target.is_file():
                 raise FileNotFoundError(f'找不到文件：{target}')
             pages.extend(load_pages(str(target)))
         if not pages:
             raise ValueError('所选文件中没有可导入的页面。')
-        if len(pages) > 12:
-            raise ValueError('单次最多导入 12 页，请按练习拆分。')
+        seeded=[]
+        if kind=='blank' and target_project.get('card_mode'):
+            from core.card_layout import detect_card_questions
+            seeded=detect_card_questions(pages,use_ocr=True,read_teacher_fills=teacher_reference)
         if physical and kind == 'blank':
             from core.reference_pair import mark_blank_reference
             for page in pages:
@@ -221,6 +224,7 @@ def import_setup_files(session, *, kind: str, paths: list[str], teacher_referenc
         if answer_key and kind == 'context':
             for page in pages:
                 page['answer_key'] = True
+                page['teacher_demo']=bool(scan)
         with session._lock:
             if not _same_project_target(session, target_project, target_gen, target_pid):
                 raise ProjectConflictError('项目已切换，试卷导入结果未写入当前项目。')
@@ -228,7 +232,7 @@ def import_setup_files(session, *, kind: str, paths: list[str], teacher_referenc
                 session._ensure_no_active_project_task('替换试卷模板', exclude=op_token)
                 session.project_generation += 1
                 session.project['blank'] = pages
-                session.project['questions'] = []
+                session.project['questions'] = seed_layout(seeded) if seeded else []
                 session.project['submissions'] = []
                 session.project['runs'] = []
                 session.project['batches'] = []
@@ -279,8 +283,18 @@ def rotate_setup_page(session, kind: str, index: int):
 
 
 def update_setup_options(session, *, teacher_answers: bool | None = None,
-                         instructions: str | None = None, paper=None):
+                         instructions: str | None = None, paper=None, card_mode=None, pasted=None):
     with session._lock:
+        if card_mode is not None or pasted is not None:
+            session._ensure_no_active_project_task('设置题型')
+            if session.project.get('runs'):raise ValueError('已有批改结果，请另建作业后修改模式或答案。')
+            if card_mode is not None:session.project['card_mode']=bool(card_mode)
+            if pasted is not None:
+                from core.card_layout import parse_pasted_answers
+                qs=copy.deepcopy(session.project['questions'])
+                if not parse_pasted_answers(pasted,qs):raise ValueError('未匹配到题号，请检查答案。')
+                session.project['questions']=qs
+                _invalidate(session)
         if teacher_answers is not None:
             session.project['teacher_answer_source'] = bool(teacher_answers)
         if instructions is not None:
@@ -340,6 +354,10 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
                 '空白或辨认不清则answer为空且needs_context=true，说明原因。rubric记录可执行评分规则，不写“待确认”。'
             )
 
+        card=project_snapshot.get('card_mode')
+        if card:
+            from core.omr import GUIDE
+            prompt+='\n'+GUIDE+' 只按空白卡题号顺序提取答案。'
         layout_key = flash_key
         if not layout_key and config.get('url', '').rstrip('/').removesuffix('/chat/completions') == ENDPOINT:
             layout_key = config.get('key')
@@ -359,6 +377,17 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
             obj['questions'], pages, work_data, lambda msg: report(msg, 0.9),
             use_teacher, aligned_samples(project_snapshot) if use_teacher else None,
         )
+        if card:
+            from core.card_layout import merge_answers,locate,check_key
+            from core.geometry import decode
+            if project_snapshot.get('questions'):
+                obj['questions']=merge_answers(copy.deepcopy(project_snapshot['questions']),obj['questions'])
+            keys=[pg for pg in context_pages if pg.get('teacher_demo')]
+            for side,pg in enumerate(pages,1):
+                items=[q for q in obj['questions'] if q['page']==side]
+                if not project_snapshot.get('questions'):locate(decode(pg),items)
+                if len(keys)==n:check_key(decode(keys[side-1]),items,external=True)
+                elif use_teacher:check_key(decode(pg),items)
         if summary:
             obj['notes'] = (obj.get('notes') or '') + '\n' + summary
 
@@ -723,21 +752,56 @@ def get_batches_state(session):
         }
 
 
-def import_pending_pages(session, *, side: str, paths: list[str], is_photos: bool = False):
+def save_template(session,path):
+    from core.project_store import new_project,write_project
+    if not path or not path.endswith('.gradedesk.json') or Path(path).exists():
+        raise ValueError('请使用新的 .gradedesk.json 文件名。')
+    with session._lock:
+        if not session.project.get('card_mode') or not layout_is_approved(session.project):
+            raise ValueError('请先在第 2 步确认题框。')
+        if session.project.get('teacher_answer_source'):raise ValueError('请使用空白卡保存模板。')
+        data=new_project()
+        for k in ('blank','questions','teacher_layout_approval','card_mode','subject'):
+            if k in session.project:data[k]=copy.deepcopy(session.project[k])
+        data['settings']={'paper':session.project.get('settings',{}).get('paper') or session.equipment['paper']}
+        data['card_template']=True
+        for q in data['questions']:
+            q.update(answer='',confirmed=False,needs_context=True)
+            for k in ('accepted_answers','rubric','context_note','teacher_fill_levels'):q.pop(k,None)
+        write_project(path,data)
+    return {'ok':True}
+
+def capture(session,paper,duplex):
+    import threading
+    from core.workflow import Workflow
+    from core.hanvon_webscan import PROFILE
+    with session._lock:
+        if getattr(session,'scan_stop',None):raise ValueError('扫描仪正忙。')
+        event=session.scan_stop=threading.Event()
+        settings=dict(session.local_preferences.devices)
+        if not settings.get('scanner_profile'):settings['scanner_profile']=PROFILE
+    try:
+        return Workflow._capture(settings,paper,lambda msg:setattr(session,'scan_message',msg),duplex,event)
+    finally:
+        with session._lock:session.scan_stop=None
+
+def import_pending_pages(session, *, side: str, paths: list[str], is_photos: bool = False,scan=False):
     from server.session import ProjectConflictError
     if side not in ('fronts', 'backs', 'duplex'):
         raise ValueError('不支持的导入面参数。')
-    if not paths:
+    if not paths and not scan:
         raise ValueError('请至少选择一个文件。')
     with session.project_operation() as (target_project, target_gen, target_pid, _op_token):
         with session._lock:
             blank_count = len(session.project.get('blank', []))
-            if blank_count not in (1, 2):
+            if blank_count<1:
                 raise ValueError('批次向导支持 1 页（单面）或 2 页（双面）试题模板，请先在第 1 步导入试卷。')
             if side in ('backs', 'duplex') and blank_count != 2:
                 raise ValueError('当前试题模板为单面（1 页），无需导入背面。')
             paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
-        if is_photos:
+        if scan:
+            pages=capture(session,paper,side=='duplex')
+        elif is_photos:
             ordered = photo_order(paths)
             pages = read_photos(ordered, paper)
         else:
@@ -753,6 +817,13 @@ def import_pending_pages(session, *, side: str, paths: list[str], is_photos: boo
         with session._lock:
             if not _same_project_target(session, target_project, target_gen, target_pid):
                 raise ProjectConflictError('项目已切换，学生卷导入结果未写入当前项目。')
+            if blank_count>2:
+                from core.long_work import split_books
+                batch,subs=split_books([('整册',pages)],list(range(1,blank_count+1)),blank_count,'多页作业 '+time.strftime('%m%d_%H%M'))
+                session.project['batches'].append(batch)
+                session.project['submissions'].extend(subs)
+                _checkpoint(session)
+                return {'batches': get_batches_state(session),'state': session.state_summary()}
             pending = session.project.setdefault(
                 'pending_scan',
                 {

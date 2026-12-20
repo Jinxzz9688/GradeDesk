@@ -444,6 +444,9 @@ class WorkspaceSession:
             merged_sidecar = (not is_autosave) and (sidecar_sig is not None) and (not notices)
             has_sidecar = (not is_autosave) and (sidecar_sig is not None)
             self.project = data
+            if self.project.pop('card_template',False):
+                is_autosave=True
+                self.project.pop('project_id',None)
             self.path = None if is_autosave else target
             self._review_file_baseline = None if is_autosave else base_sig
             self._review_sidecar_baseline = sidecar_sig if merged_sidecar else None

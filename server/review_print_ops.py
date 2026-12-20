@@ -759,10 +759,10 @@ def save_calibration(session, *, side: int, shifts: list[float]):
 
 
 def run_stat_report(session, *, batch_id: str | None, action: str, path: str | None = None,
-                    answers: bool = True, rates: bool = True, summary: bool = True):
+                    answers: bool = True, rates: bool = True, summary: bool = True, choices=False,attendance=False):
     if action not in ('preview', 'export', 'print'):
         raise ValueError('不支持的讲评卷操作。')
-    options = ReportOptions(answers=answers, rates=rates, summary=summary)
+    options = ReportOptions(answers=answers, rates=rates, summary=summary,choices=choices,attendance=attendance)
     with session._lock:
         batches = session.project.get('batches', [])
         chosen = next((b for b in batches if b['id'] == batch_id), None) if batch_id else None

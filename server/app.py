@@ -67,6 +67,8 @@ class OpenPathBody(BaseModel):
 
 
 class SetupImportBody(BaseModel):
+    scan: bool=False
+    duplex: bool=False
     kind: str = 'blank'
     paths: list[str]
     teacher_reference: bool = False
@@ -75,6 +77,8 @@ class SetupImportBody(BaseModel):
 
 
 class SetupOptionsBody(BaseModel):
+    card_mode: bool|None=None
+    pasted: str|None=None
     teacher_answers: bool | None = None
     instructions: str | None = None
     paper: Any = None
@@ -90,6 +94,7 @@ class BulkConfirmBody(BaseModel):
 
 
 class PendingImportBody(BaseModel):
+    scan: bool=False
     side: str = 'fronts'
     paths: list[str]
     is_photos: bool = False
@@ -180,6 +185,8 @@ class SaveCalibrationBody(BaseModel):
 
 
 class StatReportBody(BaseModel):
+    choices: bool=False
+    attendance: bool=False
     batch_id: str | None = None
     action: str = 'preview'
     path: str | None = None
@@ -413,6 +420,16 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
 
     # ── Step 1: Setup & Analyze ──
 
+    @app.post('/api/scan/stop')
+    def stop_scan():
+        event=getattr(session,'scan_stop',None)
+        if event:event.set()
+        return {'active':bool(event)}
+
+    @app.post('/api/setup/template')
+    def template_save(body: dict):
+        return _run(lambda:wf.save_template(session,body.get('path')))
+
     @app.get('/api/setup/state')
     def setup_state():
         return wf.get_setup_state(session)
@@ -425,7 +442,7 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
             paths=body.paths,
             teacher_reference=body.teacher_reference,
             physical=body.physical,
-            answer_key=body.answer_key,
+            answer_key=body.answer_key,scan=body.scan,duplex=body.duplex,
         ))
 
     @app.delete('/api/setup/pages/{kind}/{index}')
@@ -442,7 +459,7 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
             session,
             teacher_answers=body.teacher_answers,
             instructions=body.instructions,
-            paper=body.paper,
+            paper=body.paper,card_mode=body.card_mode,pasted=body.pasted,
         ))
 
     @app.post('/api/setup/analyze')
@@ -488,7 +505,7 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
     @app.post('/api/batches/pending/import')
     def batches_pending_import(body: PendingImportBody):
         return _run(lambda: wf.import_pending_pages(
-            session, side=body.side, paths=body.paths, is_photos=body.is_photos,
+            session, side=body.side, paths=body.paths, is_photos=body.is_photos,scan=body.scan,
         ))
 
     @app.put('/api/batches/pending/options')
@@ -610,7 +627,7 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
     def print_stat_report(body: StatReportBody):
         return _run(lambda: rp.run_stat_report(
             session, batch_id=body.batch_id, action=body.action, path=body.path,
-            answers=body.answers, rates=body.rates, summary=body.summary,
+            answers=body.answers, rates=body.rates, summary=body.summary, choices=body.choices,attendance=body.attendance,
         ))
 
     @app.post('/api/print/scorecard')
