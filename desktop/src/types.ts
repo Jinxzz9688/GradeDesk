@@ -302,13 +302,13 @@ export interface SetupPageMeta {
   index: number;
   name: string;
   pdf_mm: [number, number] | null;
-  answer_key: boolean;
+  answer_key: boolean; teacher_demo?: boolean;
   answer_mode: string | null;
   paper_reference: boolean;
   teacher_layout: string | null;
 }
 
-export interface SetupState {
+export interface SetupState { card_mode?:boolean;
   blank: SetupPageMeta[];
   context: SetupPageMeta[];
   teacher_answers: boolean;

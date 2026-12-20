@@ -74,6 +74,7 @@ class SetupImportBody(BaseModel):
     teacher_reference: bool = False
     physical: bool = False
     answer_key: bool = False
+    teacher_demo: bool = False
 
 
 class SetupOptionsBody(BaseModel):
@@ -458,7 +459,7 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
             paths=body.paths,
             teacher_reference=body.teacher_reference,
             physical=body.physical,
-            answer_key=body.answer_key,scan=body.scan,duplex=body.duplex,
+            teacher_demo=body.teacher_demo,answer_key=body.answer_key,scan=body.scan,duplex=body.duplex,
         ))
 
     @app.delete('/api/setup/pages/{kind}/{index}')

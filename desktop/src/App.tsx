@@ -248,10 +248,10 @@ export default function App() {
       {/* Dark Brand Sidebar */}
       <aside className="flex w-[224px] shrink-0 flex-col bg-[#0E232B] text-[#D8E6E9] select-none">
         <div className="flex items-center gap-2.5 px-4 pt-5 pb-4">
-          <img src="/logo.png" alt="纸羽" className="h-9 w-9 rounded-lg object-cover shadow-xs" />
+          <img src="./logo.png" alt="纸羽" className="h-9 w-9 rounded-lg object-cover shadow-xs" />
           <div className="min-w-0">
             <div className="truncate text-sm font-bold tracking-wide text-white">纸羽 · GradeDesk</div>
-            <div className="text-[11px] text-[#9AB2B8]">Tauri + Python Core</div>
+            <div className="text-[11px] text-[#9AB2B8]">3.0 · 本地工作台</div>
           </div>
         </div>
 

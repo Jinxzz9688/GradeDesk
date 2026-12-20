@@ -1,4 +1,4 @@
-"""Windows WebView2 host for the same React frontend, plus classic compatibility mode."""
+"""Windows WebView2 host for the same React frontend."""
 import ctypes, multiprocessing, secrets, sys, threading, time, traceback
 from pathlib import Path
 
@@ -50,10 +50,6 @@ def modern():
 if __name__=='__main__':
     multiprocessing.freeze_support()
     try:
-        answer=message('选择本次使用的界面\n\n是  ·  3.0 新界面（文件导入）\n否  ·  经典界面（扫描仪直连、答题卡及完整功能）\n取消  ·  退出\n\n请避免同时打开同一份项目。',35)
-        if answer==6:modern()
-        elif answer==7:
-            from app import run_classic
-            run_classic()
+        modern()
     except Exception:
         message(traceback.format_exc()[-1200:])

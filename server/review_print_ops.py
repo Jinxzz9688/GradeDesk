@@ -781,6 +781,9 @@ def run_stat_report(session, *, batch_id: str | None, action: str, path: str | N
         batches = session.project.get('batches', [])
         chosen = next((b for b in batches if b['id'] == batch_id), None) if batch_id else None
         stats = project_statistics(session.project, [chosen['id']] if chosen else None, chosen['name'] if chosen else ALL_BATCHES)
+        if attendance:
+            from core.project_stats import attendance_summary
+            stats['attendance']=attendance_summary(session.project,session.class_register.list(include_archived=True),[chosen['id']] if chosen else None)
         templates = copy.deepcopy(session.project.get('blank', []))
         if not templates:
             raise ValueError('当前项目还没有空白试题页。')

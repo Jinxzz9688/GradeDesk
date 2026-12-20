@@ -40,6 +40,8 @@ export function Step5PrintView({
 
   // Report options
   const [repAnswers, setRepAnswers] = useState(true);
+  const [repChoices,setRepChoices]=useState(false);
+  const [repAttendance,setRepAttendance]=useState(false);
   const [repRates, setRepRates] = useState(true);
   const [repSummary, setRepSummary] = useState(true);
 
@@ -224,7 +226,7 @@ export function Step5PrintView({
         action,
         path,
         answers: repAnswers,
-        rates: repRates,
+        rates: repRates, choices:repChoices, attendance:repAttendance,
         summary: repSummary,
       });
       onNotify(action === 'preview' ? '已打开讲评卷预览' : action === 'print' ? '讲评卷已发送打印' : `已导出：${res.path}`);
@@ -566,6 +568,12 @@ export function Step5PrintView({
             <label className="flex cursor-pointer items-center gap-1.5">
               <input type="checkbox" checked={repRates} onChange={(e) => setRepRates(e.target.checked)} className="accent-[#0D9488]" />
               印逐题正确率
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={repChoices} onChange={e=>setRepChoices(e.target.checked)} className="accent-teal-600"/>在每个选项前印选择人数
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={repAttendance} onChange={e=>setRepAttendance(e.target.checked)} className="accent-teal-600"/>印未交名单
             </label>
             <label className="flex cursor-pointer items-center gap-1.5">
               <input type="checkbox" checked={repSummary} onChange={(e) => setRepSummary(e.target.checked)} className="accent-[#0D9488]" />

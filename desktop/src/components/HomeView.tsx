@@ -51,7 +51,7 @@ export function HomeView({
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">作业首页</h1>
           <p className="mt-1 text-sm text-slate-500">
-            本地 Python 核心引擎已就绪，数据与旧版项目文件 100% 互通。
+            打开已有项目，或导入试卷开始批改。
           </p>
         </div>
         <div className="flex items-center gap-2.5">

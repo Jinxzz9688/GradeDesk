@@ -51,6 +51,7 @@ def _page_meta(page: dict, index: int) -> dict:
         'name': page.get('name', f'第 {index + 1} 页'),
         'pdf_mm': page.get('pdf_mm'),
         'answer_key': bool(page.get('answer_key')),
+        'teacher_demo': bool(page.get('teacher_demo')),
         'answer_mode': page.get('answer_mode'),
         'paper_reference': bool(page.get('paper_reference')),
         'teacher_layout': page.get('teacher_layout'),
@@ -199,7 +200,7 @@ def get_setup_state(session):
 
 
 def import_setup_files(session, *, kind: str, paths: list[str], teacher_reference: bool = False,
-                       physical: bool = False, answer_key: bool = False, scan=False, duplex=False):
+                       physical: bool = False, answer_key: bool = False, teacher_demo=False, scan=False, duplex=False):
     from server.session import ProjectConflictError
     if kind not in ('blank', 'context'):
         raise ValueError('不支持的导入类型。')
@@ -226,16 +227,25 @@ def import_setup_files(session, *, kind: str, paths: list[str], teacher_referenc
             from core.reference_pair import mark_blank_reference
             for page in pages:
                 mark_blank_reference(page, paper)
+        demo=teacher_demo or (scan and answer_key)
+        if demo:
+            if kind!='context' or not target_project.get('blank'):
+                raise ValueError('先导入空白卡，再添加同版教师示范卡。')
+            if len(pages)!=len(target_project['blank']):
+                raise ValueError('示范卡与空白卡页数不同，请按相同顺序导入一整份示范卡。')
+            answer_key=True
         if answer_key and kind == 'context':
             for page in pages:
                 page['answer_key'] = True
-                page['teacher_demo']=bool(scan)
+                page['teacher_demo']=demo
         with session._lock:
             if not _same_project_target(session, target_project, target_gen, target_pid):
                 raise ProjectConflictError('项目已切换，试卷导入结果未写入当前项目。')
             if kind == 'blank':
                 session._ensure_no_active_project_task('替换试卷模板', exclude=op_token)
                 session.project_generation += 1
+                if target_project.get('card_mode'):
+                    session.project['context']=[p for p in session.project.get('context',[]) if not p.get('answer_key')]
                 session.project['blank'] = pages
                 session.project['questions'] = seed_layout(seeded) if seeded else []
                 session.project['submissions'] = []
@@ -247,6 +257,8 @@ def import_setup_files(session, *, kind: str, paths: list[str], teacher_referenc
                 session.project['teacher_answer_source'] = bool(teacher_reference)
                 _invalidate(session)
             else:
+                if answer_key and target_project.get('card_mode'):
+                    session.project['context']=[p for p in session.project.get('context',[]) if not p.get('answer_key')]
                 session.project.setdefault('context', []).extend(pages)
             _checkpoint(session)
             return {'setup': get_setup_state(session), 'state': session.state_summary()}
@@ -276,7 +288,7 @@ def rotate_setup_page(session, kind: str, index: int):
             raise FileNotFoundError('找不到对应页码。')
         old = pages[index]
         rotated = dict(encode(decode(old)[::-1, ::-1].copy(), old.get('name', f'第 {index + 1} 页')))
-        for keep in ('pdf_mm', 'answer_key', 'answer_mode', 'paper_reference'):
+        for keep in ('pdf_mm', 'answer_key', 'teacher_demo', 'answer_mode', 'paper_reference'):
             if keep in old:
                 rotated[keep] = old[keep]
         pages[index] = rotated
@@ -323,6 +335,9 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
         validate_connection(config, '试题识别模型')
         pages = copy.deepcopy(session.project['blank'])
         context_pages = copy.deepcopy(session.project.get('context', []))
+        demos=[p for p in context_pages if p.get('teacher_demo')]
+        if demos and len(demos)!=len(pages):
+            raise ValueError('示范卡页数不完整，请重新导入。')
         teacher = bool(session.project.get('teacher_answer_source', False))
         note_text = str(session.project.get('teacher_instructions', '')).strip()
         project_snapshot = {**session.project, 'blank': pages}
@@ -352,7 +367,9 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
             source.append(pg)
 
         prompt = ANSWER_PROMPT + '\n教师要求：' + note_text
-        if use_teacher:
+        if demos:
+            prompt+='\n后附教师示范卡与前面的空白卡逐页对应。只转录示范卡上实际填写的答案和涂黑选项，不自行解题。题框以空白卡为准，空白或无法辨认时留空并标记 needs_context。'
+        elif use_teacher:
             prompt += (
                 '\n最高优先级任务：这些试题已由教师填写答案。逐题忠实提取教师填写/勾选/连线的答案，严禁自行解题替换。'
                 '空白或辨认不清则answer为空且needs_context=true，说明原因。rubric记录可执行评分规则，不写“待确认”。'

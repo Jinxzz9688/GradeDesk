@@ -122,7 +122,7 @@ export function Step3GradingView({
     );
   }, [activeBatch]);
 
-  async function handlePendingImport(side: 'fronts' | 'backs' | 'duplex', isPhotos = false) {
+  async function handlePendingImport(side: 'fronts' | 'backs' | 'duplex', isPhotos = false, scan = false) {
     const title =
       side === 'duplex'
         ? '选择双面交替 PDF（正1、背1、正2、背2…）'
@@ -132,15 +132,18 @@ export function Step3GradingView({
             ? '选择学生卷正面 PDF 或图片'
             : '选择学生卷背面 PDF 或图片';
     const exts = side === 'duplex' ? ['pdf'] : isPhotos ? ['jpg', 'jpeg', 'png'] : ['pdf', 'png', 'jpg', 'jpeg'];
-    const paths = await pickOpenFiles(title, exts);
-    if (paths.length === 0) return;
+    const booklet=(data?.blank_count??0)>2;
+    if(booklet&&!window.confirm('将按每份 '+data?.blank_count+' 页连续分组并直接建立批次。请确保每份页数和顺序一致。'))return;
+    const paths = scan?[]:await pickOpenFiles(title, exts);
+    if (!scan && paths.length === 0) return;
     setBusy(true);
     setError(null);
     try {
-      const res = await api.importPendingPages({ side, paths, is_photos: isPhotos });
+      const res = await api.importPendingPages({ scan, side, paths, is_photos: isPhotos });
       setData(res.batches);
       onStateChange(res.state);
       setImgVersion((v) => v + 1);
+      if(booklet){setWizardOpen(false);onNotify("已按模板页数建立多页批次");return}
       onNotify(`已导入待配对页（正面 ${res.batches.pending.front_count} 张${res.batches.pending.duplex ? ` · 背面 ${res.batches.pending.back_count} 张` : ''}）`);
     } catch (e) {
       setError((e as Error).message);
@@ -240,6 +243,7 @@ export function Step3GradingView({
   }
 
   async function handleGrade(singleOnly: boolean) {
+    if(!data?.layout_approved){onNotify('批改前，请先核对并确认所有题框');onGoStep(1);return}
     if (!activeBatch) return;
     if (!state.model_configured) {
       onOpenModels();
@@ -456,7 +460,7 @@ export function Step3GradingView({
           <h2 className="text-base font-semibold text-slate-900">尚未导入学生作业批次</h2>
           <p className="max-w-md text-sm text-slate-500">
             {data?.blank_count
-              ? `当前试题模板为 ${data.blank_count} 页（${data.blank_count === 2 ? '双面' : '单面'}）。点击下方按钮导入整班 PDF 或照片并自动配对。`
+              ? `当前试题模板为 ${data.blank_count} 页（${data.blank_count > 2 ? '按册分组' : data.blank_count === 2 ? '双面' : '单面'}）。点击下方按钮导入整班 PDF 或照片并自动配对。`
               : '请先在第 1 步导入空白试卷或教师手写答案卷。'}
           </p>
           {data && data.blank_count > 0 && (
@@ -696,7 +700,7 @@ export function Step3GradingView({
             : '单面作业可直接导入整叠 PDF 或按文件名排序的照片。'
         }
         widthClass="max-w-4xl"
-        onClose={() => setWizardOpen(false)}
+        onClose={() => !busy && setWizardOpen(false)}
         footer={
           <>
             {data?.pending.active && (
@@ -764,6 +768,9 @@ export function Step3GradingView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button className="rounded-lg border border-slate-300 px-3 py-2 text-sm" disabled={busy} onClick={()=>void handlePendingImport('fronts',false,true)}>单面扫描</button>
+            {data?.pending.duplex&&<button className="rounded-lg border border-slate-300 px-3 py-2 text-sm" disabled={busy} onClick={()=>void handlePendingImport('duplex',false,true)}>双面扫描</button>}
+            {busy&&<button className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700" onClick={()=>void api.stopScan().catch(e=>setError(e.message))}>停止扫描</button>}
             {data?.pending.duplex && (
               <button
                 type="button"
