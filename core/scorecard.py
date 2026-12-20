@@ -32,7 +32,8 @@ def collect(project,batch,room):
     rates=[sum(t[3][j] for t in rows)/len(rows) for j in range(len(qs))]
     return rows,tail,rates
 
-def render(project,batch,room,paper):
+def render(project,batch,room,paper,title=None):
+    title=' '.join((title or batch.get('name') or '').split())
     rows,tail,rates=collect(project,batch,room)
     doc=fitz.open()
     pg=doc.new_page(width=paper[0]*72/25.4,height=paper[1]*72/25.4)
@@ -71,7 +72,7 @@ def render(project,batch,room,paper):
         if v:pg.draw_polyline([(x-z*.58,y),(x-z*.2,y+z*.4),(x+z*.58,y-z*.44)],width=.98,color=(.16,)*3,lineCap=1,lineJoin=1)
         if v==.5:line(x,y-z*.5,x+z*.5,y,.15,1)
     rect(L,19,3,17,.16)
-    txt(L+10,27,room['name'].removesuffix('班')+' 班   作业成绩单',14,True,0,(R-L)*.48)
+    txt(L+10,27,room['name'].removesuffix('班')+' 班   '+title+' 作业成绩单',14,True,0,(R-L)*.48)
     txt(R,28,f'{len(rows)} 份   /   满分 {len(rates)} 分   /   平均 {sum(r[0] for r in rows)/len(rows):.2f} 分',9,True,1,(R-L)*.48)
     txt(L,49,'按总分从高到低排列，同分按原卷顺序排列',8,False,0,(R-L)*.53)
     for i,(v,t) in enumerate([(1,'正确'),(.5,'半对'),(0,'错误')]):

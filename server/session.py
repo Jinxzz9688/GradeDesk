@@ -924,6 +924,14 @@ class WorkspaceSession:
         with self._lock:
             self.local_preferences.save_equipment(cleaned_items, size)
             if isinstance(devices, dict) and devices:
+                if devices.get('printer_name') and not devices.get('print_exe'):
+                    prefs=self.local_preferences
+                    bridge=prefs.printer_bridge()
+                    if bridge:
+                        devices={**devices,'print_exe':bridge}
+                    else:
+                        prefs._update(pdf_printer=devices['printer_name'])
+                        prefs.devices['printer_name']=devices['printer_name']
                 self.local_preferences.save_devices(devices)
             self.equipment = {'items': cleaned_items, 'paper': size[:]}
             if not self.path and not self.project.get('blank') and not self.project.get('submissions'):

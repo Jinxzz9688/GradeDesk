@@ -53,6 +53,10 @@ def targets(paper):
     return [(x,y) for y in (top,h-top) for x in (x0,w-x0)]+[(x0+19,top)]
 
 
+def ruler_mm(paper):
+    return min(100,int(min(paper)*.60))
+
+
 def make_sheet(paper):
     folder=default_print_dir()
     folder.mkdir(parents=True,exist_ok=True)
@@ -64,6 +68,19 @@ def make_sheet(paper):
         for x,y in targets(paper):
             pg.draw_circle((x*mm,y*mm),3*mm,color=None,fill=(0,0,0))
         pg.insert_text((min(17,w*.1)*mm,inset(h)*.48*mm),f'GradeDesk   TOP   /   {w:g} x {h:g} mm   /   100%',fontsize=min(10,w/14))
+        # Keep the rulers connected and distinct from the five isolated dots.
+        length=ruler_mm(paper)
+        x,y=w/2,h/2
+        def line(a,b,c,d):
+            pg.draw_line((a*mm,b*mm),(c*mm,d*mm),width=.65)
+        line(x-length/2,y,x+length/2,y)
+        line(x,y-length/2,x,y+length/2)
+        for sign in (-1,1):
+            xx,yy=x+sign*length/2,y+sign*length/2
+            line(xx,y-2,xx,y+2)
+            line(x-2,yy,x+2,yy)
+        pg.insert_text(((x+3)*mm,(y-3)*mm),f'{length} mm',fontsize=9)
+        pg.insert_text(((x+3)*mm,(y+length*.35)*mm),f'{length} mm',fontsize=9)
         prepare_print_pdf(doc,paper)
         doc.save(path)
     return path

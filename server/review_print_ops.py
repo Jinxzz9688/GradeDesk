@@ -809,7 +809,7 @@ def run_stat_report(session, *, batch_id: str | None, action: str, path: str | N
     return {'path': str(target), 'detail': detail}
 
 
-def run_scorecard(session, *, batch_id: str, action: str, path: str | None = None):
+def run_scorecard(session, *, title='', batch_id: str, action: str, path: str | None = None):
     if action not in ('preview', 'export', 'print'):
         raise ValueError('不支持的成绩单操作。')
     with session._lock:
@@ -821,7 +821,7 @@ def run_scorecard(session, *, batch_id: str, action: str, path: str | None = Non
             raise ValueError('本机找不到该班级的花名册。')
         paper = session.project.setdefault('settings', {}).get('paper') or session.equipment['paper']
         dev = _device_settings(session)
-        pdf_bytes = render_scorecard(session.project, batch, room, paper)
+        pdf_bytes = render_scorecard(session.project, batch, room, paper, title)
 
     if action == 'export':
         if not path:
@@ -932,3 +932,69 @@ def export_learning_csv(session, *, class_id: str, student_id: str | None, path:
     target.parent.mkdir(parents=True, exist_ok=True)
     write_learning_csv(target, records, scope=scope)
     return {'path': str(target)}
+
+
+def paper_setup(session,action,side,path,batch_id):
+    from core.paper_setup import make_sheet,read_calibration,profile
+    from core.engine import load_pages
+    from core.print_reframe import batch_frame,batch_sheets,update_print_frames
+    if side not in (1,2):
+        raise ValueError('请选择正面或背面。')
+    with session._lock:
+        project=session.project
+        paper=project['settings'].get('paper') or session.equipment['paper']
+        dev=_device_settings(session)
+        if action=='sheet':
+            open_path(make_sheet(paper))
+            return {'message':'已打开五点校准纸，请按实际大小打印。'}
+        if action=='measure' and path:
+            values=read_calibration(load_pages(path),paper)
+            profile(dev,0,paper,values)
+            project['settings'].setdefault('print_geometry',{}).pop(str(side),None)
+            message='已保存本机校准，上下偏差（毫米） '+str(values[:4])
+        elif action in ('match','reset') and batch_id:
+            frame=batch_frame(project,batch_id,side,paper) if action=='match' else None
+            update_print_frames(project,batch_id,side,list(batch_sheets(project,batch_id,side)),frame)
+            message=('本面已恢复模板比例' if not frame else
+                     f"本面已匹配实扫纸面，横向 {frame['matrix'][0][0]:.1%}，纵向 {frame['matrix'][1][1]:.1%}。请先试印一张。")
+        else:
+            raise ValueError('请选择校准文件或作业批次。')
+        _checkpoint(session)
+        return {'message':message,'print':get_print_state(session,batch_id or None),'state':session.state_summary()}
+
+
+def device_sheet(session, action, size, printer, path=None, measured=False):
+    from core.equipment import paper_mm
+    from core.paper_setup import make_sheet, read_calibration, profile, ruler_mm
+    from core.engine import load_pages
+    from server.workflow_ops import capture
+    paper = paper_mm(size)
+    with session._lock:
+        dev = dict(session.local_preferences.devices, printer_name=printer.strip())
+    result = dict(length=ruler_mm(paper), calibrated=profile(dev,0,paper) is not None)
+    if action == 'status':
+        return result
+    if action in ('print','export'):
+        if action == 'export':
+            if not path or Path(path).suffix.lower() != '.pdf':
+                raise ValueError('请选择 PDF 保存路径。')
+            Path(path).write_bytes(make_sheet(paper).read_bytes())
+        else:
+            print_pdf(session.local_preferences.printer_bridge(),printer.strip(),make_sheet(paper),paper,mode='simplex')
+        return result
+    if action not in ('scan','import') or not measured:
+        raise ValueError('请先确认测试纸横纵两条线的长度。')
+    if action == 'import' and not path:
+        raise ValueError('请选择扫描后的校准纸。')
+    if action == 'import' and path.lower().endswith('.pdf'):
+        import fitz
+        with fitz.open(path) as pdf:
+            if any('GradeDesk   TOP' in page.get_text() and not page.get_images() for page in pdf):
+                raise ValueError('这是未扫描的测试纸。请先打印并扫描，再导入扫描件。')
+    pages = capture(session,paper,False) if action == 'scan' else load_pages(path)
+    values = read_calibration(pages,paper)
+    with session._lock:
+        if dev.get('scanner_profile') != session.local_preferences.devices.get('scanner_profile'):
+            raise ValueError('扫描设备已变更，请重新校准。')
+        profile(dev,0,paper,values)
+    return dict(result,calibrated=True,shifts=values)

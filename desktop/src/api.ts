@@ -417,6 +417,14 @@ export const api = {
     }),
   confirmPrintJob: (jobId: string) =>
     request<{ print: PrintState; state: WorkspaceState }>(`/api/print/jobs/${jobId}/confirm`, { method: 'POST' }),
+  deviceSheet: (action:string,paper:string,printer:string,path?:string|null,measured=false) =>
+    request<{length:number;calibrated:boolean;shifts?:number[]}>('/api/settings/device-sheet', {
+      method:'POST',body:JSON.stringify({action,paper,printer,path,measured}),
+    }),
+  paperSetup: (action: string, side: number, batch_id: string, path?: string | null) =>
+    request<{ message: string; print?: PrintState; state?: WorkspaceState }>('/api/print/paper-setup', {
+      method: 'POST', body: JSON.stringify({action,side,batch_id,path}),
+    }),
   calibrationProbe: (direct_print: boolean) =>
     request<{ path: string }>('/api/print/calibration/probe', { method: 'POST', body: JSON.stringify({ direct_print }) }),
   saveCalibration: (side: number, shifts: [number, number, number, number]) =>
@@ -432,7 +440,7 @@ export const api = {
     rates?: boolean; choices?:boolean; attendance?:boolean;
     summary?: boolean;
   }) => request<{ path: string; detail: Record<string, unknown> }>('/api/print/report', { method: 'POST', body: JSON.stringify(body) }),
-  scorecard: (body: { batch_id: string; action: 'preview' | 'export' | 'print'; path?: string | null }) =>
+  scorecard: (body: { title: string; batch_id: string; action: 'preview' | 'export' | 'print'; path?: string | null }) =>
     request<{ path: string }>('/api/print/scorecard', { method: 'POST', body: JSON.stringify(body) }),
   exportStatsCsv: (batch_id: string | null, path: string) =>
     request<{ path: string }>('/api/print/export-stats-csv', { method: 'POST', body: JSON.stringify({ batch_id, path }) }),

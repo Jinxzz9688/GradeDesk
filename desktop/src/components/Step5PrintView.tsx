@@ -48,7 +48,7 @@ export function Step5PrintView({
   // Calibration modal
   const [calOpen, setCalOpen] = useState(false);
   const [calSide, setCalSide] = useState(1);
-  const [calShifts, setCalShifts] = useState<[string, string, string, string]>(['0', '0', '0', '0']);
+
 
   // Archive modal
   const [archiveOpen, setArchiveOpen] = useState(false);
@@ -73,20 +73,6 @@ export function Step5PrintView({
   useEffect(() => {
     void load(batchId || undefined);
   }, [load, state.project.id, state.project.revision]);
-
-  useEffect(() => {
-    const face = data?.faces.find((f) => f.side === calSide);
-    if (face?.calibration && face.calibration.length >= 4) {
-      setCalShifts([
-        String(face.calibration[0]),
-        String(face.calibration[1]),
-        String(face.calibration[2]),
-        String(face.calibration[3]),
-      ]);
-    } else {
-      setCalShifts(['0', '0', '0', '0']);
-    }
-  }, [calSide, data, calOpen]);
 
   async function runAction(fn: () => Promise<void>) {
     setBusy(true);
@@ -199,21 +185,6 @@ export function Step5PrintView({
     });
   }
 
-  async function handleSaveCalibration() {
-    const nums = calShifts.map((s) => Number(s));
-    if (nums.some((n) => Number.isNaN(n))) {
-      setError('请输入有效的毫米数字（范围 -25 到 25）。');
-      return;
-    }
-    await runAction(async () => {
-      const res = await api.saveCalibration(calSide, nums as [number, number, number, number]);
-      setData(res.print);
-      onStateChange(res.state);
-      setCalOpen(false);
-      onNotify(`已保存${calSide === 1 ? '正面' : '背面'}套印校准参数`);
-    });
-  }
-
   async function handleStatReport(action: 'preview' | 'export' | 'print') {
     let path: string | null = null;
     if (action === 'export') {
@@ -233,15 +204,31 @@ export function Step5PrintView({
     });
   }
 
+  const [scoreAction,setScoreAction] = useState<'preview'|'export'|'print'|null>(null);
+  const [scoreTitle,setScoreTitle] = useState('');
+  function askTitle(action:'preview'|'export'|'print') {
+    setScoreTitle(activeBatch?.name || '');
+    setScoreAction(action);
+  }
+  async function setupPaper(action:string) {
+    await runAction(async()=>{
+      const res=await api.paperSetup(action,calSide,batchId || '');
+      if(res.print) setData(res.print);
+      if(res.state) onStateChange(res.state);
+      setCalOpen(false);
+      onNotify(res.message);
+    });
+  }
   async function handleScorecard(action: 'preview' | 'export' | 'print') {
     if (!batchId) return;
     let path: string | null = null;
     if (action === 'export') {
-      path = await pickSaveFile('导出班级成绩单 PDF', '班级成绩单.pdf', ['pdf']);
+      path = await pickSaveFile('导出班级成绩单 PDF', scoreTitle.trim().replace(/[\\/:*?\x22<>|]/g,'_')+'成绩单.pdf', ['pdf']);
       if (!path) return;
     }
     await runAction(async () => {
-      const res = await api.scorecard({ batch_id: batchId, action, path });
+      const res = await api.scorecard({ batch_id: batchId, action, path, title: scoreTitle.trim() });
+      setScoreAction(null);
       onNotify(action === 'preview' ? '已打开成绩单预览' : action === 'print' ? '成绩单已发送打印' : `已导出：${res.path}`);
     });
   }
@@ -293,11 +280,11 @@ export function Step5PrintView({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => setCalOpen(true)}
+            onClick={() => {setCalSide(1); setCalOpen(true);}}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             <SlidersHorizontal className="h-3.5 w-3.5 text-teal-600" />
-            套印校准
+            纸张与套印校准
           </button>
           <button
             type="button"
@@ -415,7 +402,7 @@ export function Step5PrintView({
               </span>
             </div>
             <p className="mt-1 text-xs text-slate-500">
-              首次套印请先点右上角「套印校准」并在复印件上按实际大小 100% 试印一张。
+              首次使用此纸型请到「设备与纸张」校准，正反面共用。请在复印件上按实际大小试印一张。
             </p>
 
             {activeBatch?.duplex && (() => {
@@ -601,7 +588,7 @@ export function Step5PrintView({
             <button
               type="button"
               disabled={busy || !activeBatch?.classroom}
-              onClick={() => void handleScorecard('preview')}
+              onClick={() => askTitle('preview')}
               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
             >
               预览成绩单
@@ -609,10 +596,14 @@ export function Step5PrintView({
             <button
               type="button"
               disabled={busy || !activeBatch?.classroom}
-              onClick={() => void handleScorecard('export')}
+              onClick={() => askTitle('export')}
               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
             >
               导出成绩单 PDF
+            </button>
+            <button type="button" disabled={busy || !activeBatch?.classroom || !data?.printer_ready}
+              className="rounded-lg border px-3 py-1.5 text-xs disabled:opacity-40" onClick={()=>askTitle('print')}>
+              打印成绩单
             </button>
             <button
               type="button"
@@ -752,94 +743,25 @@ export function Step5PrintView({
         </div>
       )}
 
+      <Modal open={!!scoreAction} title="确认成绩单上的作业名称" onClose={()=>setScoreAction(null)}
+        footer={<button disabled={busy || !scoreTitle.trim()} className="rounded-lg bg-teal-600 px-4 py-2 text-white disabled:opacity-40"
+          onClick={()=>scoreAction && void handleScorecard(scoreAction)}>
+          {scoreAction==='print'?'确认打印':scoreAction==='export'?'确认导出':'确认预览'}</button>}>
+        <label>作业名称（可修改）<input className="my-3 w-full rounded border p-2" maxLength={48}
+          value={scoreTitle} onChange={e=>setScoreTitle(e.target.value)} /></label>
+        <button className="text-sm text-teal-700" onClick={()=>setScoreTitle(activeBatch?.name || '')}>使用批次名</button>
+      </Modal>
       {/* Calibration Modal */}
       <Modal
         open={calOpen}
-        title="打印测试纸与套印校准"
-        subtitle={
-          data
-            ? `纸型 ${data.paper[0]} × ${data.paper[1]} mm · 十字中心距左边 ${data.paper[0] / 2} mm，距顶/底边 ${data.inset_mm} mm`
-            : undefined
-        }
-        onClose={() => setCalOpen(false)}
-        footer={
-          <>
-            <button
-              type="button"
-              onClick={() => setCalOpen(false)}
-              className="rounded-lg border border-slate-300 bg-white px-4 py-1.5 text-sm font-medium text-slate-700"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleSaveCalibration()}
-              className="rounded-lg bg-[#0D9488] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E]"
-            >
-              保存校准补偿
-            </button>
-          </>
-        }
-      >
+        title="本批原卷缩放与纸张校准" onClose={()=>setCalOpen(false)}>
         <div className="space-y-4 text-sm">
-          <p className="text-xs leading-relaxed text-slate-600">
-            先按 100% 实际大小打印测试纸，量取十字中心偏差（实测减目标）：偏右/偏下填正数，偏左/偏上填负数，单位 mm。
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void runAction(async () => { await api.calibrationProbe(false); onNotify('已打开测试纸 PDF'); })}
-              className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
-              预览两张测试纸 PDF
-            </button>
-            <button
-              type="button"
-              disabled={busy || !data?.printer_ready}
-              onClick={() => void runAction(async () => { await api.calibrationProbe(true); onNotify('测试纸已提交打印'); })}
-              className="rounded-lg bg-[#0E232B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45] disabled:opacity-40"
-            >
-              直接打印测试纸
-            </button>
-          </div>
-
-          <div className="flex gap-2">
-            {[1, 2].map((s) => (
-              <button
-                key={s}
-                type="button"
-                onClick={() => setCalSide(s)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
-                  calSide === s ? 'bg-[#0D9488] text-white' : 'bg-slate-100 text-slate-600'
-                }`}
-              >
-                {s === 1 ? '正面校准' : '背面单独校准'}
-              </button>
-            ))}
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            {(['上方 X (mm)', '上方 Y (mm)', '下方 X (mm)', '下方 Y (mm)'] as const).map((label, idx) => (
-              <div key={label}>
-                <label className="mb-1 block text-xs font-medium text-slate-600">{label}</label>
-                <input
-                  type="number"
-                  step="0.5"
-                  value={calShifts[idx]}
-                  onChange={(e) =>
-                    setCalShifts((prev) => {
-                      const next = [...prev] as [string, string, string, string];
-                      next[idx] = e.target.value;
-                      return next;
-                    })
-                  }
-                  className="w-full rounded-lg border border-slate-200 px-3 py-1.5 font-mono text-sm outline-none focus:border-teal-500"
-                />
-              </div>
-            ))}
-          </div>
+          <button className="rounded bg-teal-700 px-4 py-2 text-white" onClick={()=>{setCalOpen(false);onOpenEquipment();}}>打开设备与纸张 · 一次校准正反面</button>
+          <p>仅当本批原卷经过缩印，且扫描保留整张纸边，才需额外匹配本批版面。此操作替换所选面的纸面基准，不改变设备校准。</p>
+          {activeBatch?.duplex && <select value={calSide} onChange={e=>setCalSide(Number(e.target.value))}>
+            <option value={1}>匹配正面版式</option><option value={2}>匹配背面版式</option></select>}
+          <button disabled={busy||!batchId} className="mx-4 font-bold text-teal-800" onClick={()=>void setupPaper('match')}>匹配本批实扫纸面</button>
+          <button disabled={busy||!batchId} onClick={()=>void setupPaper('reset')}>恢复模板比例</button>
         </div>
       </Modal>
 

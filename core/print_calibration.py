@@ -52,12 +52,16 @@ def _face_calibration(settings,side,paper):
         from core.paper_setup import profile
         return profile(settings,side,paper)
     shifts=data.get('shifts')
-    if not isinstance(shifts,list) or len(shifts)!=4:return None
-    return output_calibration(*shifts,paper)
+    if not isinstance(shifts,list) or len(shifts) not in (4,6):return None
+    return validate_profile(shifts,paper)
 
 
 def calibration_source(settings,side,paper):
     """Only fall back when no matching face-specific calibration exists."""
+    from core.paper_setup import profile
+    # Shared measurements take precedence over old face-specific project shifts.
+    shared=profile(settings,0,paper)
+    if shared is not None:return 1,shared
     for face in (side,3-side) if side in (1,2) else (side,):
         shifts=_face_calibration(settings,face,paper)
         if shifts is not None:return face,shifts

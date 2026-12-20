@@ -383,33 +383,51 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
         layout_key = config.get('key') if uses_dashscope_official(config.get('url')) else None
 
         records = []
-        report('正在发送试卷给模型识别题目与参考答案…', 0.15)
-        obj = generate(config, layout_key, prompt, source, n, records.append, lambda msg: report(msg, 0.45))
-        if cancel.is_set():
-            return None
-        work_data = obj.pop('_vision_work', None)
-        report('正在映射题目坐标与书写框…', 0.72)
-        obj['questions'] = map_answer_geometry(obj['questions'], pages)
-        if not use_teacher:
-            obj['questions'] = apply_native_pages(obj['questions'], pages)
-            obj['questions'], _ = split_comparison_rows(obj['questions'], pages[:n], lambda msg: report(msg, 0.8))
-        obj['questions'], obj['layout_report'], summary = primary_layout(
-            obj['questions'], pages, work_data, lambda msg: report(msg, 0.9),
-            use_teacher, aligned_samples(project_snapshot) if use_teacher else None,
-        )
-        if card:
-            from core.card_layout import merge_answers,locate,check_key
-            from core.geometry import decode
-            if project_snapshot.get('questions'):
-                obj['questions']=merge_answers(copy.deepcopy(project_snapshot['questions']),obj['questions'])
-            keys=[pg for pg in context_pages if pg.get('teacher_demo')]
-            for side,pg in enumerate(pages,1):
-                items=[q for q in obj['questions'] if q['page']==side]
-                if not project_snapshot.get('questions'):locate(decode(pg),items)
-                if len(keys)==n:check_key(decode(keys[side-1]),items,external=True)
-                elif use_teacher:check_key(decode(pg),items)
-        if summary:
-            obj['notes'] = (obj.get('notes') or '') + '\n' + summary
+        direct = card and demos and project_snapshot.get('questions')
+        try:
+            if direct:
+                from core.demo_answers import read_demo
+                obj = read_demo(config, project_snapshot['questions'], demos, records.append, report, cancel, note_text)
+                if cancel.is_set():
+                    return None
+                use_teacher = False
+            else:
+                report('正在发送试卷给模型识别题目与参考答案…', 0.15)
+                obj = generate(config, layout_key, prompt, source, n, records.append, lambda msg: report(msg, 0.45))
+                if cancel.is_set():
+                    return None
+                work_data = obj.pop('_vision_work', None)
+                report('正在映射题目坐标与书写框…', 0.72)
+                obj['questions'] = map_answer_geometry(obj['questions'], pages)
+                if not use_teacher:
+                    obj['questions'] = apply_native_pages(obj['questions'], pages)
+                    obj['questions'], _ = split_comparison_rows(obj['questions'], pages[:n], lambda msg: report(msg, 0.8))
+                obj['questions'], obj['layout_report'], summary = primary_layout(
+                    obj['questions'], pages, work_data, lambda msg: report(msg, 0.9),
+                    use_teacher, aligned_samples(project_snapshot) if use_teacher else None,
+                )
+                if card:
+                    from core.card_layout import merge_answers,locate,check_key
+                    from core.geometry import decode
+                    if project_snapshot.get('questions'):
+                        obj['questions']=merge_answers(copy.deepcopy(project_snapshot['questions']),obj['questions'])
+                    keys=[pg for pg in context_pages if pg.get('teacher_demo')]
+                    for side,pg in enumerate(pages,1):
+                        items=[q for q in obj['questions'] if q['page']==side]
+                        if not project_snapshot.get('questions'):locate(decode(pg),items)
+                        if len(keys)==n:check_key(decode(keys[side-1]),items,external=True)
+                        elif use_teacher:check_key(decode(pg),items)
+                if summary:
+                    obj['notes'] = (obj.get('notes') or '') + '\n' + summary
+
+        except Exception as exc:
+            with session._lock:
+                if records and _same_project_target(session, target_project, target_gen, target_pid):
+                    session.project.setdefault('records', []).extend(records)
+                    _checkpoint(session)
+            if direct and isinstance(exc, ValueError):
+                raise ValueError(f"教师示范卡 · {config['model']}：{exc}") from exc
+            raise
 
         with session._lock:
             if not _same_project_target(session, target_project, target_gen, target_pid):
@@ -432,7 +450,8 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
                     target['report_teacher_sheet'] = True
                 elif not target.get('paper_reference') and not target.get('report_teacher_sheet'):
                     target['clean_reference'] = {k: v for k, v in target.items() if k != 'clean_reference'}
-            session.project.pop('teacher_layout_approval', None)
+            if not direct:
+                session.project.pop('teacher_layout_approval', None)
             _invalidate(session)
             _checkpoint(session)
             return {'question_count': len(session.project['questions'])}
@@ -1073,7 +1092,13 @@ def start_auto_pair_task(session, tasks, batch_id: str, *, online: bool = False,
     def work(report, cancel):
         report(f'正在{"联网" if remote else "本机离线"}识别 {len(frozen)} 份卷头…', 0.2)
         logs = []
-        data = read_headers(frozen, template, questions, aligned, remote=remote, record=logs.append,
+        def log_header(entry):
+            logs.append(entry)
+            n=len(logs)
+            total=len(frozen)
+            msg=f'卷头识别已响应 {n}/{total}' if n<=total else f'正在复读未匹配卷头 · 第 {n-total} 份'
+            report(msg, .2+.7*min(n,total)/total)
+        data = read_headers(frozen, template, questions, aligned, remote=remote, record=log_header,
                             students=students, reserved=reserved)
         if cancel.is_set():
             return None

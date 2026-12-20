@@ -56,8 +56,8 @@ def register_corner_fiducials(template, scan):
         zones = [
             (0, int(ih * .12), 0, int(iw * .18)),           # top-left
             (0, int(ih * .12), int(iw * .82), iw),          # top-right
-            (int(ih * .88), ih, 0, int(iw * .18)),          # bottom-left
-            (int(ih * .88), ih, int(iw * .82), iw),         # bottom-right
+            (int(ih * .83), ih, 0, int(iw * .18)),          # bottom-left
+            (int(ih * .83), ih, int(iw * .82), iw),         # bottom-right
         ]
         pts = []
         sizes = []
@@ -70,7 +70,7 @@ def register_corner_fiducials(template, scan):
                 cx, cy, cb, cd = cv2.boundingRect(c)
                 area = cv2.contourArea(c)
                 # Typical answer-sheet corner block: solid dark rectangle/square
-                if not (.008 * iw <= cb <= .06 * iw and .003 * ih <= cd <= .035 * ih and .7 <= cb / max(1, cd) <= 4.5):
+                if not (.008 * iw <= cb <= .09 * iw and .003 * ih <= cd <= .035 * ih and .7 <= cb / max(1, cd) <= 6.0):
                     continue
                 if area < .72 * cb * cd:
                     continue
@@ -200,12 +200,18 @@ def prepare_submission(templates,submission,questions,progress=lambda _:None):
         relevant=[q for q in questions if q['page']==side]
         arrays=decode(basis),decode(scan)
         coverage_basis=arrays[0] if template.get('teacher_layout') or basis is template else template
+        card=any(q.get('omr_boxes') for q in relevant)
         def feed_align(basis,scan):
             a,b=arrays
             h,w=a.shape[:2];sh,sw=b.shape[:2]
             reasons=[]
             def approved_candidate(reg):
-                aligned,checked=refine_alignment(basis,scan,reg,relevant,arrays=arrays,raw=True)
+                dense=card and reg.get('inliers',0)>=30
+                try:
+                    aligned,checked=refine_alignment(basis,scan,reg,relevant,arrays=arrays,raw=True,dense=dense)
+                except ValueError:
+                    if not dense:raise
+                    aligned,checked=refine_alignment(basis,scan,reg,relevant,arrays=arrays,raw=True)
                 check_coverage(coverage_basis,aligned,checked,relevant)
                 return aligned,checked
             # Same paper dimensions give a second rough seed when a distorted
@@ -227,7 +233,8 @@ def prepare_submission(templates,submission,questions,progress=lambda _:None):
             raise ValueError(next((r for r in reasons if '超出扫描范围' in r),
                                   next((r for r in reasons if '试题' in r),reasons[0])))
         faults=[]
-        for method in (register_corner_fiducials,register_clean,register,register_print_tiles,feed_align):
+        methods=(register_corner_fiducials,register_clean,register,register_print_tiles)
+        for method in ((feed_align,)+methods if card else methods+(feed_align,)):
             try:
                 aligned,reg=(method(basis,scan,arrays=arrays) if method is register_clean
                              else method(arrays[0],arrays[1]) if method is register_corner_fiducials
@@ -266,6 +273,16 @@ def prepare_submission(templates,submission,questions,progress=lambda _:None):
     return prepared
 
 
+def _label_header(template):
+    # Cached printed labels work even on worksheets without horizontal rules.
+    rows=(template.get('local_ocr') or {}).get('rows',[])
+    boxes=[r['box'] for r in rows if valid_box(r.get('box')) and r['box'][1]<.28
+           and str(r.get('text','')).strip(' ：:').replace(' ','') in ('姓名','名字','学号','座号')]
+    if boxes and max(b[3] for b in boxes)-min(b[1] for b in boxes)<.075:
+        return [0,max(0,min(b[1] for b in boxes)-.035),1,min(1,max(b[3] for b in boxes)+.035)]
+    return None
+
+
 def roster_front(template, submission, questions, aligned=None):
     """Use verified template coordinates if available; raw front is a local fallback."""
     from core.geometry import encode
@@ -276,6 +293,14 @@ def roster_front(template, submission, questions, aligned=None):
     raw = submission['pages'][submission['mapping'].index(1)]
     if raw.get('scan_policy')=='rescan':
         raise ValueError('正面尺寸异常，补扫后再识别卷头')
+    if aligned is None and template and not template.get('header_box') and any(q.get('omr_boxes') for q in questions):
+        # A readable header does not depend on the grading alignment passing.
+        from core.card_layout import header_region
+        image=decode(raw)
+        detected=header_region(image)
+        if valid_box(detected):
+            h,w=image.shape[:2]
+            return encode(image[int(detected[1]*h):round(detected[3]*h)], '卷头姓名与学号')
     if aligned is None and template:
         try:
             aligned, _ = prepare_submission([template], {'mapping':[1], 'pages':[raw]},
@@ -288,7 +313,10 @@ def roster_front(template, submission, questions, aligned=None):
         # A labeled name/number row may be below a multi-line title.
         if template and aligned is not None and not template.get('header_box'):
             from core.card_layout import header_region
-            box=header_region(decode(template)) or box
+            box=header_region(decode(template)) or _label_header(template) or box
+        elif template and aligned is None:
+            from core.card_layout import header_region
+            box=header_region(decode(raw)) or header_region(decode(template)) or _label_header(template) or box
     image = decode(aligned if aligned is not None else raw)
     h,w = image.shape[:2]
     x,y,u,v = box

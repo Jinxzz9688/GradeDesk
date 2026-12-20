@@ -16,7 +16,7 @@
 
 ## 教师下载与使用（Windows 64 位）
 
-**完整解压，双击运行，无需安装 Python。** [下载 Windows Beta 27 ZIP](https://github.com/edyeen/GradeDesk/releases/download/v2.0.0-beta.27/GradeDesk-2.0.0-beta.27-Windows-x64.zip) · [全部版本与更新说明](https://github.com/edyeen/GradeDesk/releases) · [教师操作指南](先读这里.md)
+**完整解压，双击运行，无需安装 Python。** [下载 3.0 第七次预览版（Windows 64 位）](https://github.com/edyeen/GradeDesk/releases/download/v3.0.0-alpha.7/GradeDesk-3.0.0-alpha.7-Windows-x64.zip) · [下载 Windows Beta 27 ZIP](https://github.com/edyeen/GradeDesk/releases/download/v2.0.0-beta.27/GradeDesk-2.0.0-beta.27-Windows-x64.zip) · [全部版本与更新说明](https://github.com/edyeen/GradeDesk/releases) · [教师操作指南](先读这里.md)
 
 GitHub 的「Code → Download ZIP」和「Source code」提供开发源码。普通使用请下载文件名带 Windows-x64 的压缩包。升级前请先保存项目，备份项目文件和同名的 `.assets` 文件夹。新版解压到新目录。
 

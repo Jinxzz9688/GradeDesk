@@ -268,7 +268,20 @@ def _macos_keychain_delete(account, *, extra_chunks=()) -> tuple[bool, bool, lis
 class LocalPreferences:
     def __init__(self,path):
         self.path=Path(path)
-        self.devices=_complete_devices(_read_dict(path).get('devices'))
+        data=_read_dict(path)
+        self.devices=_complete_devices(data.get('devices'))
+        if 'printer_name' not in self.devices and data.get('pdf_printer'):
+            self.devices['printer_name']=data['pdf_printer']
+
+    def printer_bridge(self):
+        import shutil
+        if os.name!='nt':
+            return self.devices.get('print_exe') or shutil.which('lp') or ''
+        paths=[Path(self.devices.get('print_exe',''))]
+        paths.extend(Path(os.environ[k])/'SumatraPDF/SumatraPDF.exe'
+                     for k in ('LOCALAPPDATA','ProgramFiles','ProgramFiles(x86)') if k in os.environ)
+        return next((str(p) for p in paths if p.is_file()),'')
+
 
     def _update(self,**changes):
         from core.project_store import write_json_atomic

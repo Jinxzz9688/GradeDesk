@@ -28,3 +28,9 @@ class Scores(unittest.TestCase):
         self.assertEqual(self.batch['absent_student_ids'],['2'])
         rollback()
         self.assertNotIn('student_id',self.d['submissions'][0])
+
+    def test_title(self):
+        self.batch['name']='英语周练'
+        for name in [None,'期末作业']:
+            with fitz.open(stream=render(self.d,self.batch,self.room,[195,270],name),filetype='pdf') as pdf:
+                self.assertIn(name or '英语周练',pdf[0].get_text().replace(' ',''))

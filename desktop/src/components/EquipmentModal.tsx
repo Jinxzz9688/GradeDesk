@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ExternalLink, RefreshCw } from 'lucide-react';
 import { api } from '../api';
 import type { DeviceDetection, MarkOptions, SystemInfo } from '../types';
+import { DeviceCalibration } from './DeviceCalibration';
 import { Modal } from './Modal';
 
 interface EquipmentModalProps {
@@ -23,6 +24,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
   const [detecting, setDetecting] = useState(false);
 
   const [marks, setMarks] = useState<MarkOptions>({ wrong: 'circle', hide_correct: false });
+  const [calBusy,setCalBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -94,7 +96,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
       title="设备、纸张与批注样式"
       subtitle={`当前系统：${info.platform === 'macos' ? 'macOS（原生 CUPS 打印支持）' : info.platform}`}
       widthClass="max-w-2xl"
-      onClose={onClose}
+      onClose={()=>{if(!calBusy)onClose();}}
       footer={
         <>
           <button
@@ -107,14 +109,14 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
           </button>
           <button
             type="button"
-            onClick={onClose}
+            disabled={calBusy} onClick={onClose}
             className="rounded-lg border border-slate-300 bg-white px-4 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
           >
             取消
           </button>
           <button
             type="button"
-            disabled={saving}
+            disabled={saving || calBusy}
             onClick={() => void handleSave()}
             className="rounded-lg bg-[#0D9488] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
           >
@@ -137,7 +139,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
           <button
             key={id}
             type="button"
-            onClick={() => setTab(id as 'equipment' | 'marks')}
+            disabled={calBusy} onClick={() => setTab(id as 'equipment' | 'marks')}
             className={`border-b-2 px-3 pb-2.5 text-sm font-medium transition ${
               tab === id
                 ? 'border-[#0D9488] text-[#0D9488]'
@@ -150,7 +152,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
       </div>
 
       {tab === 'equipment' ? (
-        <div className="space-y-5">
+        <div className="space-y-5"><fieldset disabled={calBusy} className="space-y-5">
           <div>
             <div className="mb-2 text-sm font-medium text-slate-700">手头已有设备</div>
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
@@ -259,6 +261,10 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
               </div>
             )}
           </div>
+          </fieldset>
+          <DeviceCalibration key={JSON.stringify([paperPreset,customW,customH,printerName])}
+            size={paperPreset==='__custom__' ? customW+'x'+customH : info.papers[paperPreset]?.join('x') || ''}
+            printer={printerName.trim()} setBusy={setCalBusy} />
         </div>
       ) : (
         <div className="space-y-4">

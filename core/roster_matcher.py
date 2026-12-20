@@ -304,6 +304,11 @@ def read_headers(entries, template, questions, aligned, *, local_ocr=local_read,
     if remote is not None:
         # Named crops and raw OCR outputs are never written to the project cache or audit.
         remote = {k:v for k,v in remote.items() if not k.startswith('_')}
+        from core.vision_layout import uses_dashscope_official
+        remote['stream']=False
+        if uses_dashscope_official(remote.get('url')):
+            remote.update(stream=True,thinking_mode='off',max_output_tokens=768,
+                          timeout_seconds=min(45,float(remote.get('timeout_seconds') or 120)))
         init_request_runtime(remote)
     def one(entry, retry=False):
         key,sub = entry
@@ -319,7 +324,7 @@ def read_headers(entries, template, questions, aligned, *, local_ocr=local_read,
         reading=None
         if remote is not None:
             try:
-                raw,log = engine.call_model({**remote,'_system_prompt':_HEADER_PROMPT,'stream':False},
+                raw,log = engine.call_model({**remote,'_system_prompt':_HEADER_PROMPT},
                                             '先逐字辨认手写姓名，再单独读学号。不要抄班级或日期。' if retry else '抄录卷头学号／座号与姓名。',[header])
                 clean, = diagnostics([log])['records']
                 with remote['_request_lock']:

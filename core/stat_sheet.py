@@ -278,10 +278,27 @@ def place_answer(c,text,box,q,color,avoid=()):
     return False
 
 
+def fill_card_answer(c,q,solution,color):
+    import re
+    boxes=q.get('omr_boxes') or []
+    letters=re.sub(r'[ ,，、;；]+','',solution.upper())
+    if not boxes or not re.fullmatch('[A-H]+',letters):
+        return False
+    indices={ord(ch)-65 for ch in letters}
+    if any(i>=len(boxes) or not valid_box(boxes[i]) for i in indices):
+        return False
+    for i in indices:
+        r=c.rect(boxes[i])
+        dx,dy=r.width*.12,r.height*.14
+        c.page.draw_rect(fitz.Rect(r.x0+dx,r.y0+dy,r.x1-dx,r.y1-dy),color=None,fill=color,overlay=True)
+    return True
+
+
 def mapped_question(q,registration):
     if not registration:return q
     from core.print_geometry import physical_box
-    return {**q,**{key:physical_box(q.get(key),registration)
+    return {**q,'omr_boxes':[physical_box(b,registration) for b in q.get('omr_boxes') or []],
+            **{key:physical_box(q.get(key),registration)
                    for key in ('choice_slot_box','write_box','bbox','number_bbox','prompt_bbox')}}
 
 
@@ -328,7 +345,8 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
                 solution=q['answer'] if eligible else '未确认'
                 if opts.answers:
                     exclude=[b for k,b in slots.items() if k!=key and b and not (box and box.intersects(b))]
-                    if eligible and place_answer(c,solution,box,q,answer_color,exclude):
+                    if eligible and (fill_card_answer(c,q,solution,answer_color) or
+                                     place_answer(c,solution,box,q,answer_color,exclude)):
                         total_inline+=1
                     else:left.setdefault(key,{})['answer']=solution
             for i in samples:

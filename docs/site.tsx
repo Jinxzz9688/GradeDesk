@@ -2,7 +2,7 @@
 import {useState,useRef} from "react";
 import {Monitor,Smartphone,ScanLine,Printer,PrinterCheck,Download,Check,ChevronRight,BookOpen,MessageSquareText,Layers,ChartNoAxesCombined,FileCheck2,ExternalLink,Menu,X} from "lucide-react";
 const repo="https://github.com/edyeen/GradeDesk";
-const zip=repo+"/releases/download/v2.0.0-beta.27/GradeDesk-2.0.0-beta.27-Windows-x64.zip";
+const zip=repo+"/releases/download/v3.0.0-alpha.7/GradeDesk-3.0.0-alpha.7-Windows-x64.zip";
 const mirror="";
 const devices=["Windows 电脑","手机","独立扫描仪","彩色打印机","打印扫描一体机"];
 const icons=[Monitor,Smartphone,ScanLine,Printer,PrinterCheck];
@@ -38,12 +38,12 @@ export default function Home(){
  <h1>AI 批改作业，<br/><em>红勾印回原卷。</em></h1>
  <p>把整班纸质作业交给纸羽，集中核对有疑问的题目。<br className="large"/>从批改到讲评，学生依然能拿到自己的那张练习纸。</p>
  <div className="actions"><a className="btn" href={zip}><Download size={20}/>下载 Windows 版</a><a className="btn light" href="#setup"><BookOpen size={19}/>查看搭建教程</a>{mirror&&<a className="btn light" href={mirror}>备用下载</a>}</div>
- <small>Beta 27 · 64 位 · 解压即用 · 无需安装 Python　<a href={repo+"/releases"}>全部版本</a></small><small>当前为开源预览版，建议先用 2～3 份样卷测试。</small></div>
+ <small>3.0 第七次预览版 · 64 位 · 解压即用 · 无需安装 Python　<a href={repo+"/releases"}>全部版本</a></small><small>当前为开源预览版，建议先用 2～3 份样卷测试。</small></div>
  <div className="art" role="img" aria-label="纸羽识别英语练习上的手写单词和选择题，并在原卷上标出红勾与错题圈"/></section></div>
 <section className="wrap" id="preview"><h2>从核对到出纸</h2><p>真实英语作业匿名演示（点击可放大查看细节）</p>
 <div className="gallery">{gallery.map(item=><button key={item[0]} onClick={()=>{show(item);dialog.current?.showModal();dialog.current?.scrollTo(0,0)}}><img loading="lazy" src={"./"+item[0]+".png"} alt={item[2]}/><strong>{item[1]}</strong><span>放大 ↗</span></button>)}</div>
 <dialog aria-label={photo[1]} ref={dialog} onClick={e=>{if(e.target===dialog.current)dialog.current.close()}}><button aria-label="关闭预览" onClick={()=>dialog.current?.close()}><X/></button>{photo.length>0&&<img key={photo[0]} alt={photo[2]} src={"./"+photo[0]+".png"} onClick={e=>e.currentTarget.classList.toggle("actual")}/>}</dialog>
-</section> <div className="tint"><section id="product" className="wrap"><h2>从收作业到讲评</h2><div className="grid">{features.map(([title,desc],i)=>{const Icon=[Layers,ScanLine,FileCheck2,ChartNoAxesCombined][i];return <article key={title}><Icon/><h3>{title}</h3><p>{desc}</p></article>})}</div><p>AI 仍可能读错手写字母、涂改或跨行作答。新题型请先小批试用，抽查已判结果。</p><p><a href={repo+"/releases/tag/v2.0.0-beta.27"}><b>Beta 27 更新说明 ↗</b></a>　双面扫描和 PDF 导入、疑点终审、双错判分、本机复核统计。第 3 步的批次工具可分别选择初批、复批和审核模型。</p></section></div>
+</section> <div className="tint"><section id="product" className="wrap"><h2>从收作业到讲评</h2><div className="grid">{features.map(([title,desc],i)=>{const Icon=[Layers,ScanLine,FileCheck2,ChartNoAxesCombined][i];return <article key={title}><Icon/><h3>{title}</h3><p>{desc}</p></article>})}</div><p>AI 仍可能读错手写字母、涂改或跨行作答。新题型请先小批试用，抽查已判结果。</p><p><a href={repo+"/releases/tag/v3.0.0-alpha.7"}><b>3.0 第七次预览版 更新说明 ↗</b></a>　新版把测距和五点校准合成一张纸，正反面共用。答题卡讲评卷直接填涂正确选项，成绩单可自定义标题。</p></section></div>
  <section id="setup" className="wrap setup">
  <h2>你手边有哪些设备？</h2><p>勾选已有设备，可多选。下方会显示适合你的搭建步骤。</p>
  <div className="equipment">{devices.map((name,i)=>{const Icon=icons[i];return <button key={name} aria-pressed={d[i]} onClick={()=>change(i)}><Icon size={30} strokeWidth={1.6}/>{name}<span>{d[i]&&<Check size={14} strokeWidth={3}/>}</span></button>})}</div>
@@ -55,7 +55,7 @@ export default function Home(){
  <li><b>连接 AI</b>　在「设置与高级维护」中打开批改连接，选择百炼官方，填写自己的 <a href="https://help.aliyun.com/zh/model-studio/get-api-key" target="_blank" rel="noreferrer">千问 API Key</a>，测试连接并保存。模型按使用量计费。联网会发送相关图文，请先用匿名样卷。</li>
  <li><b>导入两三份试卷试批</b>　{scanner?<>安装厂商驱动和 <a href="https://www.naps2.com/download" target="_blank" rel="noreferrer">NAPS2</a>，选中扫描设备。教师答案卷排第一，学生卷依次放好。用 300 dpi 彩色扫描，双面保留空白页。{phone&&"也可以用手机扫码上传照片。"}</>:phone?"手机与电脑接入同一局域网，按电脑提示扫码，先拍教师答案卷，再拍学生卷。纸面铺平、四角拍全。也可以传到电脑再按文件名导入。":"先用现有 PDF 或按页码排好序的图片。新建作业，导入教师答案卷或空白试卷，再导入学生卷。没有文件时，可先用学校的复印机扫描成 PDF。"}</li>
  <li><b>确认后再批整班</b>　检查参考答案、题号和答题框。先试批一份，确认无串题再继续。到「核对疑点」逐题确认。</li>
- <li><b>{red?"把批注印回原卷":"在电脑上看结果"}</b>　{red?<>直接打印需 <a href="https://www.sumatrapdfreader.org/download-free-pdf-viewer" target="_blank" rel="noreferrer">SumatraPDF</a>。先在首页选择纸型或填写毫米尺寸，按实际大小打印五点校准纸，扫描或导入后保存。正背面分别校准，先试印一张，再按批次顺序放回原卷，只打印批注。单面打印机请分正反两次进纸。</>:"在「打印与讲评」导出 PDF，或在屏幕上讲评。没有彩印设备也能核对、统计和归档。"}</li>
+ <li><b>{red?"把批注印回原卷":"在电脑上看结果"}</b>　{red?<>直接打印需 <a href="https://www.sumatrapdfreader.org/download-free-pdf-viewer" target="_blank" rel="noreferrer">SumatraPDF</a>。在首页「设备与纸张」选择纸型或自定义尺寸，按 100% 打印测试纸。量好横纵两条线，勾选确认，再扫描正面或导入扫描件。同一设备、同一尺寸只校准一次，正反面共用。先试印一张，再按批次顺序放回原卷，只打印批注。单面打印机请分正反两次进纸。</>:"在「打印与讲评」导出 PDF，或在屏幕上讲评。没有彩印设备也能核对、统计和归档。"}</li>
  </ol></div>
  <details><summary>电脑能扫描或打印，纸羽却连不上怎么办？</summary><p>先用厂商软件试扫或打印测试页，再检查驱动、NAPS2 的 TWAIN / WIA 来源和系统打印队列。仍无法直连时，先从厂商软件导出图片或 PDF，再用纸羽导入。批注 PDF 也可用系统打印。适配时可以把设备型号、系统版本和脱敏报错提供给 AI 或开发者，必要时向厂商索取 SDK。请勿上传密钥、学生卷或名单。</p></details></section>
 

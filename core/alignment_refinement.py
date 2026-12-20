@@ -14,13 +14,18 @@ def band_offsets(knots, coefficients, x, y, w, h):
                  for i in range(2))
 
 
-def print_matches(reference,scan,*,radius=None):
+def print_matches(reference,scan,*,radius=None,dense=False):
     h,w=reference.shape
     dx,dy=max(11,round(w*.035)),max(8,round(h*.014))
     reach=radius or round(.050*min(h,w))
+    if dense:
+        # Sparse cards have narrow number labels and widely separated rows.
+        # Keep patches disjoint and limit search to avoid matching repeated cells.
+        dx,dy=max(7,round(w*.018)),max(5,round(h*.008))
+        reach=radius or round(.015*min(h,w))
     points=[]; shifts=[]; held=[]
-    for row,cy in enumerate(np.linspace(.065*h,.95*h,25).astype(int)):
-        for col,cx in enumerate(np.linspace(.082*w,.918*w,12).astype(int)):
+    for row,cy in enumerate(np.linspace(.065*h,.95*h,52 if dense else 25).astype(int)):
+        for col,cx in enumerate(np.linspace(.082*w,.918*w,22 if dense else 12).astype(int)):
             x,y=cx-dx,cy-dy
             patch=reference[y:cy+dy,x:cx+dx]
             if (patch<165).mean()<.035 or patch.std()<26:continue
@@ -76,16 +81,16 @@ def validate_tiles(points,shifts,held,questions,w,h):
                 heldout_p95_px=float(np.percentile(error[test],95)),verified_questions=checked)
 
 
-def refine_alignment(template,scan,reg,questions,*,arrays=None,raw=False):
+def refine_alignment(template,scan,reg,questions,*,arrays=None,raw=False,dense=False):
     """Fit on training tiles and accept only with independent, distributed print."""
     a,b=arrays if arrays is not None else (decode(template),decode(scan))
     h,w=a.shape[:2]
     coarse=warp_registered(b,reg,(w,h),border=(255,255,255))
     source=cv2.GaussianBlur(print_gray(a),(3,3),.65)
     target=cv2.GaussianBlur(print_gray(coarse),(3,3),.65)
-    points,shifts,held=print_matches(source,target)
+    points,shifts,held=print_matches(source,target,dense=dense)
     report=validate_tiles(points,shifts,held,questions,w,h)
-    if report:
+    if report and not dense:
         return (coarse if raw else encode(coarse)),{**reg,**report}
     if len(points)<24 or (~held).sum()<18:raise ValueError('可独立验证的试题印刷匹配不足')
     knots,fit=fit_bands(points[~held],shifts[~held],w,h)

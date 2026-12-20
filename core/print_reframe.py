@@ -105,3 +105,32 @@ def sample_overlay(template,sample,frame):
     opacity=np.clip((245.-template_gray)/255.,0.,.65)[...,None]
     output=np.repeat(scan_gray[...,None],3,axis=2)*(1.-opacity)+np.array([0,130,255])*opacity
     return encode(output.astype('uint8'),'蓝线是校准后模板；应沿纸上的题干、括号和表格线')
+
+
+def batch_frame(project,bid,side,paper):
+    """Use shared print scale and centre, never the feeder rotation of a single student."""
+    from core.batching import latest_runs
+    samples=[]
+    for idx,run in latest_runs(project,bid).items():
+        sub=project['submissions'][idx]
+        reg=run.get('registrations',{}).get(str(side),{})
+        if (sub.get('excluded') or run.get('coordinate_space')!='template'
+                or not reg.get('alignment_checked') or not reg.get('accepted')
+                or reg.get('mode')=='ai_local' or reg.get('print_frame')):
+            continue
+        if not ((reg.get('homography') or reg.get('matrix')) and reg.get('template_size') and reg.get('scan_size')):
+            continue
+        m=_matrix(reg)
+        if not np.isfinite(m).all() or m[0,0]<=0 or m[1,1]<=0:
+            continue
+        l,r,t,b=[np.array(project_point(x,y,m)) for x,y in [(0,.5),(1,.5),(.5,0),(.5,1)]]
+        centre=project_point(.5,.5,m)
+        samples.append([np.linalg.norm((r-l)*paper)/paper[0],np.linalg.norm((b-t)*paper)/paper[1],*centre])
+    if not samples:
+        raise ValueError('本面没有可用的原纸对齐数据，请先试批一份并确认扫描保留了整张纸边。')
+    sx,sy,x,y=np.median(samples,axis=0).tolist()
+    if (not (.75<sx<1.2 and .75<sy<1.2 and .4<x<.6 and .4<y<.6)
+            or np.any(np.ptp(samples,axis=0)>[.025,.025,.02,.02])):
+        raise ValueError('本批实扫比例或位置异常，请检查纸型、裁边和是否混用不同印刷版本。')
+    return dict(matrix=[[sx,0,x-sx/2],[0,sy,y-sy/2]],source_size=[1,1],target_size=[1,1],
+                template_key=page_key(project['blank'][side-1]),paper_mm=list(paper),samples=len(samples))

@@ -196,7 +196,23 @@ class StatReportBody(BaseModel):
     summary: bool = True
 
 
+class DeviceSheetBody(BaseModel):
+    action: str
+    paper: str
+    printer: str = ''
+    path: str | None = None
+    measured: bool = False
+
+
+class PaperSetupBody(BaseModel):
+    action: str
+    side: int = 1
+    path: str | None = None
+    batch_id: str = ''
+
+
 class ScorecardBody(BaseModel):
+    title: str = ''
     batch_id: str
     action: str = 'preview'
     path: str | None = None
@@ -382,6 +398,10 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
     @app.post('/api/settings/models/discover')
     def discover_model_settings(payload: dict[str, Any]):
         return _run(lambda: session.discover_models(payload))
+
+    @app.post('/api/settings/device-sheet')
+    def device_sheet(body: DeviceSheetBody):
+        return _run(lambda: rp.device_sheet(session,body.action,body.paper,body.printer,body.path,body.measured))
 
     @app.get('/api/settings/equipment')
     def get_equipment_settings():
@@ -632,6 +652,10 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
     def print_confirm_job(job_id: str):
         return _run(lambda: rp.confirm_print_job(session, job_id))
 
+    @app.post('/api/print/paper-setup')
+    def paper_setup(body: PaperSetupBody):
+        return _run(lambda: rp.paper_setup(session, body.action, body.side, body.path, body.batch_id))
+
     @app.post('/api/print/calibration/probe')
     def print_calibration_probe(body: CalibrationProbeBody):
         return _run(lambda: rp.generate_calibration_probe(session, direct_print=body.direct_print))
@@ -650,7 +674,7 @@ def create_app(*, data_dir: str | Path | None = None, token: str | None = None) 
     @app.post('/api/print/scorecard')
     def print_scorecard(body: ScorecardBody):
         return _run(lambda: rp.run_scorecard(
-            session, batch_id=body.batch_id, action=body.action, path=body.path,
+            session, title=body.title, batch_id=body.batch_id, action=body.action, path=body.path,
         ))
 
     @app.post('/api/print/export-stats-csv')
