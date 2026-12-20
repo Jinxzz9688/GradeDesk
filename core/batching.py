@@ -1,7 +1,7 @@
 import copy, uuid, time
 from core.geometry import check_box, map_point, map_box
 from core.marks import CHECK_VERDICTS, valid_box, padded, variant
-from core.layout import output_issue
+from core.layout import output_issue, row_incomplete_review_reason
 
 def pairing_columns(fronts, backs, reverse=False):
     """Display paper order, including the backs that have yet to be scanned."""
@@ -99,7 +99,7 @@ def print_plan(project,batch_id,side,reverse=False,require_calibration=True):
         if side not in s['mapping']:raise ValueError('该批次缺少所选面')
         rows=[r for r in run['results'] if r['page']==side]
         if not rows:raise ValueError(f"{s['name']}第{side}面没有批改结果")
-        pending=[f"{r.get('label',r.get('id','该题'))}（{why}）" for r in rows if (why:=output_issue(r))]
+        pending=[f"{r.get('label',r.get('id','该题'))}（{why}）" for r in rows if (why:=(output_issue(r) or row_incomplete_review_reason(run,r)))]
         if pending:
             raise ValueError(f"{s['name']} 第{side}面："+'、'.join(pending[:4])+
                              (f" 等{len(pending)}题" if len(pending)>4 else ''))
@@ -169,9 +169,11 @@ def corner_marks(project,run,rows=None):
         target=[max(x,u-5.2/width),max(y,v-4.2/height),u,v]
         ellipse=row.get('verdict')=='incorrect' and row['page'] not in project.get('legacy_corner_pages',[])
         if ellipse:target=list(box)
-        if row.get('corner_target')==target and row.get('manual_mark'):continue
         if row.get('manual_mark') and valid_box(row.get('mark_box')):
-            row.setdefault('previous_manual_box',row['mark_box'][:])
-            row.pop('manual_mark',None)
+            if row.get('corner_target') is None or row.get('corner_target') == target:
+                row['corner_target'] = target[:]
+                continue
+            row.setdefault('previous_manual_box', row['mark_box'][:])
+            row.pop('manual_mark', None)
         row.update(mark_box=target,corner_target=target[:],mark_target='答题框' if ellipse else '题框右下角',
                    geometry_note='错题圈贴合答题框' if ellipse else '批注固定在本题答题框右下角')

@@ -1,0 +1,958 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ArrowRight,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  FilePlus2,
+  Loader2,
+  Play,
+  RotateCw,
+  ScanText,
+  Sparkles,
+  Square,
+  Trash2,
+  Upload,
+  Users,
+} from 'lucide-react';
+import { api, mediaUrl, pickOpenFiles, submissionMediaUrl, subscribeTask } from '../api';
+import { gradeNotification, type GradeResult } from '../gradeNotification';
+import type {
+  BackendConfig,
+  BatchesState,
+  Classroom,
+  SystemInfo,
+  TaskSnapshot,
+  WorkspaceState,
+} from '../types';
+import { Modal } from './Modal';
+
+interface Step3GradingViewProps {
+  backend: BackendConfig;
+  info: SystemInfo;
+  state: WorkspaceState;
+  classes: Classroom[];
+  onStateChange: (next: WorkspaceState) => void;
+  onNotify: (msg: string) => void;
+  onOpenModels: () => void;
+  onGoStep: (stepIndex: number) => void;
+}
+
+export function Step3GradingView({
+  backend,
+  info,
+  state,
+  classes,
+  onStateChange,
+  onNotify,
+  onOpenModels,
+  onGoStep,
+}: Step3GradingViewProps) {
+  const [data, setData] = useState<BatchesState | null>(null);
+  const [selectedBatchId, setSelectedBatchId] = useState('');
+  const [selectedSubIdx, setSelectedSubIdx] = useState<number | null>(null);
+  const [gradeMode, setGradeMode] = useState<'fast' | 'precise'>('fast');
+
+  // Pairing drafts for active batch
+  const [assignments, setAssignments] = useState<Record<string, string>>({});
+  const [absentIds, setAbsentIds] = useState<string[]>([]);
+  const [pairingDirty, setPairingDirty] = useState(false);
+
+  // Modals & Preview
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [pendingName, setPendingName] = useState('');
+  const [pendingClassId, setPendingClassId] = useState('');
+  const [previewSub, setPreviewSub] = useState<{ index: number; name: string; pages: number } | null>(null);
+  const [previewPage, setPreviewPage] = useState(0);
+  const [imgVersion, setImgVersion] = useState(0);
+
+  const [busy, setBusy] = useState(false);
+  const [task, setTask] = useState<TaskSnapshot | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async (preferBatchId?: string) => {
+    try {
+      const res = await api.getBatches();
+      setData(res);
+      setPendingName(res.pending.name);
+      setPendingClassId(res.pending.class_id);
+      setSelectedBatchId((prev) => {
+        const wanted = preferBatchId ?? prev;
+        if (wanted && res.batches.some((b) => b.id === wanted)) return wanted;
+        return res.batches[res.batches.length - 1]?.id ?? '';
+      });
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load, state.project.id, state.project.revision]);
+
+  const activeBatch = useMemo(
+    () => data?.batches.find((b) => b.id === selectedBatchId) ?? null,
+    [data, selectedBatchId],
+  );
+
+  const activeRoom = useMemo(
+    () => (activeBatch?.classroom ? classes.find((c) => c.id === activeBatch.classroom?.id) ?? null : null),
+    [activeBatch, classes],
+  );
+
+  useEffect(() => {
+    if (!activeBatch) {
+      setAssignments({});
+      setAbsentIds([]);
+      setPairingDirty(false);
+      setSelectedSubIdx(null);
+      return;
+    }
+    const map: Record<string, string> = {};
+    for (const s of activeBatch.submissions) {
+      if (!s.excluded && s.student_id) map[String(s.index)] = s.student_id;
+    }
+    setAssignments(map);
+    setAbsentIds(activeBatch.absent_student_ids);
+    setPairingDirty(false);
+    setSelectedSubIdx((prev) =>
+      prev !== null && activeBatch.submissions.some((s) => s.index === prev)
+        ? prev
+        : (activeBatch.submissions.find((s) => !s.excluded)?.index ?? null),
+    );
+  }, [activeBatch]);
+
+  async function handlePendingImport(side: 'fronts' | 'backs' | 'duplex', isPhotos = false) {
+    const title =
+      side === 'duplex'
+        ? '选择双面交替 PDF（正1、背1、正2、背2…）'
+        : isPhotos
+          ? '选择学生作业照片（按文件名排序）'
+          : side === 'fronts'
+            ? '选择学生卷正面 PDF 或图片'
+            : '选择学生卷背面 PDF 或图片';
+    const exts = side === 'duplex' ? ['pdf'] : isPhotos ? ['jpg', 'jpeg', 'png'] : ['pdf', 'png', 'jpg', 'jpeg'];
+    const paths = await pickOpenFiles(title, exts);
+    if (paths.length === 0) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.importPendingPages({ side, paths, is_photos: isPhotos });
+      setData(res.batches);
+      onStateChange(res.state);
+      setImgVersion((v) => v + 1);
+      onNotify(`已导入待配对页（正面 ${res.batches.pending.front_count} 张${res.batches.pending.duplex ? ` · 背面 ${res.batches.pending.back_count} 张` : ''}）`);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePendingEdit(side: 'fronts' | 'backs', row: number, action: 'rotate' | 'remove') {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.editPendingItem({ side, row, action });
+      setData(res.batches);
+      onStateChange(res.state);
+      setImgVersion((v) => v + 1);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCommitPending() {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.commitPendingBatch({ name: pendingName, class_id: pendingClassId });
+      setData(res.batches);
+      onStateChange(res.state);
+      setSelectedBatchId(res.batch_id);
+      setWizardOpen(false);
+      onNotify(`已导入新批次，共 ${res.count} 份学生作业${res.ratio_warning ? '（部分页比例有差异，批改时将自动对齐）' : ''}`);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSwitchBatchClass(classId: string) {
+    if (!activeBatch) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.setBatchClass(activeBatch.id, classId);
+      setData(res.batches);
+      onStateChange(res.state);
+      onNotify(classId ? '已更新本批次关联班级' : '已取消本批次班级关联');
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSavePairing() {
+    if (!activeBatch) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.saveBatchPairing(activeBatch.id, assignments, absentIds);
+      setData(res.batches);
+      onStateChange(res.state);
+      setPairingDirty(false);
+      onNotify('已保存学生名单配对');
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAutoPair(online: boolean) {
+    if (!activeBatch) return;
+    if (online && !state.model_configured) {
+      onOpenModels();
+      return;
+    }
+    setError(null);
+    try {
+      const started = await api.startAutoPair(activeBatch.id, { online });
+      setTask(started);
+      const done = await subscribeTask<{ matched?: number; total?: number }>(started.id, (s) => setTask(s));
+      if (done.status === 'done') {
+        await load(activeBatch.id);
+        onStateChange(await api.projectState());
+        onNotify(`卷头识别完成：已自动配对 ${done.result?.matched ?? 0} / ${done.result?.total ?? 0} 份`);
+      } else if (done.status === 'error') {
+        setError(done.error || '卷头识别失败');
+      }
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setTask(null);
+    }
+  }
+
+  async function handleGrade(singleOnly: boolean) {
+    if (!activeBatch) return;
+    if (!state.model_configured) {
+      onOpenModels();
+      return;
+    }
+    if (singleOnly && selectedSubIdx === null) {
+      setError('请先在列表中点击选择一份学生作业。');
+      return;
+    }
+    setError(null);
+    try {
+      const started = await api.startGradeBatch(activeBatch.id, {
+        mode: gradeMode,
+        submission_index: singleOnly ? selectedSubIdx : null,
+      });
+      setTask(started);
+      const done = await subscribeTask<GradeResult>(started.id, (s) => setTask(s));
+      await load(activeBatch.id);
+      onStateChange(await api.projectState());
+      if (done.status === 'done') {
+        onNotify(gradeNotification(done.result));
+        const errNotes = [
+          ...(done.result?.stop_detail ? [done.result.stop_detail] : []),
+          ...(done.result?.failures ?? []),
+        ];
+        if (errNotes.length) {
+          setError(errNotes.join('；'));
+        }
+      } else if (done.status === 'error') {
+        setError(done.error || '批改任务失败');
+      } else if (done.status === 'cancelled') {
+        onNotify('已停止批改，已完成的结果已自动保存');
+      }
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setTask(null);
+    }
+  }
+
+  async function handleExclude(subIndex: number, excluded: boolean) {
+    if (!activeBatch) return;
+    setBusy(true);
+    try {
+      const res = await api.excludeSubmission(activeBatch.id, subIndex, excluded);
+      setData(res.batches);
+      onStateChange(res.state);
+      onNotify(excluded ? '已暂时移除该份作业' : '已恢复该份作业');
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const assignedSet = useMemo(() => new Set(Object.values(assignments).filter(Boolean)), [assignments]);
+  const unassignedStudents = useMemo(
+    () => (activeRoom?.students ?? []).filter((s) => !assignedSet.has(s.id)),
+    [activeRoom, assignedSet],
+  );
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden">
+      {/* Top Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h1 className="text-base font-bold text-slate-900">3 · 扫卷导入与批改</h1>
+          {data && data.batches.length > 0 && (
+            <select
+              value={selectedBatchId}
+              onChange={(e) => setSelectedBatchId(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-800 outline-none focus:border-teal-500"
+            >
+              {data.batches.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}（{b.submissions.filter((s) => !s.excluded).length} 份）
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            type="button"
+            disabled={!data || data.blank_count === 0}
+            onClick={() => setWizardOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-teal-300 bg-teal-50/70 px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-100/70 disabled:opacity-50"
+          >
+            <FilePlus2 className="h-3.5 w-3.5" />
+            {data?.pending.active ? `继续配对草稿（${data.pending.front_count} 张）` : '导入新批次学生卷'}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenModels}
+            title="点击打开 AI 模型中心切换厂商或复核策略"
+            className="inline-flex max-w-[320px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700 transition hover:border-teal-300 hover:bg-teal-50/50"
+          >
+            <span className="truncate font-medium">
+              {state.model_configured
+                ? (gradeMode === 'fast'
+                    ? state.route_summary?.fast_label
+                    : state.route_summary?.precise_label) || '模型已就绪'
+                : '点击配置批改模型'}
+            </span>
+            {state.model_configured && state.route_summary?.heterogeneous && (
+              <span className="shrink-0 rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
+                异构
+              </span>
+            )}
+            {state.model_configured && state.route_summary?.local_only && (
+              <span className="shrink-0 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                离线
+              </span>
+            )}
+          </button>
+
+          <div className="flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
+            {(['fast', 'precise'] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setGradeMode(m)}
+                title={info.mode_help[m]}
+                className={`rounded-md px-2.5 py-1 font-medium transition ${
+                  gradeMode === m ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                {info.mode_labels[m]}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            disabled={busy || Boolean(task) || !activeBatch || selectedSubIdx === null}
+            onClick={() => void handleGrade(true)}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            <Play className="h-3.5 w-3.5 text-teal-600" />
+            试批选中 1 份
+          </button>
+          <button
+            type="button"
+            disabled={busy || Boolean(task) || !activeBatch}
+            onClick={() => void handleGrade(false)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0D9488] px-3.5 py-1.5 text-xs font-medium text-white shadow-2xs hover:bg-[#0F766E] disabled:opacity-50"
+          >
+            {task?.kind === 'grade' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+            批改当前批次
+          </button>
+          {state.project.counts.runs > 0 && (
+            <button
+              type="button"
+              onClick={() => onGoStep(3)}
+              className="inline-flex items-center gap-1 rounded-lg bg-[#0E232B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45]"
+            >
+              核对疑点
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Status Warnings / SSE Progress */}
+      {data && !data.questions_ready && (
+        <div className="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-900">
+          <span>参考答案尚未全部确认，开始批改前需先完成第 2 步答案与题框核对。</span>
+          <button
+            type="button"
+            onClick={() => onGoStep(1)}
+            className="font-medium text-amber-800 underline hover:text-amber-950"
+          >
+            去第 2 步确认
+          </button>
+        </div>
+      )}
+
+      {task && (
+        <div className="flex items-center justify-between gap-4 border-b border-teal-200 bg-teal-50 px-5 py-2.5 text-xs text-teal-950">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 font-medium">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600" />
+              <span className="truncate">{task.message}</span>
+            </div>
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-teal-200/70">
+              <div
+                className="h-full rounded-full bg-[#0D9488] transition-all duration-300"
+                style={{ width: `${Math.round((task.progress ?? 0.15) * 100)}%` }}
+              />
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void api.cancelTask(task.id)}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-teal-300 bg-white px-2.5 py-1 text-xs font-medium text-teal-900 hover:bg-teal-100"
+          >
+            <Square className="h-3 w-3" />
+            停止
+          </button>
+        </div>
+      )}
+
+      {error && (
+        <div className="border-b border-red-200 bg-red-50 px-5 py-2 text-xs text-red-700">{error}</div>
+      )}
+
+      {/* Main Content */}
+      {!activeBatch ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-teal-50 text-teal-600">
+            <Upload className="h-6 w-6" />
+          </div>
+          <h2 className="text-base font-semibold text-slate-900">尚未导入学生作业批次</h2>
+          <p className="max-w-md text-sm text-slate-500">
+            {data?.blank_count
+              ? `当前试题模板为 ${data.blank_count} 页（${data.blank_count === 2 ? '双面' : '单面'}）。点击下方按钮导入整班 PDF 或照片并自动配对。`
+              : '请先在第 1 步导入空白试卷或教师手写答案卷。'}
+          </p>
+          {data && data.blank_count > 0 && (
+            <button
+              type="button"
+              onClick={() => setWizardOpen(true)}
+              className="mt-1 inline-flex items-center gap-2 rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white hover:bg-[#0F766E]"
+            >
+              <FilePlus2 className="h-4 w-4" />
+              打开导入与配对向导
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* Left: Submission Table */}
+          <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-white">
+            <div className="flex-1 overflow-y-auto">
+              <table className="w-full border-collapse text-sm">
+                <thead className="sticky top-0 z-10 bg-slate-50 text-left text-xs text-slate-500">
+                  <tr>
+                    <th className="w-20 border-b border-slate-200 px-4 py-2.5 font-medium">原纸</th>
+                    <th className="border-b border-slate-200 px-3 py-2.5 font-medium">作业名称</th>
+                    <th className="w-44 border-b border-slate-200 px-3 py-2.5 font-medium">学生名单配对</th>
+                    <th className="w-36 border-b border-slate-200 px-3 py-2.5 font-medium">批改状态</th>
+                    <th className="w-28 border-b border-slate-200 px-3 py-2.5 text-right font-medium">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {activeBatch.submissions.map((sub) => {
+                    const selected = sub.index === selectedSubIdx;
+                    const chosenSid = assignments[String(sub.index)] ?? '';
+                    return (
+                      <tr
+                        key={sub.index}
+                        onClick={() => setSelectedSubIdx(sub.index)}
+                        className={`cursor-pointer transition ${
+                          sub.excluded
+                            ? 'bg-slate-50/70 text-slate-400 line-through'
+                            : selected
+                              ? 'bg-teal-50/60'
+                              : 'hover:bg-slate-50'
+                        }`}
+                      >
+                        <td className="px-4 py-2.5 font-mono text-xs font-semibold text-slate-700">
+                          {String(sub.sheet_no).padStart(3, '0')}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <div className="truncate font-medium text-slate-800">{sub.name}</div>
+                          <div className="text-[11px] text-slate-400">{sub.page_count} 面</div>
+                        </td>
+                        <td className="px-3 py-2.5" onClick={(e) => e.stopPropagation()}>
+                          {activeRoom && !sub.excluded ? (
+                            <select
+                              value={chosenSid}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setAssignments((prev) => {
+                                  const next = { ...prev };
+                                  if (val) next[String(sub.index)] = val;
+                                  else delete next[String(sub.index)];
+                                  return next;
+                                });
+                                if (val) setAbsentIds((prev) => prev.filter((id) => id !== val));
+                                setPairingDirty(true);
+                              }}
+                              className="w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-xs outline-none focus:border-teal-500"
+                            >
+                              <option value="">（未配对 / 匿名）</option>
+                              {activeRoom.students.map((st) => {
+                                const takenElsewhere = assignedSet.has(st.id) && chosenSid !== st.id;
+                                return (
+                                  <option key={st.id} value={st.id} disabled={takenElsewhere}>
+                                    {st.number ? `${st.number} · ` : ''}{st.name}{takenElsewhere ? '（已配）' : ''}
+                                  </option>
+                                );
+                              })}
+                            </select>
+                          ) : (
+                            <span className="text-xs text-slate-400">{sub.student_name || '未选班级'}</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 text-xs">
+                          {sub.graded ? (
+                            <div className="flex items-center gap-1.5">
+                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700">
+                                <CheckCircle2 className="h-3 w-3" />
+                                对 {sub.correct_count}/{sub.total_count}
+                              </span>
+                              {sub.issue_count > 0 && (
+                                <span className="rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-800">
+                                  疑点 {sub.issue_count}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-slate-400">待批改</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPreviewSub({ index: sub.index, name: sub.name, pages: sub.page_count });
+                                setPreviewPage(0);
+                              }}
+                              className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                              title="预览原卷"
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleExclude(sub.index, !sub.excluded)}
+                              className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                              title={sub.excluded ? '恢复此份' : '暂时移除此份'}
+                            >
+                              <EyeOff className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Right: Classroom & Pairing Panel */}
+          <div className="flex w-76 shrink-0 flex-col border-l border-slate-200 bg-slate-50/60 p-4">
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+              <Users className="h-4 w-4 text-teal-600" />
+              班级与名单配对
+            </div>
+
+            <div className="mt-3">
+              <label className="mb-1 block text-xs text-slate-500">本批次关联班级</label>
+              <select
+                value={activeBatch.classroom?.id ?? ''}
+                onChange={(e) => void handleSwitchBatchClass(e.target.value)}
+                disabled={busy}
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm outline-none focus:border-teal-500"
+              >
+                <option value="">不选班级</option>
+                {classes.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}（{c.students.length}人）
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {activeRoom && (
+              <>
+                <div className="mt-3 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={busy || Boolean(task)}
+                    onClick={() => void handleAutoPair(false)}
+                    className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    <ScanText className="h-3.5 w-3.5 text-teal-600" />
+                    本机识卷头
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || Boolean(task)}
+                    onClick={() => void handleAutoPair(true)}
+                    className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-amber-600" />
+                    联网识卷头
+                  </button>
+                </div>
+
+                <div className="mt-4 flex items-center justify-between text-xs text-slate-500">
+                  <span>未配对名单（{unassignedStudents.length} 人）</span>
+                  <span>勾选标记缺交</span>
+                </div>
+
+                <div className="mt-2 flex-1 space-y-1 overflow-y-auto rounded-xl border border-slate-200 bg-white p-2">
+                  {unassignedStudents.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-emerald-600">全班名单已全部配对</div>
+                  ) : (
+                    unassignedStudents.map((st) => {
+                      const absent = absentIds.includes(st.id);
+                      return (
+                        <label
+                          key={st.id}
+                          className="flex cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-xs hover:bg-slate-50"
+                        >
+                          <span className="truncate text-slate-700">
+                            {st.number ? `${st.number} · ` : ''}{st.name}
+                          </span>
+                          <input
+                            type="checkbox"
+                            checked={absent}
+                            onChange={(e) => {
+                              setAbsentIds((prev) =>
+                                e.target.checked ? [...prev, st.id] : prev.filter((id) => id !== st.id),
+                              );
+                              setPairingDirty(true);
+                            }}
+                            className="accent-amber-600"
+                          />
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+
+                {pairingDirty && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleSavePairing()}
+                    className="mt-3 w-full rounded-lg bg-[#0D9488] py-2 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+                  >
+                    保存名单配对
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Import & Pairing Wizard Modal */}
+      <Modal
+        open={wizardOpen}
+        title="导入学生作业与正反面配对"
+        subtitle={
+          data?.pending.duplex
+            ? '双面作业可直接导入正背交替 PDF（正1、背1、正2、背2…），也可分两次导入正面与背面。'
+            : '单面作业可直接导入整叠 PDF 或按文件名排序的照片。'
+        }
+        widthClass="max-w-4xl"
+        onClose={() => setWizardOpen(false)}
+        footer={
+          <>
+            {data?.pending.active && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  const res = await api.clearPending();
+                  setData(res.batches);
+                  onStateChange(res.state);
+                }}
+                className="mr-auto rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50"
+              >
+                清空草稿
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setWizardOpen(false)}
+              className="rounded-lg border border-slate-300 bg-white px-4 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            >
+              关闭
+            </button>
+            <button
+              type="button"
+              disabled={busy || !data?.pending.front_count}
+              onClick={() => void handleCommitPending()}
+              className="rounded-lg bg-[#0D9488] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+            >
+              已核对，完成配对并导入
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">批次名称</label>
+              <input
+                type="text"
+                value={pendingName}
+                onChange={(e) => setPendingName(e.target.value)}
+                onBlur={() => void api.updatePendingOptions({ name: pendingName })}
+                className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm outline-none focus:border-teal-500"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">关联班级（可选）</label>
+              <select
+                value={pendingClassId}
+                onChange={(e) => {
+                  setPendingClassId(e.target.value);
+                  void api.updatePendingOptions({ class_id: e.target.value });
+                }}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm outline-none focus:border-teal-500"
+              >
+                <option value="">不选班级</option>
+                {classes.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {data?.pending.duplex && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handlePendingImport('duplex')}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0E232B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45] disabled:opacity-50"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                导入双面交替 PDF
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handlePendingImport('fronts')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              导入正面 PDF / 图片
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handlePendingImport('fronts', true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              导入正面照片（自动纠偏）
+            </button>
+            {data?.pending.duplex && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handlePendingImport('backs')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  导入背面 PDF / 图片
+                </button>
+                <label className="ml-auto flex cursor-pointer items-center gap-2 text-xs text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={!data.pending.reverse}
+                    onChange={async (e) => {
+                      const res = await api.updatePendingOptions({ reverse: !e.target.checked });
+                      setData(res.batches);
+                    }}
+                    className="accent-[#0D9488]"
+                  />
+                  背面顺序与正面相同
+                </label>
+              </>
+            )}
+          </div>
+
+          <div className="max-h-72 overflow-y-auto rounded-xl border border-slate-200">
+            <table className="w-full border-collapse text-xs">
+              <thead className="sticky top-0 bg-slate-50 text-left text-slate-500">
+                <tr>
+                  <th className="w-16 border-b border-slate-200 px-3 py-2">编号</th>
+                  <th className="border-b border-slate-200 px-3 py-2">正面</th>
+                  {data?.pending.duplex && <th className="border-b border-slate-200 px-3 py-2">背面</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {!data?.pending.rows.length ? (
+                  <tr>
+                    <td colSpan={data?.pending.duplex ? 3 : 2} className="px-4 py-10 text-center text-slate-400">
+                      点击上方按钮导入学生卷 PDF 或照片
+                    </td>
+                  </tr>
+                ) : (
+                  data.pending.rows.map((row, rIdx) => (
+                    <tr key={row.sheet_no}>
+                      <td className="px-3 py-2 font-mono font-semibold text-slate-700">
+                        {String(row.sheet_no).padStart(3, '0')}
+                      </td>
+                      <td className="px-3 py-2">
+                        {row.front ? (
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <img
+                                src={mediaUrl(backend, 'pending_front', rIdx, imgVersion)}
+                                alt=""
+                                className="h-9 w-7 rounded border border-slate-200 object-cover"
+                              />
+                              <span className="truncate text-slate-700">{row.front.name}</span>
+                            </div>
+                            <div className="flex shrink-0 gap-1">
+                              <button
+                                type="button"
+                                onClick={() => void handlePendingEdit('fronts', rIdx, 'rotate')}
+                                className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                                title="旋转 180°"
+                              >
+                                <RotateCw className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handlePendingEdit('fronts', rIdx, 'remove')}
+                                className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                                title="移除"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-amber-600">待导入</span>
+                        )}
+                      </td>
+                      {data.pending.duplex && (
+                        <td className="px-3 py-2">
+                          {row.back ? (
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <img
+                                  src={mediaUrl(backend, 'pending_back', rIdx, imgVersion)}
+                                  alt=""
+                                  className="h-9 w-7 rounded border border-slate-200 object-cover"
+                                />
+                                <span className="truncate text-slate-700">{row.back.name}</span>
+                              </div>
+                              <div className="flex shrink-0 gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => void handlePendingEdit('backs', rIdx, 'rotate')}
+                                  className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                                  title="旋转 180°"
+                                >
+                                  <RotateCw className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handlePendingEdit('backs', rIdx, 'remove')}
+                                  className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                                  title="移除"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-amber-600">待导入</span>
+                          )}
+                        </td>
+                      )}
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Student Submission Image Preview Modal */}
+      <Modal
+        open={Boolean(previewSub)}
+        title={previewSub ? `原卷预览 · ${previewSub.name}` : '原卷预览'}
+        widthClass="max-w-3xl"
+        onClose={() => setPreviewSub(null)}
+      >
+        {previewSub && (
+          <div className="space-y-3">
+            {previewSub.pages > 1 && (
+              <div className="flex gap-2">
+                {Array.from({ length: previewSub.pages }).map((_, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => setPreviewPage(i)}
+                    className={`rounded-lg px-3 py-1 text-xs font-medium ${
+                      previewPage === i ? 'bg-[#0E232B] text-white' : 'bg-slate-100 text-slate-600'
+                    }`}
+                  >
+                    {i === 0 ? '正面' : i === 1 ? '背面' : `第 ${i + 1} 面`}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="flex max-h-[65vh] items-center justify-center overflow-auto rounded-xl bg-slate-100 p-3">
+              <img
+                src={submissionMediaUrl(backend, previewSub.index, previewPage, imgVersion)}
+                alt={previewSub.name}
+                className="max-h-full max-w-full rounded bg-white shadow"
+              />
+            </div>
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}

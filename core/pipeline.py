@@ -545,7 +545,10 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                     found,failed=[],set(readable)
                 request_failures.update(failed)
                 recognized.update((t['id'],t) for t in found)
-                auto_rewrite_look=bool(config['rewrite_second_look']) if 'rewrite_second_look' in config else (guided and review_modes is None)
+                auto_rewrite_look=(
+                    False if config.get('_disable_auto_review')
+                    else (bool(config['rewrite_second_look']) if 'rewrite_second_look' in config else (guided and review_modes is None))
+                )
                 if auto_rewrite_look and (physical or ref is not None) and crop_mode:
                     second_images=[];second_descs=[];second_rects={}
                     focused=set()
@@ -719,7 +722,11 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                 progress(f'第{page_no}面：判断 {start+1}—{start+len(group)}/{len(qs)}题（等待模型）')
                 grading=('这是第二遍独立复核。按老师评分规则，确有歧义就保留待审。\n' if review_modes is not None else '')
                 ids=[x['id'] for x in data]
-                try:found,failed=read_group(config,grading+engine.GRADE_PROMPT+'\n'+json.dumps(data,ensure_ascii=False),[],ids,
+                grade_client=config
+                if review_modes is None and config.get('_text_grader'):
+                    from core.dual_review import shared_reviewer
+                    grade_client=shared_reviewer(config,config['_text_grader'])
+                try:found,failed=read_group(grade_client,grading+engine.GRADE_PROMPT+'\n'+json.dumps(data,ensure_ascii=False),[],ids,
                                             '自动复判' if review_modes is not None else '判分',record,grading=True)
                 except (ValueError,OSError,SpendingStop):
                     if not guided:raise
@@ -858,7 +865,7 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
                 if q['id'] in request_failures:
                     r.update(model_request_failed=True,verdict='needs_review',reason='模型请求没有完成，可继续处理此题')
                 place_mark(r,mark_q,paper)
-                if config.get("_adaptive_stage"):r["read_model"]=config["model"]
+                if config.get("model"):r["read_model"]=config["model"]
                 group_results.append(r)
             return group_results
 

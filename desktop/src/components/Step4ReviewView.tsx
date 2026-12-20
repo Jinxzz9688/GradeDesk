@@ -1,0 +1,1095 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import {
+  AlertCircle,
+  ArrowRight,
+  BarChart3,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Crosshair,
+  Maximize2,
+  RotateCcw,
+  Slash,
+  Undo2,
+  X,
+  Zap,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { api, reviewMediaUrl } from '../api';
+import type {
+  BackendConfig,
+  NormBox,
+  ReviewIssueItem,
+  ReviewItem,
+  ReviewRunDetail,
+  ReviewState,
+  WorkspaceState,
+} from '../types';
+import { Modal } from './Modal';
+
+interface Step4ReviewViewProps {
+  backend: BackendConfig;
+  state: WorkspaceState;
+  onStateChange: (next: WorkspaceState) => void;
+  onNotify: (msg: string) => void;
+  onGoStep: (stepIndex: number) => void;
+}
+
+interface UndoEntry {
+  runIndex: number;
+  questionId: string;
+  before: Record<string, unknown>;
+}
+
+function renderMarkSvg(item: ReviewItem, box: NormBox, isSelected: boolean, wrongStyle: 'circle' | 'cross') {
+  const x = box[0] * 1000;
+  const y = box[1] * 1000;
+  const w = Math.max(8, (box[2] - box[0]) * 1000);
+  const h = Math.max(8, (box[3] - box[1]) * 1000);
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+
+  const isIssue = item.issue || item.position_pending || item.geometry_review;
+  const stroke = isIssue ? '#DD8500' : '#D90000';
+
+  if (item.verdict === 'correct' || item.verdict === 'partial') {
+    const path = `M ${x + w * 0.08} ${y + h * 0.50} Q ${x + w * 0.24} ${y + h * 0.72} ${x + w * 0.34} ${y + h * 0.82} Q ${x + w * 0.56} ${y + h * 0.44} ${x + w * 0.95} ${y + h * 0.06}`;
+    return (
+      <g>
+        {isSelected && (
+          <rect
+            x={x - 6}
+            y={y - 6}
+            width={w + 12}
+            height={h + 12}
+            rx={6}
+            fill="rgba(0, 126, 170, 0.12)"
+            stroke="#007EAA"
+            strokeWidth={2}
+            strokeDasharray="5 3"
+            vectorEffect="non-scaling-stroke"
+          />
+        )}
+        <path
+          d={path}
+          fill="none"
+          stroke={stroke}
+          strokeWidth={isSelected ? 4.2 : 3.2}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          vectorEffect="non-scaling-stroke"
+        />
+        {item.verdict === 'partial' && (
+          <line
+            x1={x + w * 0.45}
+            y1={y + h * 0.22}
+            x2={x + w * 0.78}
+            y2={y + h * 0.52}
+            stroke={stroke}
+            strokeWidth={3.2}
+            strokeLinecap="round"
+            vectorEffect="non-scaling-stroke"
+          />
+        )}
+      </g>
+    );
+  }
+
+  if (item.verdict === 'incorrect') {
+    if (wrongStyle === 'cross') {
+      const d = Math.min(w, h) * 0.42;
+      return (
+        <g>
+          {isSelected && (
+            <rect
+              x={x - 6}
+              y={y - 6}
+              width={w + 12}
+              height={h + 12}
+              rx={6}
+              fill="rgba(0, 126, 170, 0.12)"
+              stroke="#007EAA"
+              strokeWidth={2}
+              strokeDasharray="5 3"
+              vectorEffect="non-scaling-stroke"
+            />
+          )}
+          <line x1={cx - d} y1={cy - d} x2={cx + d} y2={cy + d} stroke={stroke} strokeWidth={3.4} strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+          <line x1={cx - d} y1={cy + d} x2={cx + d} y2={cy - d} stroke={stroke} strokeWidth={3.4} strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+        </g>
+      );
+    }
+    return (
+      <g>
+        <ellipse
+          cx={cx}
+          cy={cy}
+          rx={Math.max(10, w * 0.54)}
+          ry={Math.max(8, h * 0.58)}
+          fill={isSelected ? 'rgba(217, 0, 0, 0.08)' : 'none'}
+          stroke={stroke}
+          strokeWidth={isSelected ? 3.8 : 2.8}
+          vectorEffect="non-scaling-stroke"
+        />
+      </g>
+    );
+  }
+
+  return (
+    <rect
+      x={x}
+      y={y}
+      width={w}
+      height={h}
+      rx={4}
+      fill="rgba(221, 133, 0, 0.16)"
+      stroke="#DD8500"
+      strokeWidth={isSelected ? 3.5 : 2.4}
+      strokeDasharray="6 4"
+      vectorEffect="non-scaling-stroke"
+    />
+  );
+}
+
+export function Step4ReviewView({
+  backend,
+  state,
+  onStateChange,
+  onNotify,
+  onGoStep,
+}: Step4ReviewViewProps) {
+  const [review, setReview] = useState<ReviewState | null>(null);
+  const [mode, setMode] = useState<'whole' | 'fast'>('whole');
+  const [runIndex, setRunIndex] = useState<number | null>(null);
+  const [runDetail, setRunDetail] = useState<ReviewRunDetail | null>(null);
+  const [side, setSide] = useState(1);
+  const [selectedQid, setSelectedQid] = useState('');
+  const [fastIdx, setFastIdx] = useState(0);
+  const [zoom, setZoom] = useState(1);
+  const [placeMode, setPlaceMode] = useState(false);
+
+  const [transDraft, setTransDraft] = useState('');
+  const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
+  const [journalOpen, setJournalOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Smooth 60fps drag state for mark_box repositioning
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const [dragState, setDragState] = useState<{
+    qid: string;
+    startX: number;
+    startY: number;
+    origBox: NormBox;
+    liveBox: NormBox;
+  } | null>(null);
+
+  const loadState = useCallback(async (keepRun?: number | null) => {
+    try {
+      const res = await api.getReviewState();
+      setReview(res);
+      setRunIndex((prev) => {
+        const wanted = keepRun !== undefined ? keepRun : prev;
+        if (wanted !== null && res.runs.some((r) => r.run_index === wanted)) return wanted;
+        const firstWithIssues = res.runs.find((r) => r.pending > 0);
+        return firstWithIssues?.run_index ?? res.runs[0]?.run_index ?? null;
+      });
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadState();
+  }, [loadState, state.project.id, state.project.revision]);
+
+  useEffect(() => {
+    if (runIndex === null) {
+      setRunDetail(null);
+      return;
+    }
+    api
+      .getReviewRun(runIndex)
+      .then((detail) => {
+        setRunDetail(detail);
+        setSide((prev) => (detail.sides.includes(prev) ? prev : detail.sides[0] ?? 1));
+        setSelectedQid((prev) => {
+          if (prev && detail.items.some((i) => i.id === prev)) return prev;
+          const firstIssue = detail.items.find((i) => i.issue);
+          return firstIssue?.id ?? detail.items[0]?.id ?? '';
+        });
+      })
+      .catch((e) => setError((e as Error).message));
+  }, [runIndex]);
+
+  const sideItems = useMemo(
+    () => (runDetail?.items ?? []).filter((it) => it.page === side),
+    [runDetail, side],
+  );
+
+  const selectedItem = useMemo(
+    () => runDetail?.items.find((it) => it.id === selectedQid) ?? null,
+    [runDetail, selectedQid],
+  );
+
+  useEffect(() => {
+    if (selectedItem) {
+      setTransDraft(selectedItem.transcription);
+      if (runDetail?.sides.includes(selectedItem.page)) setSide(selectedItem.page);
+    }
+  }, [selectedItem, runDetail]);
+
+  const currentFastIssue: ReviewIssueItem | null = useMemo(() => {
+    const list = review?.issues ?? [];
+    if (list.length === 0) return null;
+    return list[fastIdx % list.length];
+  }, [review, fastIdx]);
+
+  const applyEdit = useCallback(
+    async (
+      targetRunIdx: number,
+      qid: string,
+      patch: Parameters<typeof api.updateReviewItem>[2],
+      advanceAfter = false,
+    ) => {
+      setSaving(true);
+      setError(null);
+      try {
+        const res = await api.updateReviewItem(targetRunIdx, qid, patch);
+        setUndoStack((stack) => [...stack.slice(-39), { runIndex: targetRunIdx, questionId: qid, before: res.before }]);
+        setReview(res.review);
+        if (targetRunIdx === runIndex) setRunDetail(res.run);
+        onStateChange(res.state);
+        if (advanceAfter) {
+          if (mode === 'whole') {
+            const nextIssue = res.run.items.find((it) => it.issue && it.id !== qid);
+            if (nextIssue) {
+              setSelectedQid(nextIssue.id);
+              setSide(nextIssue.page);
+            }
+          } else {
+            setFastIdx((i) => (res.review.issues.length ? i % res.review.issues.length : 0));
+          }
+        }
+      } catch (e) {
+        setError((e as Error).message);
+      } finally {
+        setSaving(false);
+      }
+    },
+    [mode, onStateChange, runIndex],
+  );
+
+  const handleUndo = useCallback(async () => {
+    const last = undoStack[undoStack.length - 1];
+    if (!last || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await api.restoreReviewItem(last.runIndex, last.questionId, last.before);
+      setUndoStack((stack) => stack.slice(0, -1));
+      setReview(res.review);
+      if (last.runIndex === runIndex) {
+        setRunDetail(res.run);
+        setSelectedQid(last.questionId);
+      }
+      onStateChange(res.state);
+      onNotify('已撤销上一次复核操作');
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }, [onNotify, onStateChange, runIndex, saving, undoStack]);
+
+  // Global keyboard shortcuts: 1=correct, 2=incorrect, 3=blank, 4=partial, Space=next, Cmd/Ctrl+Z=undo
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        void handleUndo();
+        return;
+      }
+
+      const targetRun = mode === 'fast' ? currentFastIssue?.run_index : runIndex;
+      const targetQid = mode === 'fast' ? currentFastIssue?.id : selectedItem?.id;
+      if (targetRun === null || targetRun === undefined || !targetQid) return;
+
+      if (e.key === '1') {
+        e.preventDefault();
+        void applyEdit(targetRun, targetQid, { verdict: 'correct', is_blank: false, reviewed: true, action: 'correct' }, true);
+      } else if (e.key === '2') {
+        e.preventDefault();
+        void applyEdit(targetRun, targetQid, { verdict: 'incorrect', is_blank: false, reviewed: true, action: 'incorrect' }, true);
+      } else if (e.key === '3') {
+        e.preventDefault();
+        void applyEdit(targetRun, targetQid, { verdict: 'incorrect', is_blank: true, reviewed: true, action: 'blank' }, true);
+      } else if (e.key === '4') {
+        e.preventDefault();
+        void applyEdit(targetRun, targetQid, { verdict: 'partial', is_blank: false, reviewed: true, action: 'partial' }, true);
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        if (mode === 'fast') {
+          setFastIdx((i) => i + 1);
+        } else if (runDetail) {
+          const issues = runDetail.items.filter((it) => it.issue);
+          if (issues.length > 0) {
+            const cur = issues.findIndex((it) => it.id === selectedQid);
+            const nxt = issues[(cur + 1) % issues.length];
+            setSelectedQid(nxt.id);
+            setSide(nxt.page);
+          }
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [applyEdit, currentFastIssue, handleUndo, mode, runDetail, runIndex, selectedItem, selectedQid]);
+
+  function stageNorm(e: MouseEvent<HTMLDivElement>): { x: number; y: number } | null {
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    return {
+      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+    };
+  }
+
+  function handleCanvasMouseDown(e: MouseEvent<HTMLDivElement>) {
+    if (e.button !== 0 || !runDetail || runIndex === null) return;
+    const pt = stageNorm(e);
+    if (!pt) return;
+
+    // Click-to-place mode for selected item
+    if (placeMode && selectedItem) {
+      const box = selectedItem.mark_box;
+      const bw = box ? Math.max(0.03, box[2] - box[0]) : 0.045;
+      const bh = box ? Math.max(0.02, box[3] - box[1]) : 0.028;
+      const x0 = Math.max(0.005, Math.min(0.995 - bw, pt.x - bw / 2));
+      const y0 = Math.max(0.005, Math.min(0.995 - bh, pt.y - bh / 2));
+      setPlaceMode(false);
+      void applyEdit(runIndex, selectedItem.id, { mark_box: [x0, y0, x0 + bw, y0 + bh], confirm_position: true, action: 'move' });
+      return;
+    }
+
+    // Hit-test mark_box to start dragging
+    const hit = sideItems.find((it) => {
+      const b = it.mark_box;
+      if (!b) return false;
+      const pad = 0.012;
+      return pt.x >= b[0] - pad && pt.x <= b[2] + pad && pt.y >= b[1] - pad && pt.y <= b[3] + pad;
+    });
+    if (hit && hit.mark_box) {
+      e.preventDefault();
+      setSelectedQid(hit.id);
+      setDragState({
+        qid: hit.id,
+        startX: pt.x,
+        startY: pt.y,
+        origBox: [...hit.mark_box] as NormBox,
+        liveBox: [...hit.mark_box] as NormBox,
+      });
+    }
+  }
+
+  function handleCanvasMouseMove(e: MouseEvent<HTMLDivElement>) {
+    if (!dragState) return;
+    const pt = stageNorm(e);
+    if (!pt) return;
+    const dx = pt.x - dragState.startX;
+    const dy = pt.y - dragState.startY;
+    const [ox0, oy0, ox1, oy1] = dragState.origBox;
+    const w = ox1 - ox0;
+    const h = oy1 - oy0;
+    const nx0 = Math.max(0.003, Math.min(0.997 - w, ox0 + dx));
+    const ny0 = Math.max(0.003, Math.min(0.997 - h, oy0 + dy));
+    setDragState({ ...dragState, liveBox: [nx0, ny0, nx0 + w, ny0 + h] });
+  }
+
+  async function handleCanvasMouseUp() {
+    if (!dragState || runIndex === null) return;
+    const { qid, origBox, liveBox } = dragState;
+    setDragState(null);
+    const moved = Math.abs(liveBox[0] - origBox[0]) > 0.002 || Math.abs(liveBox[1] - origBox[1]) > 0.002;
+    if (moved) {
+      await applyEdit(runIndex, qid, { mark_box: liveBox, confirm_position: true, action: 'drag' });
+    }
+  }
+
+  async function handleShiftOffset(dx: number, dy: number) {
+    if (!runDetail) return;
+    try {
+      const res = await api.adjustBatchOffset(runDetail.batch_id, side, dx, dy);
+      setRunDetail((prev) =>
+        prev ? { ...prev, offsets: { ...prev.offsets, [String(side)]: res.offset } } : prev,
+      );
+      onStateChange(res.state);
+      onNotify(`本面套印偏移已调至 X ${res.offset[0]} mm, Y ${res.offset[1]} mm`);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+
+  const runs = review?.runs ?? [];
+  const currentRunIdxInList = runs.findIndex((r) => r.run_index === runIndex);
+  const wrongStyle = review?.marks.wrong ?? 'circle';
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden">
+      {/* Top Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h1 className="text-base font-bold text-slate-900">4 · 核对疑点与批注</h1>
+
+          <div className="flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setMode('whole')}
+              className={`rounded-md px-3 py-1 font-medium transition ${
+                mode === 'whole' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              整卷画布
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('fast')}
+              className={`inline-flex items-center gap-1 rounded-md px-3 py-1 font-medium transition ${
+                mode === 'fast' ? 'bg-[#0D9488] text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Zap className="h-3.5 w-3.5" />
+              疑点快刷（{review?.total_issues ?? 0}）
+            </button>
+          </div>
+
+          {mode === 'whole' && runs.length > 0 && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={currentRunIdxInList <= 0}
+                onClick={() => setRunIndex(runs[currentRunIdxInList - 1].run_index)}
+                className="rounded-md border border-slate-200 bg-white p-1 text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <select
+                value={runIndex ?? ''}
+                onChange={(e) => setRunIndex(Number(e.target.value))}
+                className="max-w-[230px] rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-800 outline-none focus:border-teal-500"
+              >
+                {runs.map((r) => (
+                  <option key={r.run_index} value={r.run_index}>
+                    {String(r.sheet_no).padStart(3, '0')} · {r.student_name || r.name}（{r.score}/{r.total}，疑点 {r.pending}）
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={currentRunIdxInList < 0 || currentRunIdxInList >= runs.length - 1}
+                onClick={() => setRunIndex(runs[currentRunIdxInList + 1].run_index)}
+                className="rounded-md border border-slate-200 bg-white p-1 text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={undoStack.length === 0 || saving}
+            onClick={() => void handleUndo()}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+            title="撤销上一次判分或拖拽（⌘Z）"
+          >
+            <Undo2 className="h-3.5 w-3.5" />
+            撤销（{undoStack.length}）
+          </button>
+          <button
+            type="button"
+            onClick={() => setJournalOpen(true)}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <BarChart3 className="h-3.5 w-3.5 text-slate-500" />
+            本机复核统计
+          </button>
+          <button
+            type="button"
+            onClick={() => onGoStep(4)}
+            className="inline-flex items-center gap-1 rounded-lg bg-[#0E232B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45]"
+          >
+            第 5 步打印与讲评
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="border-b border-red-200 bg-red-50 px-5 py-2 text-xs text-red-700">{error}</div>
+      )}
+
+      {runs.length === 0 ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center text-slate-500">
+          <AlertCircle className="h-9 w-9 text-slate-300" />
+          <p className="text-sm font-medium text-slate-700">当前没有可核对的批改结果</p>
+          <p className="text-xs text-slate-400">请先在第 3 步导入学生卷并运行批改。</p>
+          <button
+            type="button"
+            onClick={() => onGoStep(2)}
+            className="mt-1 rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white hover:bg-[#0F766E]"
+          >
+            返回第 3 步批改
+          </button>
+        </div>
+      ) : mode === 'fast' ? (
+        /* ── Fast Issue Queue Mode ── */
+        <div className="flex min-h-0 flex-1 overflow-hidden bg-[#F6F8FA] p-6">
+          {!currentFastIssue ? (
+            <div className="mx-auto flex max-w-md flex-col items-center justify-center gap-3 text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600">
+                <Check className="h-7 w-7" />
+              </div>
+              <h2 className="text-lg font-bold text-slate-900">本批次全部疑点已核对完毕</h2>
+              <p className="text-sm text-slate-500">可以切回整卷抽查，或直接进入第 5 步导出 PDF / 套印原纸与生成讲评卷。</p>
+              <div className="mt-2 flex gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setMode('whole')}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  抽查整卷
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onGoStep(4)}
+                  className="rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white hover:bg-[#0F766E]"
+                >
+                  前往第 5 步打印与讲评
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="mx-auto grid w-full max-w-6xl grid-cols-12 gap-6 overflow-hidden">
+              {/* Left: Focused Local Crop Preview */}
+              <div className="col-span-7 flex min-h-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
+                <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3 text-xs">
+                  <span className="font-semibold text-slate-800">
+                    原纸 {String(currentFastIssue.sheet_no).padStart(3, '0')} · {currentFastIssue.student_name || currentFastIssue.paper_name} · {currentFastIssue.label}（第 {currentFastIssue.page} 面）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRunIndex(currentFastIssue.run_index);
+                      setSide(currentFastIssue.page);
+                      setSelectedQid(currentFastIssue.id);
+                      setMode('whole');
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-slate-600 hover:bg-slate-50"
+                  >
+                    <Maximize2 className="h-3.5 w-3.5" />
+                    展开整卷查看
+                  </button>
+                </div>
+
+                <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#DCE3E8]/60 p-4">
+                  <FastCropPreview
+                    src={reviewMediaUrl(backend, currentFastIssue.run_index, currentFastIssue.page)}
+                    crop={currentFastIssue.crop_rect}
+                    markBox={currentFastIssue.mark_box}
+                    targetBox={currentFastIssue.target_box}
+                  />
+                </div>
+              </div>
+
+              {/* Right: Fast Verdict Decision Card */}
+              <div className="col-span-5 flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+                <div className="space-y-4 overflow-y-auto">
+                  <div className="flex items-center justify-between">
+                    <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-800">
+                      剩余 {review?.total_issues ?? 0} 道疑点
+                    </span>
+                    <span className="text-xs text-slate-400">快捷键：1对 · 2错 · 3空 · 4半对 · Space跳 · ⌘Z撤</span>
+                  </div>
+
+                  <div>
+                    <div className="text-xs font-medium text-slate-400">参考答案</div>
+                    <div className="mt-1 rounded-xl bg-teal-50/70 px-3.5 py-2.5 text-base font-semibold text-teal-950">
+                      {currentFastIssue.expected || '（未填参考答案）'}
+                    </div>
+                  </div>
+
+                  {currentFastIssue.rubric && (
+                    <div className="text-xs leading-relaxed text-slate-600">
+                      <span className="font-medium text-slate-700">评分规则：</span>
+                      {currentFastIssue.rubric}
+                    </div>
+                  )}
+
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs whitespace-pre-wrap text-slate-700">
+                    {currentFastIssue.reading_summary}
+                  </div>
+
+                  {currentFastIssue.reason && (
+                    <div className="text-xs text-amber-800">模型备注：{currentFastIssue.reason}</div>
+                  )}
+                </div>
+
+                <div className="mt-5 grid grid-cols-2 gap-2.5 pt-4 border-t border-slate-100">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      void applyEdit(
+                        currentFastIssue.run_index,
+                        currentFastIssue.id,
+                        { verdict: 'correct', is_blank: false, reviewed: true, action: 'correct' },
+                        true,
+                      )
+                    }
+                    className="flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 py-3 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    <Check className="h-4 w-4" />
+                    1 · 判对 ✓
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      void applyEdit(
+                        currentFastIssue.run_index,
+                        currentFastIssue.id,
+                        { verdict: 'incorrect', is_blank: false, reviewed: true, action: 'incorrect' },
+                        true,
+                      )
+                    }
+                    className="flex items-center justify-center gap-1.5 rounded-xl bg-red-600 py-3 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                  >
+                    <X className="h-4 w-4" />
+                    2 · 判错
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      void applyEdit(
+                        currentFastIssue.run_index,
+                        currentFastIssue.id,
+                        { verdict: 'incorrect', is_blank: true, reviewed: true, action: 'blank' },
+                        true,
+                      )
+                    }
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    3 · 未作答
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      void applyEdit(
+                        currentFastIssue.run_index,
+                        currentFastIssue.id,
+                        { verdict: 'partial', is_blank: false, reviewed: true, action: 'partial' },
+                        true,
+                      )
+                    }
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 py-2.5 text-sm font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                  >
+                    <Slash className="h-3.5 w-3.5" />
+                    4 · 半对
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        /* ── Whole-Sheet Interactive Annotation Canvas Mode ── */
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* Left: Questions on current face */}
+          <div className="flex w-60 shrink-0 flex-col border-r border-slate-200 bg-white">
+            <div className="flex items-center justify-between border-b border-slate-100 px-3 py-2.5 text-xs">
+              <div className="flex gap-1">
+                {(runDetail?.sides ?? [1]).map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setSide(s)}
+                    className={`rounded-md px-2.5 py-1 font-medium ${
+                      side === s ? 'bg-[#0E232B] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {s === 1 ? '正面' : s === 2 ? '背面' : `第 ${s} 面`}
+                  </button>
+                ))}
+              </div>
+              <span className="text-[11px] text-slate-400">{sideItems.length} 题</span>
+            </div>
+
+            <div className="flex-1 space-y-1 overflow-y-auto p-2">
+              {sideItems.map((it) => {
+                const active = it.id === selectedQid;
+                return (
+                  <button
+                    key={it.id}
+                    type="button"
+                    onClick={() => setSelectedQid(it.id)}
+                    className={`flex w-full items-center justify-between rounded-xl border px-3 py-2 text-left text-xs transition ${
+                      active
+                        ? 'border-teal-500 bg-teal-50/70'
+                        : it.issue
+                          ? 'border-amber-200 bg-amber-50/50 hover:bg-amber-50'
+                          : 'border-transparent hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="min-w-0 pr-2">
+                      <div className="truncate font-semibold text-slate-900">{it.label}</div>
+                      <div className="mt-0.5 truncate text-[11px] text-slate-500">
+                        {it.is_blank ? '未作答' : it.transcription || '—'}
+                      </div>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                        it.issue
+                          ? 'bg-amber-100 text-amber-800'
+                          : it.verdict === 'correct'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : it.verdict === 'partial'
+                              ? 'bg-amber-50 text-amber-700'
+                              : 'bg-red-50 text-red-700'
+                      }`}
+                    >
+                      {it.issue ? '疑点' : it.verdict === 'correct' ? '✓' : it.verdict === 'partial' ? '✓/' : '×'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Center: Draggable Annotation Canvas */}
+          <div className="flex min-w-0 flex-1 flex-col bg-[#DCE3E8]/70">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-1.5 text-xs">
+              <div className="flex items-center gap-2 text-slate-600">
+                <span>提示：可直接拖动红勾/红圈调整批注位置</span>
+                <button
+                  type="button"
+                  disabled={!selectedItem}
+                  onClick={() => setPlaceMode((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
+                    placeMode ? 'bg-[#0D9488] text-white' : 'bg-white text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <Crosshair className="h-3.5 w-3.5" />
+                  {placeMode ? '点击试卷落点…' : '点选重定位'}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.15).toFixed(2)))}
+                  className="rounded bg-white p-1 text-slate-600 hover:bg-slate-100"
+                >
+                  <ZoomOut className="h-3.5 w-3.5" />
+                </button>
+                <span className="w-11 text-center font-mono text-[11px]">{Math.round(zoom * 100)}%</span>
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.min(2.6, +(z + 0.15).toFixed(2)))}
+                  className="rounded bg-white p-1 text-slate-600 hover:bg-slate-100"
+                >
+                  <ZoomIn className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoom(1)}
+                  className="rounded bg-white p-1 text-slate-600 hover:bg-slate-100"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div
+              className="flex-1 overflow-auto p-5"
+              onWheel={(e) => {
+                if (e.ctrlKey || e.metaKey) {
+                  e.preventDefault();
+                  setZoom((z) => Math.max(0.5, Math.min(2.6, +(z + (e.deltaY < 0 ? 0.12 : -0.12)).toFixed(2))));
+                }
+              }}
+            >
+              {runIndex !== null && (
+                <div className="mx-auto flex justify-center">
+                  <div
+                    ref={stageRef}
+                    onMouseDown={handleCanvasMouseDown}
+                    onMouseMove={handleCanvasMouseMove}
+                    onMouseUp={() => void handleCanvasMouseUp()}
+                    onMouseLeave={() => {
+                      if (dragState) void handleCanvasMouseUp();
+                    }}
+                    style={{ width: `${Math.round(690 * zoom)}px` }}
+                    className={`relative select-none overflow-hidden rounded-lg bg-white shadow-lg ${
+                      placeMode ? 'cursor-crosshair' : dragState ? 'cursor-grabbing' : 'cursor-grab'
+                    }`}
+                  >
+                    <img
+                      src={reviewMediaUrl(backend, runIndex, side)}
+                      alt={`第 ${side} 面`}
+                      draggable={false}
+                      className="block h-auto w-full"
+                    />
+                    <svg
+                      viewBox="0 0 1000 1000"
+                      preserveAspectRatio="none"
+                      className="pointer-events-none absolute inset-0 h-full w-full"
+                    >
+                      {sideItems.map((it) => {
+                        const box = dragState?.qid === it.id ? dragState.liveBox : it.mark_box;
+                        if (!box) return null;
+                        return <g key={it.id}>{renderMarkSvg(it, box, it.id === selectedQid, wrongStyle)}</g>;
+                      })}
+                    </svg>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right: Selected Item Inspector & Quick Verdict */}
+          <div className="flex w-80 shrink-0 flex-col border-l border-slate-200 bg-white p-4">
+            {!selectedItem || runIndex === null ? (
+              <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
+                点击左侧或画布中的题目查看详情与判分
+              </div>
+            ) : (
+              <div className="flex flex-1 flex-col gap-3.5 overflow-y-auto">
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-bold text-slate-900">{selectedItem.label}</span>
+                  <span className="text-xs text-slate-400">得分：{selectedItem.score}</span>
+                </div>
+
+                <div className="rounded-xl bg-teal-50/70 p-3 text-xs">
+                  <div className="text-slate-500">参考答案</div>
+                  <div className="mt-0.5 text-sm font-semibold text-teal-950">{selectedItem.expected || '—'}</div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-600">学生作答转录</label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={transDraft}
+                      onChange={(e) => setTransDraft(e.target.value)}
+                      className="min-w-0 flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-sm outline-none focus:border-teal-500"
+                    />
+                    {transDraft !== selectedItem.transcription && (
+                      <button
+                        type="button"
+                        onClick={() => void applyEdit(runIndex, selectedItem.id, { transcription: transDraft, action: 'transcribe' })}
+                        className="rounded-lg bg-slate-800 px-2.5 text-xs text-white"
+                      >
+                        存
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] whitespace-pre-wrap text-slate-700">
+                  {selectedItem.reading_summary}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      void applyEdit(runIndex, selectedItem.id, { verdict: 'correct', is_blank: false, reviewed: true, action: 'correct' }, true)
+                    }
+                    className="rounded-lg bg-emerald-600 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+                  >
+                    1 · 判对 ✓
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      void applyEdit(runIndex, selectedItem.id, { verdict: 'incorrect', is_blank: false, reviewed: true, action: 'incorrect' }, true)
+                    }
+                    className="rounded-lg bg-red-600 py-2 text-xs font-semibold text-white hover:bg-red-700"
+                  >
+                    2 · 判错
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      void applyEdit(runIndex, selectedItem.id, { verdict: 'incorrect', is_blank: true, reviewed: true, action: 'blank' }, true)
+                    }
+                    className="rounded-lg border border-slate-200 bg-white py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    3 · 未作答
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      void applyEdit(runIndex, selectedItem.id, { verdict: 'partial', is_blank: false, reviewed: true, action: 'partial' }, true)
+                    }
+                    className="rounded-lg border border-amber-300 bg-amber-50 py-2 text-xs font-medium text-amber-900 hover:bg-amber-100"
+                  >
+                    4 · 半对 ✓/
+                  </button>
+                </div>
+
+                {(selectedItem.position_pending || selectedItem.geometry_review) && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void applyEdit(runIndex, selectedItem.id, { confirm_position: true, action: 'position' })}
+                    className="w-full rounded-lg border border-teal-400 bg-teal-50 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-100"
+                  >
+                    确认当前批注位置
+                  </button>
+                )}
+
+                {/* Batch Offset Micro-adjustment */}
+                <div className="mt-auto rounded-xl border border-slate-200 bg-slate-50/80 p-3 text-xs">
+                  <div className="flex items-center justify-between font-medium text-slate-700">
+                    <span>微调整批当前面偏移</span>
+                    <span className="font-mono text-[11px] text-slate-500">
+                      X {runDetail?.offsets[String(side)]?.[0] ?? 0} / Y {runDetail?.offsets[String(side)]?.[1] ?? 0} mm
+                    </span>
+                  </div>
+                  <div className="mt-2 grid grid-cols-4 gap-1.5">
+                    {[
+                      ['←', -0.5, 0],
+                      ['→', 0.5, 0],
+                      ['↑', 0, -0.5],
+                      ['↓', 0, 0.5],
+                    ].map(([lbl, dx, dy]) => (
+                      <button
+                        key={lbl as string}
+                        type="button"
+                        onClick={() => void handleShiftOffset(dx as number, dy as number)}
+                        className="rounded-md border border-slate-200 bg-white py-1 font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        {lbl as string} 0.5
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Local Review Journal Stats Modal */}
+      <Modal
+        open={journalOpen}
+        title="本机复核统计"
+        subtitle="来自本机 review_history.sqlite3，按题型与复判状态汇总（不自动上传）。"
+        onClose={() => setJournalOpen(false)}
+      >
+        {!review?.journal.length ? (
+          <div className="py-10 text-center text-sm text-slate-400">暂无复核历史记录</div>
+        ) : (
+          <table className="w-full border-collapse text-xs">
+            <thead className="bg-slate-50 text-left text-slate-500">
+              <tr>
+                <th className="border-b border-slate-200 px-3 py-2">分类</th>
+                <th className="border-b border-slate-200 px-2 py-2 text-right">总数</th>
+                <th className="border-b border-slate-200 px-2 py-2 text-right">待核对</th>
+                <th className="border-b border-slate-200 px-2 py-2 text-right">对</th>
+                <th className="border-b border-slate-200 px-2 py-2 text-right">错</th>
+                <th className="border-b border-slate-200 px-2 py-2 text-right">半对</th>
+                <th className="border-b border-slate-200 px-2 py-2 text-right">未答</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {review.journal.map((row) => (
+                <tr key={row.category}>
+                  <td className="px-3 py-2 font-medium text-slate-800">{row.category}</td>
+                  <td className="px-2 py-2 text-right font-mono">{row.total}</td>
+                  <td className="px-2 py-2 text-right font-mono text-amber-700">{row.pending}</td>
+                  <td className="px-2 py-2 text-right font-mono text-emerald-700">{row.correct}</td>
+                  <td className="px-2 py-2 text-right font-mono text-red-600">{row.incorrect}</td>
+                  <td className="px-2 py-2 text-right font-mono">{row.partial}</td>
+                  <td className="px-2 py-2 text-right font-mono text-slate-400">{row.blank}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Modal>
+    </div>
+  );
+}
+
+function FastCropPreview({
+  src,
+  crop,
+  markBox,
+  targetBox,
+}: {
+  src: string;
+  crop: NormBox | null;
+  markBox: NormBox | null;
+  targetBox: NormBox | null;
+}) {
+  const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const img = new Image();
+    img.onload = () => {
+      setNatural({ w: img.naturalWidth, h: img.naturalHeight });
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect: NormBox = crop ?? [0, 0, 1, 1];
+      const sx = Math.max(0, Math.floor(rect[0] * img.naturalWidth));
+      const sy = Math.max(0, Math.floor(rect[1] * img.naturalHeight));
+      const sw = Math.max(20, Math.ceil((rect[2] - rect[0]) * img.naturalWidth));
+      const sh = Math.max(20, Math.ceil((rect[3] - rect[1]) * img.naturalHeight));
+      canvas.width = sw;
+      canvas.height = sh;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+
+      const drawBox = (box: NormBox | null, color: string, dashed: boolean) => {
+        if (!box) return;
+        const bx = box[0] * img.naturalWidth - sx;
+        const by = box[1] * img.naturalHeight - sy;
+        const bw = (box[2] - box[0]) * img.naturalWidth;
+        const bh = (box[3] - box[1]) * img.naturalHeight;
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = Math.max(2, sw * 0.004);
+        if (dashed) ctx.setLineDash([8, 5]);
+        ctx.strokeRect(bx, by, bw, bh);
+        ctx.restore();
+      };
+      drawBox(targetBox, '#0D9488', true);
+      drawBox(markBox, '#DD8500', false);
+    };
+    img.src = src;
+  }, [src, crop, markBox, targetBox]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="max-h-full max-w-full rounded-lg bg-white shadow-md"
+      aria-label={natural ? '局部裁图特写' : '加载中'}
+    />
+  );
+}

@@ -871,6 +871,7 @@ class ReviewPane(ttk.Frame):
         else:r.pop('score_ratio',None)
         r['transcription'] = text
         r['teacher_verdict'] = True
+        r.pop('auto_approved', None)
         r['reason'] = '教师已核对原卷并确认判分'
         if was_blank and not is_blank and not adjusted:
             # A number circle is not evidence for where an answer was written.
@@ -937,6 +938,7 @@ class ReviewPane(ttk.Frame):
         if not ReviewPane._can_confirm_position(r):return
         before=review_snapshot(self,r)
         r.update(reviewed=True,geometry_review=False)
+        r.pop('auto_approved', None)
         self.adjusted_position = None
         self.select(r)
         if not commit_review_edit(self,getattr(self,'run',None),r,before):return
@@ -998,6 +1000,7 @@ class ReviewPane(ttk.Frame):
         if messagebox.askyesno('批量审核', f'将确认{len(eligible)}题；跳过{skipped}道待复核题。继续？'):
             for r in eligible:
                 r['reviewed'] = True
+                r.pop('auto_approved', None)
             if self.selected:
                 self.select(self.selected)
             self.app.checkpoint()

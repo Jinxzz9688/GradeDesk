@@ -22,11 +22,12 @@ from core.app_state import new_assignment_path, working_class_index
 from core.local_preferences import LocalPreferences, apply_models, capture_models
 from core.cloud_ocr import OCR_MODELS,OCR_URL
 from core.grading_modes import MODE_LABELS, MODE_HELP, FLASH_URL, RELAY_URL, OFFICIAL, connections as mode_connections
+from core.version import APP_TITLE
 
 ROOT=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent))
 class App(Workflow):
  def __init__(self,root):
-  self.root=root;root.title('纸羽 · GradeDesk 2.0 Beta 10 · 本地试用')
+  self.root=root;root.title(APP_TITLE)
   dpi=root.winfo_fpixels('1i')
   width=min(theme.dpi_pixels(1380,dpi),root.winfo_screenwidth()-36)
   height=min(theme.dpi_pixels(900,dpi),root.winfo_screenheight()-82)

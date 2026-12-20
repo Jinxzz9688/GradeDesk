@@ -305,3 +305,21 @@ def reconcile_students(previous, incoming):
             student_id = prior[0]['id']
         result.append({**s, 'id': student_id or uuid.uuid4().hex})
     return result
+
+
+def roster_number_conflicts(previous, incoming):
+    """Return number->(old_name, new_name) pairs where an existing student ID would swap owners."""
+    by_number = {
+        unicodedata.normalize('NFKC', s['number']).casefold(): s['name']
+        for s in previous if s.get('number')
+    }
+    conflicts = []
+    for s in incoming:
+        num = s.get('number') or ''
+        if not num:
+            continue
+        key = unicodedata.normalize('NFKC', num).casefold()
+        old_name = by_number.get(key)
+        if old_name and old_name != s['name']:
+            conflicts.append({'number': num, 'previous_name': old_name, 'incoming_name': s['name']})
+    return conflicts

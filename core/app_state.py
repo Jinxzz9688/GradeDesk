@@ -88,12 +88,38 @@ def compute_step_states(project):
           if not run.get('comparison_only') and run.get('revision')==revision and run.get('submission') in active}
     results=[r for run in runs.values() for r in run.get('results',())]
     pending=sum(bool(review_issue(row)) for row in results)
+    def _run_requests_finished(run):
+        rows = run.get('results', ())
+        if not rows:
+            return False
+        d_items = ((run.get('dual_review') or {}).get('items')) or {}
+        p_items = ((run.get('precision_review') or {}).get('items')) or {}
+        is_precise = run.get('grading_mode') == 'precise'
+        for r in rows:
+            if r.get('teacher_verdict'):
+                continue
+            if r.get('model_request_failed'):
+                return False
+            qid = r.get('id')
+            if is_precise and (d_items.get(qid) or {}).get('state') == 'missing':
+                return False
+            if (p_items.get(qid) or {}).get('state') == 'missing':
+                return False
+        return True
+
     ready_answers=bool(questions) and all(q.get('confirmed') for q in questions)
-    grading_done=bool(active) and len(runs)==len(active) and all(run.get('results') for run in runs.values())
+    grading_done=bool(active) and len(runs)==len(active) and all(_run_requests_finished(run) for run in runs.values())
     review_done=grading_done and all(not output_issue(row) for row in results)
     active_faces={(s.get('batch_id'),side) for s in active.values() if s.get('batch_id') for side in s.get('mapping',())}
-    finished={(job.get('batch_id'),job.get('side')) for job in project.get('print_jobs',())
-              if job.get('revision')==revision and job.get('status')=='教师确认完成'}
+    finished=set()
+    for job in project.get('print_jobs',()):
+        if job.get('stale') or job.get('revision')!=revision or job.get('status')!='教师确认完成':
+            continue
+        bid,side=job.get('batch_id'),job.get('side')
+        if side==0:
+            finished.update((bid,face) for face in (1,2))
+        else:
+            finished.add((bid,side))
     states=(
         DONE if project.get('blank') else WORKING if project.get('context') else NOT_STARTED,
         DONE if ready_answers else WORKING if questions else NOT_STARTED,
@@ -102,6 +128,26 @@ def compute_step_states(project):
         DONE if review_done and active_faces and active_faces<=finished else WORKING if review_done else NOT_STARTED,
     )
     return {'states':states,'pending_review':pending}
+
+
+def invalidate_print_jobs(project, *, faces=None, batch_ids=None, revision=None,
+                          reason='结果已更新，需重新打印'):
+    """Mark matching print jobs (confirmed or unconfirmed) stale without deleting history."""
+    changed = False
+    for job in project.get('print_jobs', ()):
+        if job.get('stale'):
+            continue
+        if revision is not None and job.get('revision') != revision:
+            continue
+        if batch_ids is not None and job.get('batch_id') not in batch_ids:
+            continue
+        side = job.get('side')
+        if faces is not None and side != 0 and side not in faces:
+            continue
+        job['stale'] = True
+        job['stale_reason'] = reason
+        changed = True
+    return changed
 
 def class_names(project):
     names=dict.fromkeys(str(b.get('classroom',{}).get('name','')).strip() for b in project.get('batches',[]))

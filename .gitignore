@@ -3,6 +3,9 @@
 __pycache__/
 .test-temp/
 *.json
+!desktop/*.json
+!desktop/src-tauri/*.json
+!desktop/src-tauri/capabilities/*.json
 *.assets/
 *.sqlite3*
 *.db
@@ -10,8 +13,14 @@ __pycache__/
 .env*
 build/
 dist/
+desktop/dist/
+desktop/node_modules/
+desktop/src-tauri/target/
+desktop/src-tauri/resources/
 *.app/
+*.dmg
 *.icns
+!desktop/src-tauri/icons/*.icns
 *.zip
 *.pdf
 *.xlsx

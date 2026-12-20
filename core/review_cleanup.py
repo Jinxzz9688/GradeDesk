@@ -66,7 +66,7 @@ def clear_stale_manual_layout_review(q,r,entry=None):
     return True
 
 
-def reconcile_saved_precision(r,q,entry,prec_entry):
+def reconcile_saved_precision(r,q,entry,prec_entry,run=None):
     from copy import deepcopy
     from core.answer_location import reliable_question
     from core.dual_review import reconcile_tie
@@ -89,6 +89,30 @@ def reconcile_saved_precision(r,q,entry,prec_entry):
             copy['geometry_review']=False
         return copy
     first,second,third=(clean(entry.get('first')),clean(entry.get('second')),clean(prec_entry.get('third')))
+    from core.model_registry import canonical_model_key
+    run_dict = run if isinstance(run, dict) else {}
+    t_key=canonical_model_key(
+        (third or {}).get('fallback_model')
+        or (third or {}).get('read_model')
+        or (((run_dict.get('precision_review') or {}).get('model') or {}).get('model'))
+        or ''
+    )
+    f_key=canonical_model_key(
+        (first or {}).get('fallback_model')
+        or (first or {}).get('read_model')
+        or ((run_dict.get('grading_connection') or {}).get('model'))
+        or run_dict.get('model')
+        or ''
+    )
+    s_key=canonical_model_key(
+        (second or {}).get('fallback_model')
+        or (second or {}).get('read_model')
+        or (((run_dict.get('dual_review') or {}).get('reviewer') or {}).get('model'))
+        or run_dict.get('auto_review_model')
+        or ''
+    )
+    if t_key and t_key in {m for m in (f_key, s_key) if m}:
+        return False
     settled,state=reconcile_tie(r,first,second,third,q)
     if state!='resolved' or review_issue(settled):
         return False
@@ -421,6 +445,7 @@ def repair_saved_review(project):
             first=original.get(r['id'],{})
             entry=entries.get(r['id'],{})
             if (entry.get('state')=='missing'
+                and run.get('grading_mode')!='precise'
                 and r.get('reason')=='拟扣分的作答未完成复读，请核对原字迹后判分'
                 and not any(r.get(k) for k in ('reviewed','manual_mark','teacher_verdict','geometry_review','position_pending','revision_state','source_location_conflict','crop_suspect'))
                 and first.get('verdict')=='incorrect' and clear_deduction(first)
@@ -439,7 +464,7 @@ def repair_saved_review(project):
                     fixed+=1
             if clear_stale_review(q,r):fixed+=1
             if clear_stale_manual_layout_review(q,r,entry or None):fixed+=1
-            if reconcile_saved_precision(r,q,entry,precs.get(r['id'])):fixed+=1
+            if reconcile_saved_precision(r,q,entry,precs.get(r['id']),run=run):fixed+=1
         fixed+=restore_saved_empty_answers(run,project['questions'],project.get('blank',[]),paper)
         fixed+=restore_saved_rewrite_locations(run,project['questions'],project.get('blank',[]),paper)
         fixed+=restore_saved_safe_marks(run,project['questions'],project.get('blank',[]),paper)
@@ -478,7 +503,9 @@ def repair_saved_review(project):
                 from core.layout import place_safe_mark
                 if place_safe_mark(r,q,paper):
                     fixed+=1
-            # Uncontested items do not require manual re-confirmation.
+        from core.layout import enforce_run_review_holds
+        enforce_run_review_holds(run)
+        for r in run.get('results',[]):
             if not r.get('reviewed') and r.get('verdict') in DECIDED and not review_issue(r) and valid_box(r.get('mark_box')):
                 r['reviewed']=True
         if 'auto_review_summary' in run:
@@ -488,14 +515,15 @@ def repair_saved_review(project):
 
 def local_retry_candidates(run,questions):
     from core.choices import has_choice_rubric
-    from core.layout import review_issue
+    from core.layout import review_issue, row_incomplete_review_reason
     byid={q['id']:q for q in questions}
     if run.get('choice_geometry_checked') or not run.get('grading_mode'):return []
     audited=run.get('dual_review',{}).get('items',{})
     return [r for r in run.get('results',()) if review_issue(r) and has_choice_rubric(byid.get(r['id'],{}))
             and single_letter(r.get('transcription')) and not any(r.get(k) for k in
-            ('tf_status','reviewed','teacher_verdict','manual_mark','revision_state','other_choice_box','source_location_conflict','model_request_failed'))
-            and audited.get(r['id'],{}).get('state')!='conflict']
+            ('tf_status','reviewed','teacher_verdict','teacher_transcription','manual_mark','revision_state','other_choice_box','source_location_conflict','model_request_failed'))
+            and audited.get(r['id'],{}).get('state')!='conflict'
+            and not row_incomplete_review_reason(run,r)]
 
 
 def needs_saved_choice_check(run,questions):
@@ -533,7 +561,7 @@ def recheck_saved_choices(run,questions,templates,paper):
             competing={k:b for group in lines.values() if len(group)>=3 for k,b in group.items()}
             for r in run['results']:
                 key=r['id']
-                if (key not in competing or any(r.get(k) for k in ('teacher_verdict','manual_mark','reviewed'))
+                if (key not in competing or any(r.get(k) for k in ('teacher_verdict','teacher_transcription','manual_mark','reviewed'))
                     or (r.get('revision_state')=='replaced' and valid_box(r.get('final_answer_bbox')))):continue
                 r.update(other_choice_box=competing[key],verdict='needs_review',
                          reason='本组多行均在框外另写了选项，需核对最终保留的作答')

@@ -1193,7 +1193,7 @@ class Workflow:
                     # Uncontested items do not require manual re-confirmation once all grading passes complete.
                     for r in result.get('results',[]):
                         if not r.get('reviewed') and r.get('verdict') in DECIDED and not review_issue(r) and valid_box(r.get('mark_box')):
-                            r['reviewed']=True
+                            r['reviewed']=True;r['auto_approved']=True
                     run={**result,'model_route':route,'submission':i,'model':c['model'],'provider':c['provider'],'revision':rev,'time':time.strftime('%Y-%m-%d %H:%M:%S')}
                     self.events.put(('partial_run',run))
                     return i,result['auto_review_summary'],None

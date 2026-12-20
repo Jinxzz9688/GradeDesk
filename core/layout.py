@@ -1,5 +1,6 @@
 """Canonical template coordinates and per-student handwriting marks."""
 import copy
+import re
 from core.marks import CHECK_VERDICTS, DECIDED, valid_box,padded,variant
 from core.geometry import check_box
 from core.answer_location import ink_row_center,print_candidate
@@ -12,6 +13,27 @@ def seed_layout(questions):
             b=q['write_box'];q.setdefault('anchor',[(b[0]+b[2])/2,(b[1]+b[3])/2])
             if 'ink_row_y' in q:q['ink_row_y']=ink_row_center(q)
     return questions
+
+def apply_manual_box(q, key, box, *, keep_read_region=False):
+    """Apply a manually adjusted question box and clear stale auto-detected sub-regions."""
+    if box is None:
+        q.pop(key, None)
+    else:
+        q[key] = [round(float(x), 5) for x in box]
+    if not keep_read_region and key != 'number_bbox':
+        q.pop('read_region', None)
+    q['layout_source'] = 'manual'
+    q.pop('auto_layout_note', None)
+    if key == 'write_box':
+        q.pop('choice_slot_box', None)
+        q.pop('ink_row_y', None)
+        q.pop('slot_box', None)
+        if valid_box(q.get('write_box')):
+            b = q['write_box']
+            q['anchor'] = [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]
+        else:
+            q.pop('anchor', None)
+    return q
 
 def relative_box(b,source,target):
     if not all(valid_box(x) for x in (b,source,target)):return None
@@ -28,8 +50,34 @@ def choice_mark_box(center,paper,ink=None):
     dy=min(max(4,min(9,ih+1.5))/(2*h),y,1-y)
     return [x-dx,y-dy,x+dx,y+dy]
 
+_CHOICE_REASON_RE = re.compile(r'学生选\s*([A-Za-z])\s*[，,]\s*参考选项\s*([A-Za-z])')
+
+
+def verdict_contradicts_reading(r):
+    """Detect contradictions between saved transcription, verdict, and choice reason."""
+    if r.get('transcription_needs_verdict'):
+        return True
+    if r.get('teacher_verdict'):
+        return False
+    raw = (r.get('transcription') or '').strip()
+    if r.get('is_blank') and raw and r.get('teacher_transcription'):
+        return True
+    m = _CHOICE_REASON_RE.search(str(r.get('reason') or ''))
+    if m:
+        from core.choices import single_letter
+        stated_pick, stated_key = m[1].upper(), m[2].upper()
+        actual_pick = single_letter(raw)
+        if actual_pick and actual_pick != stated_pick:
+            return True
+        expected_verdict = 'correct' if stated_pick == stated_key else 'incorrect'
+        if r.get('verdict') in DECIDED and r.get('verdict') != expected_verdict:
+            return True
+    return False
+
+
 def answer_needs_review(r):
     if r.get('verdict')=='needs_review':return True
+    if verdict_contradicts_reading(r):return True
     if r.get('teacher_verdict') and r.get('reviewed'):return False
     if r.get('revision_state')=='ambiguous' and not valid_box(r.get('final_answer_bbox')):
         return True
@@ -189,9 +237,95 @@ def ink_location_needs_review(r,q):
     return state not in ('ink','no_ink') or (state=='no_ink' and not r.get('is_blank'))
 
 def review_issue(r):
-    return bool(answer_needs_review(r) or r.get('position_pending') or r.get('geometry_review'))
+    return bool(
+        r.get('region_stale')
+        or r.get('incomplete_review_hold')
+        or answer_needs_review(r)
+        or r.get('position_pending')
+        or r.get('geometry_review')
+    )
+
+
+def row_incomplete_review_reason(run, r):
+    """Return a non-empty blocking reason if independent review/arbitration is incomplete or non-independent."""
+    if not isinstance(run, dict) or not isinstance(r, dict):
+        return None
+    if r.get('teacher_verdict'):
+        return None
+    if r.get('model_request_failed'):
+        return '模型请求未完成，请继续批改或由教师人工核对'
+    qid = r.get('id')
+    if not qid:
+        return None
+    d_item = (((run.get('dual_review') or {}).get('items')) or {}).get(qid) or {}
+    p_item = (((run.get('precision_review') or {}).get('items')) or {}).get(qid) or {}
+    d_state = d_item.get('state')
+    p_state = p_item.get('state')
+    is_precise = run.get('grading_mode') == 'precise'
+
+    if is_precise and d_state == 'missing':
+        return '精确批改独立复判未完成，请继续批改或由教师人工核对'
+    if p_state == 'missing':
+        return '精确批改三审仲裁未完成，请继续批改或由教师人工核对'
+    if p_state in ('conflict', 'uncertain'):
+        return '三审仲裁仍存分歧或疑点，请教师人工核对'
+    if d_state == 'conflict' and p_state != 'resolved':
+        return '双模型判分存在分歧且未完成独立仲裁，请教师人工核对'
+    if p_state == 'resolved' or (d_state in ('conflict', 'uncertain') and p_item.get('third')):
+        # Even if marked resolved (in live or historical runs for conflict/uncertain),
+        # ensure 3rd arbiter is not the same underlying canonical model via another gateway or date alias.
+        from core.model_registry import canonical_model_key
+
+        first_m = canonical_model_key(
+            (d_item.get('first') or {}).get('fallback_model')
+            or (d_item.get('first') or {}).get('read_model')
+            or ((run.get('grading_connection') or {}).get('model'))
+            or run.get('model')
+            or ''
+        )
+        second_m = canonical_model_key(
+            (d_item.get('second') or {}).get('fallback_model')
+            or (d_item.get('second') or {}).get('read_model')
+            or (((run.get('dual_review') or {}).get('reviewer') or {}).get('model'))
+            or run.get('auto_review_model')
+            or ''
+        )
+        third_m = canonical_model_key(
+            (p_item.get('third') or {}).get('fallback_model')
+            or (p_item.get('third') or {}).get('read_model')
+            or (((run.get('precision_review') or {}).get('model') or {}).get('model'))
+            or ''
+        )
+        if third_m and third_m in {m for m in (first_m, second_m) if m}:
+            return '仲裁模型与初读或复核属于同一底层模型，分歧或疑点题需教师人工终审'
+    return None
+
+
+def enforce_run_review_holds(run):
+    """Ensure incomplete precise reviews and unresolved conflicts stay in needs_review across partial saves & reloads."""
+    if not isinstance(run, dict):
+        return run
+    for r in run.get('results', ()):
+        reason = row_incomplete_review_reason(run, r)
+        if reason:
+            r['verdict'] = 'needs_review'
+            r['reviewed'] = False
+            r['incomplete_review_hold'] = True
+            r.pop('auto_approved', None)
+            r.pop('local_choice_confirmed', None)
+            cur_reason = str(r.get('reason') or '')
+            if not cur_reason or '一致' in cur_reason or '正确' in cur_reason or '本地复读' in cur_reason:
+                r['reason'] = reason
+        else:
+            r.pop('incomplete_review_hold', None)
+    if isinstance(run.get('auto_review_summary'), dict):
+        run['auto_review_summary']['remaining'] = sum(bool(review_issue(r)) for r in run.get('results', ()))
+    return run
+
 
 def output_issue(r):
+    if r.get('region_stale'):return '题框已调整，待重批'
+    if r.get('incomplete_review_hold'):return '独立复判未完成或存在分歧'
     if (r.get('position_pending') or r.get('geometry_review') or
             ('mark_box' in r and not valid_box(r['mark_box']))):return '位置待确认'
     if answer_needs_review(r) or r.get('verdict') not in DECIDED:return '答案待判断'
@@ -209,7 +343,7 @@ def approve_clear(project,bid,require_calibration=True):
         if run.get('coordinate_space')!='template':continue
         for r in run['results']:
             if (not require_calibration or calibration_valid(project,bid,r['page'])) and not review_issue(r) and not r.get('reviewed') and ('mark_box' not in r or valid_box(r['mark_box'])):
-                r['reviewed']=True;count+=1
+                r['reviewed']=True;r['auto_approved']=True;count+=1
     return count
 
 def ensure_template_layout(config,questions,pages,record,progress):

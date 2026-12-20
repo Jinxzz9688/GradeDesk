@@ -20,7 +20,113 @@ def request_options(config):
     return options
 
 
+_USAGE_TOKEN_KEYS = ('prompt_tokens', 'completion_tokens', 'total_tokens', 'input_tokens', 'output_tokens')
+
+
+def _candidate_usage_dicts(payload):
+    if not isinstance(payload, dict):
+        return
+    if isinstance(payload.get('usage'), dict):
+        yield payload['usage']
+    err = payload.get('error')
+    if isinstance(err, dict) and isinstance(err.get('usage'), dict):
+        yield err['usage']
+
+
+def merge_openai_usage(existing, payload) -> dict:
+    """Monotonically merge OpenAI-compatible usage across split SSE chunks and error envelopes without double-counting or zero-clobbering."""
+    base = dict(existing) if isinstance(existing, dict) else {}
+    has_prior = any(k in base and base[k] is not None for k in _USAGE_TOKEN_KEYS)
+    prompt_tok = int(base.get('prompt_tokens') if base.get('prompt_tokens') is not None else (base.get('input_tokens') or 0))
+    comp_tok = int(base.get('completion_tokens') if base.get('completion_tokens') is not None else (base.get('output_tokens') or 0))
+    total_tok = int(base.get('total_tokens') or 0)
+    saw_token_key = has_prior
+    saw_prompt_key = 'prompt_tokens' in base or 'input_tokens' in base
+    saw_comp_key = 'completion_tokens' in base or 'output_tokens' in base
+
+    for raw_u in _candidate_usage_dicts(payload):
+        if not any(k in raw_u and raw_u[k] is not None for k in _USAGE_TOKEN_KEYS):
+            continue
+        saw_token_key = True
+        for k, v in raw_u.items():
+            if k not in _USAGE_TOKEN_KEYS and v is not None:
+                base[k] = v
+        if raw_u.get('prompt_tokens') is not None or raw_u.get('input_tokens') is not None:
+            saw_prompt_key = True
+            cur_p = int(raw_u.get('prompt_tokens') if raw_u.get('prompt_tokens') is not None else (raw_u.get('input_tokens') or 0))
+            prompt_tok = max(prompt_tok, cur_p)
+        if raw_u.get('completion_tokens') is not None or raw_u.get('output_tokens') is not None:
+            saw_comp_key = True
+            cur_c = int(raw_u.get('completion_tokens') if raw_u.get('completion_tokens') is not None else (raw_u.get('output_tokens') or 0))
+            comp_tok = max(comp_tok, cur_c)
+        cur_t = int(raw_u.get('total_tokens') or 0)
+        total_tok = max(total_tok, cur_t, prompt_tok + comp_tok)
+
+    if not saw_token_key:
+        return base if base else {}
+    if saw_prompt_key or prompt_tok > 0:
+        base['prompt_tokens'] = prompt_tok
+    if saw_comp_key or comp_tok > 0:
+        base['completion_tokens'] = comp_tok
+    base['total_tokens'] = max(total_tok, prompt_tok + comp_tok)
+    return base
+
+
+def extract_openai_usage(payload) -> dict:
+    """Normalize OpenAI-compatible usage from a single JSON/SSE object."""
+    return merge_openai_usage(None, payload)
+
+
+def consume_error_body_usage(raw_text: str, content_type: str, record: dict) -> None:
+    """Extract billed usage from HTTP 4xx/5xx bodies supporting both JSON and multi-line SSE event frames."""
+    if not raw_text or not raw_text.strip():
+        return
+    parsed_any_sse = False
+    data_lines: list[str] = []
+
+    def flush_sse_frame():
+        nonlocal parsed_any_sse
+        if not data_lines:
+            return
+        frame = '\n'.join(data_lines).strip()
+        data_lines.clear()
+        if not frame or frame == '[DONE]':
+            return
+        try:
+            obj = json.loads(frame)
+        except (ValueError, TypeError):
+            return
+        if isinstance(obj, dict):
+            parsed_any_sse = True
+            merged = merge_openai_usage(record.get('usage'), obj)
+            if merged:
+                record['usage'] = merged
+
+    if 'text/event-stream' in (content_type or '').lower() or 'data:' in raw_text:
+        for raw_ln in raw_text.splitlines():
+            ln = raw_ln.rstrip('\r\n')
+            if not ln:
+                flush_sse_frame()
+            elif ln.startswith('data:'):
+                data_lines.append(ln[5:].lstrip())
+        flush_sse_frame()
+
+    if not parsed_any_sse:
+        try:
+            obj = json.loads(raw_text)
+        except (ValueError, TypeError):
+            return
+        if isinstance(obj, dict):
+            merged = merge_openai_usage(record.get('usage'), obj)
+            if merged:
+                record['usage'] = merged
+
+
 def consume_json(payload, record):
+    if isinstance(payload, dict):
+        u = merge_openai_usage(record.get('usage'), payload)
+        if u:
+            record['usage'] = u
     if not isinstance(payload, dict) or payload.get('error'):
         raise ValueError('接口返回错误对象，不是模型答案')
     choices = payload.get('choices') or []
@@ -31,17 +137,18 @@ def consume_json(payload, record):
     if not isinstance(output, str):
         raise ValueError('接口未返回文本答案')
     record.update(output=output, finish_reason=choice.get('finish_reason'),
-                  response_id=payload.get('id'), usage=payload.get('usage') or {})
+                  response_id=payload.get('id'), usage=record.get('usage') or {})
 
 
 def consume_stream(response, record, progress=lambda text: None):
-    """Keep partial content and usage in record, including on read/decode failures."""
+    """Keep partial content and usage in record, including on read/decode/error failures."""
     data_lines = []
     last_progress = 0
+    stream_error = None
     record['stream_complete'] = False
 
     def event():
-        nonlocal last_progress
+        nonlocal last_progress, stream_error
         if not data_lines:
             return False
         data = '\n'.join(data_lines)
@@ -53,12 +160,18 @@ def consume_stream(response, record, progress=lambda text: None):
             chunk = json.loads(data)
         except (ValueError, TypeError):
             raise ValueError('流式响应含无效JSON数据块') from None
-        if not isinstance(chunk, dict) or chunk.get('error'):
+        if not isinstance(chunk, dict):
             raise ValueError('接口在生成途中返回错误')
         if chunk.get('id'):
             record['response_id'] = chunk['id']
-        if isinstance(chunk.get('usage'), dict):
-            record['usage'] = chunk['usage']
+        u = merge_openai_usage(record.get('usage'), chunk)
+        if u:
+            record['usage'] = u
+        if chunk.get('error'):
+            stream_error = '接口在生成途中返回错误'
+            return False
+        if stream_error is not None:
+            return False
         for choice in chunk.get('choices') or []:
             if choice.get('index', 0) != 0:
                 continue
@@ -86,6 +199,8 @@ def consume_stream(response, record, progress=lambda text: None):
             data_lines.append(line[5:].lstrip())
     else:
         event()  # tolerate a final event without its trailing blank line
+    if stream_error is not None:
+        raise ValueError(stream_error)
     if not record['stream_complete']:
         raise ValueError('流式接收提前结束，未收到结束信号；不能把部分答案用于批改')
     if not record.get('finish_reason'):
