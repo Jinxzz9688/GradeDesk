@@ -18,8 +18,15 @@ FIND="""只定位这张试卷的实际手写作答位置。禁止解题。忽略
 框的是完整字高的可书写矩形，不是横线本身！对于横线题，上边界取同行印刷字符顶部，底边稍低于横线，宽度取整段横线。普通单行框高度通常为整页的15至35千分之一，不能返回只有几个单位高的线段。逐项检查字高。
 只返回JSON {"items:[[大题号,小题号,x0,y0,x1,y1]]}。每空一行，全为整数，中文题号转数字，
 坐标左上右下，分别按本图宽高归一化为0到1000。"""
+def uses_dashscope_official(url):
+    clean=(url or '').strip().rstrip('/').removesuffix('/chat/completions')
+    return clean==ENDPOINT
+
+
 def route(config,key):
     if not key:return None
+    if config.get('url') and not uses_dashscope_official(config.get('url')):
+        return None
     init_request_runtime(config)
     keys=('max_calls','token_stop','timeout_seconds','_privacy_names','_progress','_cache_write')
     shared={k:v for k,v in config.items() if k in keys or k in (

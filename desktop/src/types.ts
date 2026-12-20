@@ -5,6 +5,118 @@ export interface BackendConfig {
   token: string;
 }
 
+export type ProviderProtocol = 'openai' | 'gemini' | 'anthropic';
+export type ProviderCategory = 'domestic' | 'global' | 'local' | 'custom';
+export type StageId = 'analyze' | 'primary' | 'review' | 'judge';
+export type RoutingPresetId = 'smart_tier' | 'cross_family' | 'single_direct' | 'custom_stages';
+export type ThinkingMode = 'off' | 'low' | 'auto';
+export type VisionPref = 'auto' | 'yes' | 'no';
+
+export interface ProviderModelSpec {
+  id: string;
+  label: string;
+  vision: boolean;
+  reasoning: boolean;
+  stages: StageId[];
+  status?: 'active' | 'deprecated' | 'retired';
+}
+
+export interface ProviderCatalogItem {
+  id: string;
+  name: string;
+  short_name: string;
+  family: string;
+  category: ProviderCategory;
+  protocol: ProviderProtocol;
+  default_url: string;
+  requires_key: boolean;
+  description: string;
+  models: ProviderModelSpec[];
+}
+
+export interface RoutingPresetSpec {
+  id: RoutingPresetId;
+  name: string;
+  description: string;
+}
+
+export interface StageSpec {
+  id: StageId;
+  name: string;
+  step: string;
+  requires_vision: boolean;
+  description: string;
+}
+
+export interface HubVendorConfig {
+  url: string;
+  key: string;
+  model: string;
+  protocol: ProviderProtocol;
+  enabled?: boolean;
+  vision?: VisionPref;
+}
+
+export interface HubStageConfig {
+  vendor: string;
+  model: string;
+  thinking: ThinkingMode;
+  vision?: VisionPref;
+}
+
+export interface ModelHubConfig {
+  version: number;
+  enabled: boolean;
+  preset: RoutingPresetId;
+  active_vendor: string;
+  secondary_vendor: string;
+  vendors: Record<string, HubVendorConfig>;
+  stages: Record<StageId, HubStageConfig>;
+}
+
+export interface ResolvedStageSnapshot {
+  vendor_id: string;
+  short_name: string;
+  model: string;
+  vision: boolean;
+  ready: boolean;
+  family: string;
+}
+
+export interface RouteSummary {
+  configured: boolean;
+  ready_vendors: string[];
+  effective_secondary?: string;
+  active_vendor: string;
+  active_vendor_name: string;
+  preset: string;
+  analyze_label: string;
+  fast_label: string;
+  precise_label: string;
+  heterogeneous: boolean;
+  local_only: boolean;
+  disable_review?: boolean;
+  inherited_defaults?: Record<StageId, string>;
+  resolved_stages?: Record<StageId, ResolvedStageSnapshot | null>;
+  vendor_vision?: Record<string, boolean>;
+  warnings?: string[];
+}
+
+export interface ModelProbeResult {
+  ok: boolean;
+  vision_tested: boolean;
+  latency_ms: number;
+  message: string;
+}
+
+export interface ModelDiscoverResult {
+  ok: boolean;
+  models: string[];
+  count: number;
+  current_model_available?: boolean | null;
+  warning?: string | null;
+}
+
 export interface SystemInfo {
   platform: 'macos' | 'windows' | 'linux';
   app_name: string;
@@ -13,6 +125,9 @@ export interface SystemInfo {
   papers: Record<string, [number, number]>;
   equipment_options: { key: string; label: string }[];
   providers: Record<string, { url: string; model: string }>;
+  provider_catalog: ProviderCatalogItem[];
+  routing_presets: RoutingPresetSpec[];
+  stage_specs: StageSpec[];
   mode_connections: string[];
   mode_labels: Record<string, string>;
   mode_help: Record<string, string>;
@@ -66,6 +181,7 @@ export interface WorkspaceState {
   working_class_id: string;
   model_configured: boolean;
   model_error: string | null;
+  route_summary?: RouteSummary;
   equipment: EquipmentConfig;
   devices: Record<string, string>;
   marks: MarkOptions;
@@ -153,6 +269,8 @@ export interface ModelSettings {
   fields: ModelFields;
   providers: Record<string, [string, string, string]>;
   reviewers: Record<string, [string, string, string, string, boolean]>;
+  hub: ModelHubConfig;
+  route_summary: RouteSummary;
   configured: boolean;
   error: string | null;
 }

@@ -9,7 +9,10 @@ import type {
   DraftInfo,
   EquipmentConfig,
   MarkOptions,
+  ModelDiscoverResult,
   ModelFields,
+  ModelHubConfig,
+  ModelProbeResult,
   ModelSettings,
   NormBox,
   PrintState,
@@ -18,6 +21,7 @@ import type {
   ReviewRunDetail,
   ReviewState,
   RosterPreviewResponse,
+  RouteSummary,
   SetupState,
   Student,
   SystemInfo,
@@ -201,8 +205,39 @@ export const api = {
     ),
 
   getModelSettings: () => request<ModelSettings>('/api/settings/models'),
-  saveModelSettings: (fields: Partial<ModelFields>) =>
-    request<ModelSettings>('/api/settings/models', { method: 'PUT', body: JSON.stringify({ fields }) }),
+  saveModelSettings: (fields: Partial<ModelFields>, hub?: ModelHubConfig) =>
+    request<ModelSettings>('/api/settings/models', {
+      method: 'PUT',
+      body: JSON.stringify(hub ? { fields, hub } : { fields }),
+    }),
+  previewModelSettings: (fields: Partial<ModelFields>, hub: ModelHubConfig) =>
+    request<RouteSummary>('/api/settings/models/preview', {
+      method: 'POST',
+      body: JSON.stringify({ fields, hub }),
+    }),
+  probeModel: (body: {
+    vendor_id: string;
+    url?: string;
+    key?: string;
+    model?: string;
+    protocol?: string;
+    vision?: boolean | string;
+  }) =>
+    request<ModelProbeResult>('/api/settings/models/probe', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  discoverModels: (body: {
+    vendor_id: string;
+    url?: string;
+    key?: string;
+    protocol?: string;
+    model?: string;
+  }) =>
+    request<ModelDiscoverResult>('/api/settings/models/discover', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 
   getEquipmentSettings: () => request<{ equipment: EquipmentConfig; devices: Record<string, string> }>('/api/settings/equipment'),
   saveEquipmentSettings: (items: string[], paper: [number, number] | string, devices?: Record<string, string>) =>

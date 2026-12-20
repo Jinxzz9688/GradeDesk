@@ -58,10 +58,20 @@ export function HomeView({
           <button
             type="button"
             onClick={onOpenModels}
+            title={state.route_summary?.fast_label || '配置 AI 模型中心与工序路由'}
             className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-xs transition hover:border-teal-300 hover:bg-teal-50/40"
           >
             <Sparkles className="h-4 w-4 text-teal-600" />
-            {state.model_configured ? '批改连接已就绪' : '配置批改模型'}
+            <span>
+              {state.model_configured
+                ? `模型中心 · ${state.route_summary?.active_vendor_name || '已就绪'}`
+                : '配置 AI 模型中心'}
+            </span>
+            {state.model_configured && state.route_summary?.heterogeneous && (
+              <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
+                异构双盲
+              </span>
+            )}
           </button>
           <button
             type="button"

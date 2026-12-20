@@ -190,7 +190,20 @@ export function Step1SetupView({
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onOpenModels}
+            title="点击切换拆题模型或配置路由"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 transition hover:border-teal-300 hover:bg-teal-50/50"
+          >
+            <span className="text-slate-400">拆题模型：</span>
+            <span className="max-w-[220px] truncate text-slate-800">
+              {state.model_configured
+                ? state.route_summary?.analyze_label || '已就绪'
+                : '未配置（点击设置）'}
+            </span>
+          </button>
           {state.project.counts.questions > 0 && (
             <button
               type="button"

@@ -184,6 +184,15 @@ def merge_auto_review(rows,replies,questions,plan):
 
 def recheck_completed(config,initial,questions,templates,submission,paper,record,progress,*,prepared=None,paper_frames=None,
                       reviewer=None,scope='issues',evidence_cache=None):
+    if config.get('_disable_auto_review') and reviewer is None:
+        return dict(
+            initial,
+            auto_review_summary=dict(
+                resolved=0,
+                attempted=0,
+                remaining=sum(bool(review_issue(r)) for r in initial['results']),
+            ),
+        )
     from core.glyph_rescue_agent import glyph_plan,review_glyphs
     from core.revision_agent import pending_revision_ids,review_revisions
     from core.review_upgrade import resume_upgrade
@@ -279,19 +288,19 @@ def _recheck_completed(config,initial,questions,templates,submission,paper,recor
                 auto_review_model=config.get('model'),auto_review_provider=config.get('provider'))
 
 
-def grade_with_review(config,questions,templates,submission,paper,record,progress=lambda _:None,*,reviewer=None,scope='issues',only_ids=None,prepared=None):
+def grade_with_review(config,questions,templates,submission,paper,record,progress=lambda _:None,*,reviewer=None,scope='issues',only_ids=None,prepared=None,resume_initial=None):
     from core.choice_stats import record_choices
-    run=_grade_run(config,questions,templates,submission,paper,record,progress,reviewer=reviewer,scope=scope,only_ids=only_ids,prepared=prepared)
+    run=_grade_run(config,questions,templates,submission,paper,record,progress,reviewer=reviewer,scope=scope,only_ids=only_ids,prepared=prepared,resume_initial=resume_initial)
     return record_choices(questions,run)
 
-def _grade_run(config,questions,templates,submission,paper,record,progress,*,reviewer,scope,only_ids,prepared):
+def _grade_run(config,questions,templates,submission,paper,record,progress,*,reviewer,scope,only_ids,prepared,resume_initial):
     if config.get('_card_judge'):
         from core.card_judge import judge_pending
         fast=dict(config,_grading_mode='fast')
         fast.pop('_card_judge')
         fast.pop('_tie_breaker',None)
         run=grade_with_review(fast,questions,templates,submission,paper,record,progress,
-                              reviewer=reviewer,scope='issues',only_ids=only_ids,prepared=prepared)
+                              reviewer=reviewer,scope='issues',only_ids=only_ids,prepared=prepared,resume_initial=resume_initial)
         return judge_pending(config,run,questions,paper,record,progress)
 
     """Two stages for a sheet: normal grading, then targeted rereading."""
@@ -306,6 +315,13 @@ def _grade_run(config,questions,templates,submission,paper,record,progress,*,rev
     if only_ids is not None:
         sides={q['page'] for q in planned if q['id'] in only_ids}
         prepared={side:view for side,view in prepared.items() if side in sides}
+    if resume_initial is not None:
+        if reviewer:
+            from core.spending import init_request_runtime
+            init_request_runtime(config)
+            config={**config,'_tf_reviewer':reviewer}
+        return recheck_completed(config,resume_initial,planned,templates,submission,paper,record,progress,
+                                 prepared=prepared,reviewer=reviewer,scope=scope,evidence_cache={})
     if config.get('_parallel_grade_groups') and len(prepared)>1:
         # Page workers never join the group/expert pools from within those
         # pools. A completed page can immediately start its expert requests.

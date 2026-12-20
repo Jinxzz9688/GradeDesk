@@ -171,9 +171,7 @@ def probe_key(config):
  try:
   raw,rec=call_model(config,prompt,[page])
   status=rec.get('http_status')
-  if status in (401,403):return '密钥或权限有误'
-  if status==429:return '当前限流'
-  if status is not None and not 200<=status<300:return f'HTTP {status}'
+  if status is not None and not 200<=status<300:return rec.get('error') or f'HTTP {status}'
   if rec.get('transport_failure'):return '连接超时或中断'
   got=raw.strip() if config.get('_plain_ocr') else str(parse_json(raw,rec).get('digits',''))
   return '连接和读图正常' if got==digits else '已连接，读图失败'
@@ -204,35 +202,56 @@ def upload_image(page):
  return 'data:image/jpeg;base64,'+base64.b64encode(out.getvalue()).decode()
 
 def _call_model_network(config,prompt,pages):
+ from core.model_registry import (call_anthropic_network, call_gemini_network, is_loopback_url,
+                                  model_api_base, model_api_request, model_http_error)
  endpoint=config['url'].rstrip('/')
- if not endpoint.startswith('https://'):raise ValueError('API地址必须是HTTPS')
- if not endpoint.endswith('/chat/completions'):endpoint+='/chat/completions'
- if not config.get('key'):raise ValueError('请先填写API密钥')
+ loopback=is_loopback_url(endpoint)
+ if not (endpoint.startswith('https://') or (loopback and endpoint.startswith('http://'))):
+  raise ValueError('API地址必须是HTTPS（本机回环服务可使用 http://127.0.0.1 或 localhost）')
+ protocol=config.get('protocol','openai')
+ sys_prompt=config.get('_system_prompt',SYSTEM)
+ if protocol=='gemini':
+  return call_gemini_network({**config,'_image_count':len(pages)},prompt,pages,sys_prompt)
+ if protocol=='anthropic':
+  return call_anthropic_network({**config,'_image_count':len(pages)},prompt,pages,sys_prompt)
+ endpoint=model_api_base(endpoint,protocol)+'/chat/completions'
+ allow_keyless=bool(loopback and config.get('allow_empty_key'))
+ if not config.get('key') and not allow_keyless:raise ValueError('请先填写API密钥')
  content=[{'type':'text','text':prompt}]
  for i,p in enumerate(pages):
   content += [{'type':'text','text':p.get('tag',f'图像{i+1}：'+p['name'])},{'type':'image_url','image_url':{'url':upload_image(p)}}]
  from core.model_response import request_options,consume_json,consume_stream
- body={'model':config['model'],'messages':[{'role':'system','content':config.get('_system_prompt',SYSTEM)},{'role':'user','content':content}],**request_options(config)}
+ body={'model':config['model'],'messages':[{'role':'system','content':sys_prompt},{'role':'user','content':content}],**request_options(config)}
  if body['stream']:body['stream_options']={'include_usage':True}
  provider=config.get('provider','')
- if provider in ('智谱 GLM 视觉','月之暗面 Kimi 视觉'):
-  body['thinking']={'type':'disabled'}
- if provider.startswith('DeepSeek'):body['thinking']={'type':'disabled'}
- if provider.startswith('Doubao Seed'):body['thinking']={'type':'disabled'};body['response_format']={'type':'json_object'}
- if provider.startswith('OpenAI GPT'):
+ thinking_mode=config.get('thinking_mode','off')
+ disable_thinking=(thinking_mode=='off')
+ if provider in ('智谱 GLM 视觉','月之暗面 Kimi 视觉') or 'GLM' in provider or 'Kimi' in provider:
+  if disable_thinking:body['thinking']={'type':'disabled'}
+ if provider.startswith('DeepSeek'):
+  if disable_thinking and 'reasoner' not in config.get('model','').lower():body['thinking']={'type':'disabled'}
+ if provider.startswith('Doubao Seed') or '火山方舟' in provider:
+  if disable_thinking:body['thinking']={'type':'disabled'}
+  body['response_format']={'type':'json_object'}
+ if provider.startswith('OpenAI'):
   if 'max_tokens' in body:body['max_completion_tokens']=body.pop('max_tokens')
   body['response_format']={'type':'json_object'}
   if config['model']=='gpt-6-luna':body['reasoning_effort']='none'
+  elif not disable_thinking and any(config['model'].startswith(p) for p in ('o1','o3','o4','gpt-5','gpt-6.1','gpt-6.2')):
+   body['reasoning_effort']='low'
  if config.get('_plain_ocr'):
   if len(pages)!=1:raise ValueError('手写 OCR 每次只读一张小图。')
   body['messages']=[{'role':'user','content':[content[-1],content[0]]}]
- elif provider.startswith('Qwen'):
+ elif provider.startswith('Qwen') or '百炼' in provider:
   # 千问兼容接口支持JSON Mode；配合SYSTEM中的“仅输出JSON对象”约束。
   body['response_format']={'type':'json_object'}
-  body['enable_thinking']=False
+  body['enable_thinking']=not disable_thinking
  raw=json.dumps(body).encode()
  if len(raw)>40*1024*1024:raise ValueError('请求图片过大，请减少页数')
- req=urllib.request.Request(endpoint,data=raw,headers={'Authorization':'Bearer '+config['key'],'Content-Type':'application/json'},method='POST')
+ headers={'Content-Type':'application/json'}
+ if config.get('key'):
+  headers['Authorization']='Bearer '+config['key']
+ req=model_api_request(endpoint,headers,data=raw,stream=body['stream'])
  start=time.monotonic()
  record={'model':config['model'],'provider':config.get('provider'),'usage':{},'output':'',
          'time':time.strftime('%Y-%m-%d %H:%M:%S'),'finish_reason':None,
@@ -257,9 +276,16 @@ def _call_model_network(config,prompt,pages):
     consume_json(json.loads(response.read()),record)
  except urllib.error.HTTPError as e:
   record['http_status']=e.code;record['request_id']=e.headers.get('x-request-id') or e.headers.get('x-dashscope-request-id')
-  hint={400:'请核对图片大小、视觉能力及请求参数',404:'请核对接口地址和模型 ID'}.get(e.code,'请核对权限、密钥或余额')
-  record['error']=f"API返回HTTP {e.code}。{record['model']} · {len(pages)} 张图 · {record['request_mb']} MB。{hint}；未自动重试。"
-
+  err_text=''
+  try:
+   from core.model_response import consume_error_body_usage
+   with e:err_text=e.read().decode('utf-8',errors='replace')
+   consume_error_body_usage(err_text,e.headers.get('Content-Type') or '',record)
+  except Exception:
+   pass
+  record['error']=model_http_error(e.code,err_text)
+  if e.code in (400,404):
+   record['error']+=f" · {record['model']} · {len(pages)} 张图 · {record['request_mb']} MB。"+('请核对接口地址和模型 ID' if e.code==404 else '请核对图片大小、视觉能力及请求参数')
  except (ValueError,UnicodeDecodeError) as e:
   detail='响应不是有效JSON' if isinstance(e,(json.JSONDecodeError,UnicodeDecodeError)) else str(e)
   record['error']='服务已响应，但'+detail+'。这不是网络超时。已保留收到的内容，未自动重试。'
@@ -289,7 +315,11 @@ def grade(config,questions,pages,record_callback=lambda r:None):
    from core.answers import effective_rubric
    data.append({'id':q['id'],'prompt':q['prompt'],'answer':q['answer'],'rubric':effective_rubric(q),**t})
  if data:
-  raw,rec=call_model(config,GRADE_PROMPT+'\n'+json.dumps(data,ensure_ascii=False),[]);rec['stage']='grading';record_callback(rec)
+  text_cfg=config
+  if config.get('_text_grader'):
+   from core.dual_review import shared_reviewer
+   text_cfg=shared_reviewer(config,config['_text_grader'])
+  raw,rec=call_model(text_cfg,GRADE_PROMPT+'\n'+json.dumps(data,ensure_ascii=False),[]);rec['stage']='grading';record_callback(rec)
   verdicts.update((v['id'],v) for v in validate_items(parse_json(raw,rec),[x['id'] for x in data],True))
  results=[]
  for q in questions:

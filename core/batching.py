@@ -1,7 +1,7 @@
 import copy, uuid, time
 from core.geometry import check_box, map_point, map_box
 from core.marks import CHECK_VERDICTS, valid_box, padded, variant
-from core.layout import output_issue
+from core.layout import output_issue, row_incomplete_review_reason
 
 def pairing_columns(fronts, backs, reverse=False):
     """Display paper order, including the backs that have yet to be scanned."""
@@ -99,7 +99,7 @@ def print_plan(project,batch_id,side,reverse=False,require_calibration=True):
         if side not in s['mapping']:raise ValueError('该批次缺少所选面')
         rows=[r for r in run['results'] if r['page']==side]
         if not rows:raise ValueError(f"{s['name']}第{side}面没有批改结果")
-        pending=[f"{r.get('label',r.get('id','该题'))}（{why}）" for r in rows if (why:=output_issue(r))]
+        pending=[f"{r.get('label',r.get('id','该题'))}（{why}）" for r in rows if (why:=(output_issue(r) or row_incomplete_review_reason(run,r)))]
         if pending:
             raise ValueError(f"{s['name']} 第{side}面："+'、'.join(pending[:4])+
                              (f" 等{len(pending)}题" if len(pending)>4 else ''))
