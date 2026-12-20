@@ -461,7 +461,7 @@ def validate_template_layout_before_batch(project,pages,questions):
         mask=masks.get(q['page'])
         if teacher and mask is None and q.get('layout_source')!='manual' and not q.get('layout_confirmed'):
             flag(q,'未生成可验证的教师墨迹底图')
-        if mask is not None and str(q.get('answer') or '').strip():
+        if mask is not None and not q.get('omr_boxes') and str(q.get('answer') or '').strip():
             h,w=mask.shape;x,y,u,v=box
             n=np.count_nonzero(mask[int(y*h):int(np.ceil(v*h)),int(x*w):int(np.ceil(u*w))])
             if n<max(12,.002*(v-y)*(u-x)*h*w):flag(q,'框内未找到足够教师答案墨迹')

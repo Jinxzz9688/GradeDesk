@@ -183,6 +183,8 @@ class ConcurrentScanTests(unittest.TestCase):
             self.assertTrue(app.busy and app.answer_task)
             answers=Mock()
             app.events.put(('done',answers,['teacher answer']))
-            App.poll(app)
+            with patch('app.messagebox.showerror') as error:
+                App.poll(app)
+                error.assert_not_called()
             answers.assert_called_once_with(['teacher answer'])
             self.assertFalse(app.busy or app.answer_task)

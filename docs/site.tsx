@@ -61,7 +61,7 @@ export default function Home(){
 
 <section className="wrap" id="plans"><h2>参考设备搭配</h2><p>仅分享使用经验。请先确认驱动、纸张尺寸和进纸方式与自己的作业相符。</p>
  <div className="plans">{plans.map(([tag,title,desc],i)=><article key={tag}><strong>{tag}</strong><h3>{title}</h3><p>{desc}</p></article>)}</div></section>
-<div className="tint"><section className="wrap" id="feedback"><h2>向开源项目反馈问题</h2><p>目前处于开源试用阶段，暂不提供一对一远程安装。请用 GitHub 账号提交版本、设备型号、纸型和复现步骤。反馈公开可见，不要附上学生姓名、原卷、名单或密钥。</p><div className="actions"><a className="btn" href={repo+"/issues/new?template=bug.md"}>反馈软件问题</a><a className="btn light" href={repo+"/issues/new?template=device.md"}>反馈设备适配问题</a></div></section></div>
+<div className="tint"><section className="wrap" id="feedback"><h2>向开源项目反馈问题</h2><p>目前处于开源试用阶段，暂不提供一对一远程安装。请用 GitHub 账号提交版本、设备型号、纸型和复现步骤。反馈公开可见，不要附上学生姓名、原卷、名单或密钥。</p><div className="actions"><a className="btn" href={repo+"/issues/new?template=bug.md"}>反馈软件问题</a><a className="btn light" href="./devices.html">设备实测与分享</a><a className="btn light" href={repo+"/issues/new?template=device.md"}>反馈设备适配问题</a></div></section></div>
  </main><footer className="wrap">纸羽 GradeDesk　·　AGPL-3.0　<a href={repo}>查看源代码</a></footer></>
 }
 import {createRoot} from "react-dom/client";createRoot(document.getElementById("root")!).render(<Home/>);

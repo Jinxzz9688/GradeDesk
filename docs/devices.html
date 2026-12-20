@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>老师的设备实测记录 · 纸羽</title>
+<style>
+body{margin:0;background:#f5f8f7;color:#122f35;font:16px/1.7 system-ui,sans-serif}main{max-width:960px;margin:auto;padding:32px 5%}a{color:#087467}nav,.actions{display:flex;flex-wrap:wrap;gap:16px;justify-content:space-between}h1{font-size:clamp(30px,5vw,46px);line-height:1.2;margin:45px 0 10px}h2,h3{margin:0 0 12px}p{color:#475967;margin:6px 0 14px}.cards,.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:16px;margin:24px 0}article,form{background:white;border:1px solid #dce6e3;border-radius:14px;padding:22px}small{color:#087467;font-weight:bold}input,textarea,button,.primary{box-sizing:border-box;font:inherit;padding:10px 14px;border-radius:8px;border:1px solid #bdceca;background:white;color:inherit}input,textarea{display:block;margin:6px 0 16px;width:100%}button,.primary{cursor:pointer;text-decoration:none}.primary{background:#087467;color:white}.actions{justify-content:start}aside{border-left:4px solid #cf9644;padding-left:16px;margin:24px 0}label{font-weight:600}button:hover{border-color:#087467}
+</style>
+<main><nav><a href="./index.html">← 纸羽 GradeDesk</a><a href="https://github.com/edyeen/GradeDesk/issues?q=is%3Aissue%20%22%E8%AE%BE%E5%A4%87%E5%AE%9E%E6%B5%8B%22%20in%3Atitle">查看社区提交</a></nav>
+<h1>老师的设备实测记录</h1>
+<p>准备给班里批一摞作业？先看同型号在实际纸张上的表现。以下是使用者的个人经历，驱动、耗材和纸张都会影响结果。</p>
+<a href="#share">写一条我的使用记录 ↓</a>
+<div class="cards">
+<article><small>打印扫描一体机</small><h3>爱普生 L5298</h3>已跑通扫描与原卷套打。这次使用的扫描设置无法处理小于 A4 的纸张，扫描、打印较慢，未能自动双面处理。<p>用再生纸打印时容易卡纸，建议先试几张。</p></article>
+<article><small>双面扫描仪</small><h3>汉王 HW-3125</h3>偶尔会同时吸入两张纸。扫描前先将整叠纸抖散，减轻静电粘连，再理齐纸边。<p>扫完核对实物张数与扫描面数。若有缺页，检查正反面配对并补扫。</p></article>
+<article><small>彩色打印机</small><h3>奔图 ST313W</h3>使用中多次出现同时进多张纸和卡纸。套打时发现重张要暂停，先核对卷号再继续。<p>建议用实际作业纸连续试打，尤其关注薄纸进纸稳定性。</p></article></div>
+<aside><b>征集薄纸打印实测</b><br>请注明纸张克重、是否再生纸、进纸方式、连续打印张数和重张次数。普通纸测试通过不代表薄纸也能稳定进纸。</aside>
+<form id="share"><h2>分享设备体验</h2><p>填写后跳转至 GitHub，登录并确认发布才会公开。没有账号也可下载文本，交给社区维护者。请勿填写姓名、学校、电话、序列号或密钥。</p>
+<div class="fields"><label>品牌和型号<input required maxlength="60" placeholder="如 汉王 HW-3125"></label><label>操作系统、驱动和连接方式<input maxlength="90" placeholder="如 Windows 11、USB"></label><label>纸型、克重和单双面<input maxlength="70" placeholder="如 16K、70g、双面"></label></div>
+<label>实测表现和注意事项<textarea required maxlength="450" rows="4" placeholder="哪些功能能用？连续多少张？遇到什么问题？怎么处理的？"></textarea></label>
+<div class="actions"><button class="primary" type="submit">前往 GitHub 确认发布 ↗</button><button type="button" id="download">下载记录文本</button></div></form>
+</main>
+<script>
+const form=document.querySelector('form');
+function entry(){
+ const inputs=[...form.querySelectorAll('input,textarea')];
+ const body=inputs.map(x=>x.parentElement.firstChild.textContent+'：'+(x.value.trim()||'未提供')).join('\n\n');
+ return {title:'[设备实测] '+inputs[0].value.trim(),body};
+}
+form.onsubmit=e=>{e.preventDefault();location.href='https://github.com/edyeen/GradeDesk/issues/new?'+new URLSearchParams(entry())};
+document.querySelector('#download').onclick=()=>{
+ if(!form.reportValidity())return;
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([entry().body],{type:'text/plain;charset=utf-8'}));
+ a.download='纸羽设备实测.txt';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+</script></html>

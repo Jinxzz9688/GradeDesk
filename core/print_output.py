@@ -147,7 +147,7 @@ def write_face_pdf(plan,side,paper,offset,folder,calibration=None,*,progress=Non
     total=len(plan)
     with fitz.open() as doc:
         for idx,item in enumerate(plan,1):
-            if progress:progress(f'正在生成{"正面" if side==1 else "背面"}批注 PDF（{idx}/{total}）')
+            if progress:progress(f'正在生成{"正面" if side==1 else "背面" if side==2 else "第%03d页"%side}批注 PDF（{idx}/{total}）')
             try:
                 if direct:
                     draw_overlay_pages(doc,deepcopy(item['rows']),[side],*paper,*offset,calibration=calibration,
@@ -164,7 +164,7 @@ def write_face_pdf(plan,side,paper,offset,folder,calibration=None,*,progress=Non
     folder=Path(folder).resolve()
     folder.mkdir(parents=True,exist_ok=True)
     stamp=time.strftime('%Y%m%d_%H%M%S')+'_'+uuid.uuid4().hex[:6]
-    path=folder/f'{stamp}_{"正面" if side==1 else "背面"}_仅批注_{paper[0]:g}x{paper[1]:g}mm.pdf'
+    path=folder/f'{stamp}_{"正面" if side==1 else "背面" if side==2 else "第%03d页"%side}_仅批注_{paper[0]:g}x{paper[1]:g}mm.pdf'
     path.write_bytes(data)
     with path.with_suffix('.csv').open('w',encoding='utf-8-sig',newline='') as fp:
         writer=csv.DictWriter(fp,fieldnames=list(manifest[0]))

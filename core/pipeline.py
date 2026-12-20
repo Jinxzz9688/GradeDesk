@@ -266,6 +266,17 @@ def _grade_template(config,questions,template_pages,submission,paper,record,prog
         reference=ink_reference_page(template)
         virtual=reference if reference is not template else None
         ref=decode(reference) if reference is not None and a is not None else None
+        local=[q for q in qs if q.get('omr_boxes')]
+        if local:
+            import cv2 as omr_cv
+            from core.omr import grade as grade_omr
+            if frame is not None or a is None:raise ValueError('涂卡需要完整对齐的标准模板原图')
+            gray=omr_cv.cvtColor(a,omr_cv.COLOR_RGB2GRAY)
+            baseline=omr_cv.cvtColor(ref,omr_cv.COLOR_RGB2GRAY) if ref is not None else None
+            for q in local:results.append(grade_omr(q,gray,reg,paper,baseline))
+            progress(f'第{page_no}面：本地识别 {len(local)} 道涂卡题')
+            qs=[q for q in qs if not q.get('omr_boxes')]
+            if not qs:continue
         dense=dense_spelling_rows(peers,spelling) if ref is not None else set()
         if ref is not None:
             progress(f'第{page_no}面：本地差分定位学生墨迹')

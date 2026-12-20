@@ -189,6 +189,20 @@ def call_model(config,prompt,pages):
  config['_system']=None if config.get('_plain_ocr') else config.get('_system_prompt',SYSTEM)
  return review_call(config,prompt,pages,_call_model_network)
 
+def upload_image(page):
+ import io,base64
+ from PIL import Image
+ data=image_base64(page)
+ if len(data)<=4*1024*1024:return 'data:'+image_mime(page)+';base64,'+data
+ with Image.open(io.BytesIO(base64.b64decode(data))) as im:
+  rgb=im.convert('RGB')
+  for quality in (93,85,75):
+   out=io.BytesIO()
+   rgb.save(out,format='JPEG',quality=quality,subsampling=0)
+   if out.tell()<=3*1024*1024:break
+   rgb.thumbnail((3000,3000),Image.Resampling.LANCZOS)
+ return 'data:image/jpeg;base64,'+base64.b64encode(out.getvalue()).decode()
+
 def _call_model_network(config,prompt,pages):
  endpoint=config['url'].rstrip('/')
  if not endpoint.startswith('https://'):raise ValueError('API地址必须是HTTPS')
@@ -196,7 +210,7 @@ def _call_model_network(config,prompt,pages):
  if not config.get('key'):raise ValueError('请先填写API密钥')
  content=[{'type':'text','text':prompt}]
  for i,p in enumerate(pages):
-  content += [{'type':'text','text':p.get('tag',f'图像{i+1}：'+p['name'])},{'type':'image_url','image_url':{'url':f'data:{image_mime(p)};base64,'+image_base64(p)}}]
+  content += [{'type':'text','text':p.get('tag',f'图像{i+1}：'+p['name'])},{'type':'image_url','image_url':{'url':upload_image(p)}}]
  from core.model_response import request_options,consume_json,consume_stream
  body={'model':config['model'],'messages':[{'role':'system','content':config.get('_system_prompt',SYSTEM)},{'role':'user','content':content}],**request_options(config)}
  if body['stream']:body['stream_options']={'include_usage':True}
@@ -243,7 +257,9 @@ def _call_model_network(config,prompt,pages):
     consume_json(json.loads(response.read()),record)
  except urllib.error.HTTPError as e:
   record['http_status']=e.code;record['request_id']=e.headers.get('x-request-id') or e.headers.get('x-dashscope-request-id')
-  record['error']=f'API返回HTTP {e.code}。请检查模型参数、密钥、权限、地址或余额；未自动重试。'
+  hint={400:'请核对图片大小、视觉能力及请求参数',404:'请核对接口地址和模型 ID'}.get(e.code,'请核对权限、密钥或余额')
+  record['error']=f"API返回HTTP {e.code}。{record['model']} · {len(pages)} 张图 · {record['request_mb']} MB。{hint}；未自动重试。"
+
  except (ValueError,UnicodeDecodeError) as e:
   detail='响应不是有效JSON' if isinstance(e,(json.JSONDecodeError,UnicodeDecodeError)) else str(e)
   record['error']='服务已响应，但'+detail+'。这不是网络超时。已保留收到的内容，未自动重试。'
@@ -284,7 +300,7 @@ def grade(config,questions,pages,record_callback=lambda r:None):
  return results
 
 def draw_overlay_pages(doc,results,mapping,width,height,dx=0,dy=0,backgrounds=None,calibration=None,projection=None,marks=None):
- from core.marks import mark_options,cross_lines,symbol_box
+ from core.marks import mark_options,cross_lines,display_mark_box
  from core.print_calibration import command_point
  from core.print_reframe import project_point
  style_options=mark_options(marks)
@@ -300,10 +316,12 @@ def draw_overlay_pages(doc,results,mapping,width,height,dx=0,dy=0,backgrounds=No
   if backgrounds:
    bg=backgrounds[i]
    pg.insert_image(pg.rect,stream=bytes(bg) if isinstance(bg,(bytes,bytearray)) else pdf_image_bytes(bg))
+  shape=pg.new_shape()
   for r in results:
    if r['page']!=pno:continue
    init_mark(r)
-   b=symbol_box(r['mark_box'],r['verdict'],style_options);box=[b[0]*width,b[1]*height,b[2]*width,b[3]*height]
+   b=display_mark_box(r['mark_box'],r['verdict'],style_options,(width,height),manual_size=bool(r.get('manual_cross_size')))
+   box=[b[0]*width,b[1]*height,b[2]*width,b[3]*height]
    def point(x,y):
     if projection is not None:
      x,y=project_point(x/width,y/height,projection)
@@ -317,7 +335,7 @@ def draw_overlay_pages(doc,results,mapping,width,height,dx=0,dy=0,backgrounds=No
    if r['verdict']=='correct' and style_options['hide_correct']:continue
    if r['verdict']=='incorrect' and style_options['wrong']=='cross':
     for a,b in cross_lines(box):
-     pg.draw_line(pdf_point(*a),pdf_point(*b),color=(1,0,0),width=.43*mm,lineCap=1)
+     shape.draw_line(pdf_point(*a),pdf_point(*b));shape.finish(color=(1,0,0),width=.43*mm,lineCap=1,closePath=False)
    elif r['verdict'] in CHECK_VERDICTS:
     style=style_options.get('tick') or r.get('check_style','轻快勾')
     paths=[check_points(style,box)]
@@ -325,13 +343,16 @@ def draw_overlay_pages(doc,results,mapping,width,height,dx=0,dy=0,backgrounds=No
     for pts in paths:
      for j,(a,b) in enumerate(zip(pts,pts[1:])):
       stroke=(.25+.20*math.sin(math.pi*j/max(1,len(pts)-2)))*mm
-      pg.draw_line(pdf_point(*a),pdf_point(*b),color=(1,0,0),width=stroke)
+      shape.draw_line(pdf_point(*a),pdf_point(*b));shape.finish(color=(1,0,0),width=stroke,closePath=False)
    elif calibration is not None or projection is not None:
     x,y=(box[0]+box[2])/2,(box[1]+box[3])/2
     w,h=(box[2]-box[0])/2,(box[3]-box[1])/2
     pts=[pdf_point(x+w*math.cos(i*math.tau/72),y+h*math.sin(i*math.tau/72)) for i in range(73)]
-    pg.draw_polyline(pts,color=(1,0,0),width=.4*mm)
-   else:pg.draw_oval(fitz.Rect(*pdf_point(box[0],box[1]),*pdf_point(box[2],box[3])),color=(1,0,0),width=.4*mm)
+    shape.draw_polyline(pts);shape.finish(color=(1,0,0),width=.4*mm,closePath=False)
+   else:
+    shape.draw_oval(fitz.Rect(*pdf_point(box[0],box[1]),*pdf_point(box[2],box[3])))
+    shape.finish(color=(1,0,0),width=.4*mm)
+  shape.commit()
 
 def overlay_pdf(results,mapping,width,height,dx=0,dy=0,backgrounds=None,calibration=None,projection=None,marks=None):
  with fitz.open() as doc:

@@ -13,9 +13,12 @@ def late_work(project,bid,indices):
 
 def make_papers(project,batch,pages,manual):
     n=len(project['blank'])
-    if n not in (1,2) or not pages or len(pages)%n:
+    if batch.get('booklet'):
+        from core.long_work import split_books
+        papers=split_books([('补交',pages)],batch['booklet_mapping'],n,batch['name'])[1]
+    elif n not in (1,2) or not pages or len(pages)%n:
         raise ValueError('补交卷页数与模板不符。双面请按正、背交替导入并保留空白背面。')
-    papers=pair_pages(pages[::n],pages[1::2] if n==2 else None)
+    else:papers=pair_pages(pages[::n],pages[1::2] if n==2 else None)
     count=sum(s.get('batch_id')==batch['id'] for s in project['submissions'])
     for j,s in enumerate(papers,1):
         s.update(batch_id=batch['id'],late_submission=True,teacher_scored=manual,paper_confirmed=True,
@@ -67,7 +70,7 @@ def record_dialog(app,papers,prepared,done):
     from core.image_store import image_pil
     qs=app.project['questions']
     win=tk.Toplevel(app.root);win.title('补交 · 核对老师已批的原卷');win.transient(app.root)
-    win.geometry('960x680');win.grab_set()
+    win.geometry(f'{min(960,win.winfo_screenwidth()-48)}x{min(680,win.winfo_screenheight()-104)}');win.grab_set()
     state=ttk.Label(win);state.pack(pady=6)
     bottom=ttk.Frame(win);bottom.pack(side='bottom',fill='x',pady=8)
     scroll=ttk.Scrollbar(win);scroll.pack(side='right',fill='y')
@@ -111,6 +114,7 @@ def record_dialog(app,papers,prepared,done):
     draw()
 
 def launch(app):
+    from core import dialog_ui
     import tkinter as tk
     from tkinter import ttk,messagebox,filedialog
     from core.engine import load_pages
@@ -123,12 +127,12 @@ def launch(app):
     qs=project['questions']
     if not qs or not all(q.get('confirmed') and valid_box(q.get('write_box')) for q in qs):
         return messagebox.showinfo('补交','请先核对原作业的答案和题框。')
-    duplex=len(project['blank'])==2
+    duplex=len(project['blank'])==2 and not batch.get('booklet')
     room=next((c for c in app.class_register.list() if c['id']==batch.get('classroom',{}).get('id')),None)
     win=tk.Toplevel(app.root);win.transient(app.root);win.title('同批次补交');win.grab_set()
-    body=ttk.Frame(win,padding=18);body.pack()
+    body=dialog_ui.form(win,18)
     ttk.Label(body,text=batch['name']+' · '+(room['name'] if room else '未关联班级'),style='Title.TLabel').pack()
-    ttk.Label(body,text='只放补交学生卷，不放教师卷。'+('双面按正、背交替，每两面一份。' if duplex else '单面每页一份。')).pack(pady=8)
+    ttk.Label(body,text='只放补交学生卷，不放教师卷。'+(f"按原批次顺序，每 {len(batch['booklet_mapping'])} 页一份。扫描用单面。" if batch.get('booklet') else '双面按正、背交替，每两面一份。' if duplex else '单面每页一份。')).pack(pady=8)
     manual=tk.BooleanVar(win,False)
     for val,t in [(False,'未批改 · 只批新增作业'),(True,'老师已批 · 看原卷录分，不调用判分模型，不参加批注套印')]:
         ttk.Radiobutton(body,text=t,value=val,variable=manual).pack(anchor='w')
@@ -141,6 +145,11 @@ def launch(app):
         win.destroy()
         progress=lambda msg:app.events.put(('progress',msg))
         def job():
+            if batch.get('booklet') and not scan and any(f.lower().endswith('.pdf') for f in paths):
+                if not all(f.lower().endswith('.pdf') for f in paths):raise ValueError('请分别导入 PDF 和图片。')
+                groups=[load_pages(f) for f in paths]
+                if any(not g or len(g)%len(batch['booklet_mapping']) for g in groups):raise ValueError('补交 PDF 页数未对齐，不能跨文件拼接。')
+                return make_papers(project,batch,[p for g in groups for p in g],marked)
             pages=app.scan_pages(settings,paper,progress,duplex=duplex) if scan else [p for f in paths for p in load_pages(f)]
             if duplex:pages=check_stack_order(pages,progress)
             return make_papers(project,batch,pages,marked)
@@ -158,5 +167,7 @@ def launch(app):
                            lambda ready:record_dialog(app,papers,ready,commit))
             else:commit([])
         app.worker(job,got)
-    ttk.Button(body,text='扫描补交卷',command=lambda:start(True)).pack(side='left',pady=10)
-    ttk.Button(body,text='导入 PDF / 图片',command=lambda:start(False)).pack(side='right',pady=10)
+    foot=dialog_ui.action_bar(win)
+    ttk.Button(foot,text='取消',command=win.destroy).pack(side='left')
+    ttk.Button(foot,text='导入 PDF / 图片',style='Primary.TButton',command=lambda:start(False)).pack(side='right')
+    ttk.Button(foot,text='扫描补交卷',command=lambda:start(True)).pack(side='right',padx=8)

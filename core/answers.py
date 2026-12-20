@@ -12,7 +12,7 @@ def generate_answers(config, prompt, pages, blank_count, record, progress=lambda
         scoped = prompt + f'''
 本次只输出“空白卷第{page_no}页”上的小题。其他试题页和补充资料仅作为跨页上下文，不输出那些页的题目。
 page必须为{page_no}，不能根据图片次序重新编号。若本页只有阅读材料、没有题目，questions返回空数组。
-精简输出以避免截断：只返回notes、questions。每题保留id、group、page、label、type、prompt、answer、rubric、needs_context、context_note、bbox、number_bbox。
+精简输出以避免截断：只返回notes、questions。每题保留id、group、page、label、type、prompt、answer、rubric、needs_context、context_note、bbox、number_bbox。选择题另给report_letters（实际全部选项标号数组，如["A","B","C"]），同页独立选项另给option_boxes（以标号为键，值为该标号本身的紧致归一化[x0,y0,x1,y1]）。共享词库、跨页或不确定留空，勿框整段文字。
 prompt保留完整解题条件和身份识别所需题干，长阅读原文不要逐题重复。rubric只写简短评分要点，每个独立答题格各有唯一id、单独bbox和该格的answer。表格比较级、最高级各自注明列名及原形词；同一行一格一项。
 bbox为答题区；不要再重复输出write_box、mark_x、mark_y。坐标不确定填null。不要输出解题过程、无关提醒或排版空白。
 题目按实际印刷位置逐题识别。紧接答题线的印刷数字也可能没有句点，注意保留该题。允许框重叠，不用统一行距推算。'''
@@ -26,7 +26,11 @@ bbox为答题区；不要再重复输出write_box、mark_x、mark_y。坐标不�
                     'slots':f.get('slot_kinds',[])} for f in fields if f.get('field_id') and f['lines']]
             if index:
                 scoped+='\n以下是从PDF底层读取的真实答题位索引。根据题干、题号和表格列匹配；对有对应项的小题另返回field_id与整数field_slot（从1开始）。同一编号有多个独立填空时，每空一个ID，field_slot按打印顺序；多行连续作文仍一题，不能拆成独立答案。表格每格一个ID。不要猜测索引或重复使用同一格。有索引的题只填引用，bbox和number_bbox填null，不猜框。没有对应索引的题仍应识别。\n'+json.dumps(index,ensure_ascii=False)
-        raw, rec = engine.call_model(config, scoped, pages)
+        from core.long_work import context_pages
+        visible=context_pages(pages,blank_count,page_no)
+        if len(visible)<len(pages):
+            scoped+='只提供部分页面，严格按图片上的原始页标签识别，不能按图片次序重新编号。缺少材料时标记 needs_context。'
+        raw, rec = engine.call_model(config, scoped, visible)
         rec['stage'] = f'生成答案 第{page_no}/{blank_count}页'
         record(rec)
         obj = engine.parse_json(raw, rec)
@@ -39,6 +43,8 @@ bbox为答题区；不要再重复输出write_box、mark_x、mark_y。坐标不�
             obj = engine.validate_questions(obj, blank_count)
             for q in obj['questions']:
                 q = copy.deepcopy(q)
+                from core.choice_stats import capture_options
+                capture_options(q)
                 metadata=question_metadata(q)
                 q.pop('curriculum_tags',None);q.pop('knowledge_atoms',None)
                 q.update(metadata)
@@ -90,6 +96,15 @@ def fill_missing_answers(config, pages, questions, record, instructions=''):
     targets=[{k:q.get(k,'') for k in ('id','page','group','label','type','prompt','context_note')}
              for q in questions if needs_answer(q)]
     if not targets:return {}
+    if len(pages)>8:
+        from core.long_work import context_pages
+        count=sum(str(p.get('tag','')).startswith('空白卷第') for p in pages)
+        if not count:count=len(pages)
+        merged={}
+        for side in dict.fromkeys(q['page'] for q in targets):
+            group=[q for q in questions if q.get('page')==side]
+            merged.update(fill_missing_answers(config,context_pages(pages,count,side),group,record,instructions))
+        return merged
     prompt=('只用所附试题和补充资料为指定题目补参考答案。按指定ID返回，不重新识别试卷、不重排题号。'
             '若资料仍不足，needs_context为true，说明缺少什么，不要编答案。'
             '若可作答，needs_context为false，给出非空answer和rubric（简明评分规则）。'

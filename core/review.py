@@ -14,7 +14,7 @@ from core.view_zoom import bind_navigation, bounded_zoom, page_raster_size, resi
 from core.reposition import rebuild_printed_layout,relocate_pending,repair_run_preview
 
 
-from core.marks import symbol_box
+from core.marks import base_mark_box, display_mark_box, symbol_box
 
 def display_marks(pane):
     return mark_options(getattr(getattr(pane,'app',None),'mark_options',None))
@@ -111,6 +111,7 @@ class ReviewPane(ttk.Frame):
         self.fast_button.pack(side='left',padx=(0,4))
         self.undo_button=ttk.Button(actions,text='撤销',style='Compact.TButton',command=self.undo)
         self.undo_button.pack(side='left',padx=(0,4))
+        ttk.Button(actions,text='打印与讲评 →',style='Compact.TButton',command=lambda:app.tabs.select(4)).pack(side='left',padx=(0,4))
         from core.grading_ui import action_menu
         tools,menu=action_menu(actions,'更多工具',[
             ('本项目改判统计…',self.correction_summary),
@@ -246,15 +247,18 @@ class ReviewPane(ttk.Frame):
 
     def update_review_tools(self):
         from core.review_fast import batch_issues
-        count=len(batch_issues(self.app.project,self.run))
+        count=len(batch_issues(self.app.project,self.run,getattr(self.app,'grading_pending',())))
         self.fast_button.configure(text=f'疑点快刷（剩余 {count} 题）',state='normal' if count else 'disabled')
         self.undo_button.configure(state='normal' if self.history else 'disabled')
 
     def undo(self,*,show=True):
-        if self.app.locked():return None
+        if getattr(self.app,'grading_task',False):
+            if self.app.locked(allow_grading=True):return None
+        elif self.app.locked():return None
         project=self.app.project
         while self.history:
             owner,run,row,before=self.history[-1]
+            if run.get('submission') in getattr(self.app,'grading_pending',()):return None
             if (owner is project and run.get('revision')==project['revision'] and
                 any(current is run for current in project['runs']) and any(item is row for item in run['results'])):
                 break
@@ -311,8 +315,8 @@ class ReviewPane(ttk.Frame):
     def open_fast_review(self):
         if not self.allowed():return
         from core.review_fast import FastReviewWindow, batch_issues
-        items=batch_issues(self.app.project,self.run)
-        if items:FastReviewWindow(self,items)
+        items=batch_issues(self.app.project,self.run,getattr(self.app,'grading_pending',()))
+        if items:self.fast_window=FastReviewWindow(self,items)
 
     def focus_issue(self,run,row,*,scroll=True,index=None):
         if index is None:index=next(i for i,item in enumerate(self.app.project['runs']) if item is run)
@@ -389,7 +393,7 @@ class ReviewPane(ttk.Frame):
         bid=self.sub().get('batch_id')
         project=self.app.project
         if bid:
-            family=latest_runs(project,bid)
+            family={i:r for i,r in latest_runs(project,bid).items() if i not in getattr(self.app,'grading_pending',())}
         else:
             family={r['submission']:r for r in project['runs'] if
                     r['revision']==project['revision'] and not r.get('comparison_only') and not project['submissions'][r['submission']].get('batch_id')
@@ -428,6 +432,9 @@ class ReviewPane(ttk.Frame):
         except TypeError:
             is_locked=self.app.locked()
         if is_locked or not self.run:
+            return False
+        if self.run.get('submission') in getattr(self.app,'grading_pending',()):
+            self.app.status.set('这份正在重批，请先核对其他已完成的试卷。')
             return False
         if self.run['revision'] != self.app.project['revision']:
             messagebox.showerror('答案已变化', '请重新批改后审核')
@@ -511,6 +518,7 @@ class ReviewPane(ttk.Frame):
         runs = latest_runs(self.app.project, bid) if bid else {self.run['submission']: self.run}
         candidates = []
         for index, run in enumerate(self.app.project['runs']):
+            if run.get('submission') in getattr(self.app,'grading_pending',()):continue
             if not any(run is rr for rr in runs.values()):
                 continue
             for r in run['results']:
@@ -632,6 +640,12 @@ class ReviewPane(ttk.Frame):
             if row is not None:
                 self.draw_mark(row,ox,oy)
 
+    def _visible_mark_box(self,r,options=None):
+        opts=display_marks(self) if options is None else options
+        app=getattr(self,'app',None)
+        paper=app.paper_size() if hasattr(app,'paper_size') else (195,270)
+        return base_mark_box(r['mark_box'],r['verdict'],opts,paper,manual_size=bool(r.get('manual_cross_size')))
+
     def draw_mark(self,r,ox,oy):
         tag=f'mark_{id(r)}'
         self.can.delete(tag)
@@ -639,11 +653,14 @@ class ReviewPane(ttk.Frame):
             return
         tags=('review_mark',tag)
         ink_tags=(*tags,tag+'_ink')
-        box=review_mark_pixels(r['mark_box'],self.w,self.h,ox,oy)
-        color=theme.INK_PENDING if review_issue(r) else theme.INK_RED
         options=display_marks(self)
-        base_box=box
-        box=symbol_box(box,r['verdict'],options)
+        app=getattr(self,'app',None)
+        paper=app.paper_size() if hasattr(app,'paper_size') else (195,270)
+        norm_base=base_mark_box(r['mark_box'],r['verdict'],options,paper,manual_size=bool(r.get('manual_cross_size')))
+        norm_sym=symbol_box(norm_base,r['verdict'],options)
+        base_box=review_mark_pixels(norm_base,self.w,self.h,ox,oy)
+        box=review_mark_pixels(norm_sym,self.w,self.h,ox,oy)
+        color=theme.INK_PENDING if review_issue(r) else theme.INK_RED
         if r['verdict']=='correct' and options['hide_correct'] and not review_issue(r):
             pass  # Allow selection and movement, suppress only completed ticks.
         elif r['verdict']=='incorrect' and options['wrong']=='cross':
@@ -673,12 +690,17 @@ class ReviewPane(ttk.Frame):
 
     def resize_mark(self,row,previous,ox,oy):
         tag=f'mark_{id(row)}'
-        box=review_mark_pixels(row['mark_box'],self.w,self.h,ox,oy)
-        base_box=box
-        box=symbol_box(box,row['verdict'],display_marks(self))
+        opts=display_marks(self)
+        app=getattr(self,'app',None)
+        paper=app.paper_size() if hasattr(app,'paper_size') else (195,270)
+        msize=bool(row.get('manual_cross_size'))
+        norm_base=base_mark_box(row['mark_box'],row['verdict'],opts,paper,manual_size=msize)
+        base_box=review_mark_pixels(norm_base,self.w,self.h,ox,oy)
+        box=review_mark_pixels(symbol_box(norm_base,row['verdict'],opts),self.w,self.h,ox,oy)
         x,y,u,v=box
         if row['verdict'] in CHECK_VERDICTS:
-            l,t,r,b=symbol_box(review_mark_pixels(previous,self.w,self.h,ox,oy),row['verdict'],display_marks(self))
+            prev_base=base_mark_box(previous,row['verdict'],opts,paper,manual_size=msize)
+            l,t,r,b=review_mark_pixels(symbol_box(prev_base,row['verdict'],opts),self.w,self.h,ox,oy)
             self.can.scale(tag+'_ink',l,t,(u-x)/(r-l),(v-y)/(b-t))
             self.can.move(tag+'_ink',x-l,y-t)
         elif row['verdict']=='incorrect' and display_marks(self)['wrong']=='cross':
@@ -771,21 +793,22 @@ class ReviewPane(ttk.Frame):
                 if hasattr(self,'advance_if_needed'):
                     self.advance_if_needed()
             return
-        if self.selected:
-            b = self.selected['mark_box']
-            if abs(x - b[2]) * self.w < 12 and abs(y - b[3]) * self.h < 12:
+        if self.selected and valid_box(self.selected.get('mark_box')):
+            vb = ReviewPane._visible_mark_box(self,self.selected)
+            if abs(x - vb[2]) * self.w < 12 and abs(y - vb[3]) * self.h < 12:
                 self.drag_before=review_snapshot(self,self.selected)
-                self.drag = ('resize', x, y, b.copy())
+                self.drag = ('resize', x, y, vb.copy())
                 return
-        hits = [
-            r for r in self.rows()
-            if not r.get('position_pending')
-            and valid_box(r.get('mark_box'))
-            and r['mark_box'][0] - .01 <= x <= r['mark_box'][2] + .01
-            and r['mark_box'][1] - .008 <= y <= r['mark_box'][3] + .008
-        ]
+        opts=display_marks(self)
+        hits = []
+        for r in self.rows():
+            if r.get('position_pending') or not valid_box(r.get('mark_box')):
+                continue
+            vb=ReviewPane._visible_mark_box(self,r,opts)
+            if vb[0] - .01 <= x <= vb[2] + .01 and vb[1] - .008 <= y <= vb[3] + .008:
+                hits.append((r, vb))
         if hits:
-            r = min(hits, key=lambda r: (r['mark_box'][2] - r['mark_box'][0]) * (r['mark_box'][3] - r['mark_box'][1]))
+            r, _ = min(hits, key=lambda item: (item[1][2] - item[1][0]) * (item[1][3] - item[1][1]))
             self.select(r)
             self.drag_before=review_snapshot(self,r)
             self.drag = ('move', x, y, r['mark_box'].copy())
@@ -814,6 +837,8 @@ class ReviewPane(ttk.Frame):
             return
         row['mark_box']=box
         row['manual_mark']=True
+        if kind=='resize' and row['verdict']=='incorrect' and display_marks(self)['wrong']=='cross':
+            row['manual_cross_size']=True
         row['reviewed']=False
         self.adjusted_position=row
         if kind=='move':
@@ -870,7 +895,12 @@ class ReviewPane(ttk.Frame):
         if verdict=='partial':r['score_ratio']=.5
         else:r.pop('score_ratio',None)
         r['transcription'] = text
+        if 'student_choices' in r:
+            from core.choice_stats import selected
+            question=next((q for q in self.app.project['questions'] if q['id']==r['id']),{})
+            r['student_choices']=selected(question,r)
         r['teacher_verdict'] = True
+        r.pop('auto_approved', None)
         r['reason'] = '教师已核对原卷并确认判分'
         if was_blank and not is_blank and not adjusted:
             # A number circle is not evidence for where an answer was written.
@@ -937,6 +967,7 @@ class ReviewPane(ttk.Frame):
         if not ReviewPane._can_confirm_position(r):return
         before=review_snapshot(self,r)
         r.update(reviewed=True,geometry_review=False)
+        r.pop('auto_approved', None)
         self.adjusted_position = None
         self.select(r)
         if not commit_review_edit(self,getattr(self,'run',None),r,before):return
@@ -998,6 +1029,7 @@ class ReviewPane(ttk.Frame):
         if messagebox.askyesno('批量审核', f'将确认{len(eligible)}题；跳过{skipped}道待复核题。继续？'):
             for r in eligible:
                 r['reviewed'] = True
+                r.pop('auto_approved', None)
             if self.selected:
                 self.select(self.selected)
             self.app.checkpoint()

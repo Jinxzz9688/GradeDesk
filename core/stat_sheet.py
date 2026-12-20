@@ -32,9 +32,10 @@ class ReportOptions:
     corner: str = 'right'
     summary_color: str = SUMMARY_COLOR
     attendance: bool = False
+    choices: bool = False
 
     def __post_init__(self):
-        if not (self.answers or self.rates or self.summary or self.attendance):
+        if not (self.answers or self.rates or self.summary or self.attendance or self.choices):
             raise ValueError('请至少勾选一项打印内容。')
         rgb(self.answer_color)
         rgb(self.rate_color)
@@ -295,6 +296,7 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
     if not templates:raise ValueError('当前项目没有试题底图。')
     answer_color,rate_color,summary_color=rgb(opts.answer_color),rgb(opts.rate_color),rgb(opts.summary_color)
     fonts=fitz.Font('china-s')
+    missing_choices=[]
     overflow=[];total_inline=0;sizes=[];extra={}
     summaries={opts.corner:[stats]} if summaries is None else summaries
     with fitz.open() as pdf:
@@ -355,6 +357,15 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
                         c.text(max(4,min(x,w-c.font.text_length(line,fontsize=size)-4)),max(size,min(h-5,y+n*(size+1))),line,size,answer_color if kind=='answer' else rate_color)
                     total_inline+=1
             overflow.extend((i,left[i['ordinal']]) for i in samples if i['ordinal'] in left)
+            if opts.choices:
+                from core.choice_stats import locate_options
+                from core.print_geometry import physical_box
+                positions=locate_options(template,[i for i in stats['items'] if i['question']['page']==side])
+                for item in samples:
+                    if not item.get('choice_counts'):continue
+                    boxes=positions.get(item['question']['id'],{})
+                    if registration:boxes={k:physical_box(b,registration) for k,b in boxes.items()}
+                    if not draw_counts(c,item,boxes,rate_color):missing_choices.append(item)
             footer=f'第 {side}/{len(templates)} 页'
             if opts.rates and (stats.get('name','全部批次')!='全部批次' or (opts.summary and any(
                     group.get('name','全部批次')!='全部批次' for groups in summaries.values() for group in groups))):
@@ -382,6 +393,10 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
                     for row,group in enumerate(groups[first:first+rows]):
                         summary_card(c,summary_box(corner,bounds,row),group,summary_color)
                 c.finish()
+        if opts.choices:
+            if missing_choices:render_choices(pdf,fonts,sizes[0],dict(items=missing_choices),summary_color)
+            elif not any(i.get('choice_counts') for i in stats['items']):
+                raise ValueError('未找到选择题，请取消「在每个选项前打印选择人数」后导出。')
         same=all(max(abs(a-b) for a,b in zip(sizes[0],size))<.05 for size in sizes)
         if same:prepare_print_pdf(pdf,sizes[0])
         else:pdf.xref_set_key(pdf.pdf_catalog(),'ViewerPreferences','<< /PrintScaling /None >>')
@@ -391,8 +406,59 @@ def report_pdf(templates,stats,paper,opts,overrides=None,summaries=None):
             pdf.subset_fonts()
         except (fitz.mupdf.FzErrorBase, RuntimeError, ValueError):
             pass
-        return pdf.tobytes(deflate=True,garbage=3),dict(pages=len(pdf),appendix=len(overflow),inline=total_inline,
+        return pdf.tobytes(deflate=True,garbage=3),dict(pages=len(pdf),choice_fallback=len(missing_choices),appendix=len(overflow),inline=total_inline,
                                                          paper=sizes[0] if same else None)
+
+
+def draw_counts(c,item,boxes,color):
+    from core.marks import valid_box
+    if not boxes or not all(valid_box(b) for b in boxes.values()):return False
+    rects={k:c.rect(b) for k,b in boxes.items()}
+    labels=[]
+    for k,r in rects.items():
+        text=f"{item['choice_counts'][k]}人"
+        size=8
+        width=c.font.text_length(text,size)
+        x=r.x0-width-2
+        y=(r.y0+r.y1)/2+size*.34
+        area=fitz.Rect(x,y-size,x+width,y+2)
+        if x<5 or any(area.intersects(b) for b in rects.values()) or item['question'].get('omr_boxes'):
+            size=min(7,max(5,r.width/c.font.text_length(text,1)))
+            x=r.x0
+            y=r.y0-2
+            area=fitz.Rect(x,y-size,x+c.font.text_length(text,size),y+1)
+        if (area.x0<2 or area.y0<2 or area.x1>c.width-2 or area.y1>c.height-2
+                or any(area.intersects(b) for b in rects.values())
+                or any(area.intersects(label[0]) for label in labels)):return False
+        labels.append((area,x,y,text,size))
+    for _,x,y,text,size in labels:c.text(x,y,text,size,color)
+    return True
+
+
+def render_choices(pdf,font,paper,stats,color):
+    items=[i for i in stats['items'] if i.get('choice_counts')]
+    if not items:raise ValueError('未找到选择题，请取消「在每个选项前打印选择人数」后导出。')
+    w,h=(v*MM for v in paper)
+    y=h
+    c=None
+    for item in items:
+        counts=item['choice_counts']
+        lines=wrap('    '.join(f'{k} {v}人' for k,v in counts.items())+f"    待核对 {item['pending']}人",font,10,w-2*SAFE)
+        if y+32+16*len(lines)>h-SAFE:
+            if c:c.finish()
+            c=Canvas(pdf.new_page(width=w,height=h),font)
+            c.text(SAFE,SAFE+15,'选择题 · 选项人数',15,color)
+            c.text(SAFE,SAFE+34,'仅统计已核对作答。多选按选项分别计数，不明表示无法确定所选项。',8)
+            y=SAFE+60
+        q=item['question']
+        title=f"第{q['page']}面   {item_name(q)}"
+        c.text(SAFE,y,wrap(title,font,10,w-2*SAFE)[0],10,color)
+        y+=16
+        for line in lines:
+            c.text(SAFE,y,line,10)
+            y+=16
+        y+=10
+    c.finish()
 
 
 def attendance_lines(attendance,font,width):

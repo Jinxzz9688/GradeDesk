@@ -1,0 +1,467 @@
+import { invoke } from '@tauri-apps/api/core';
+import { open as dialogOpen, save as dialogSave } from '@tauri-apps/plugin-dialog';
+import type {
+  BackendConfig,
+  BatchesState,
+  ClassLearningSummary,
+  Classroom,
+  DeviceDetection,
+  DraftInfo,
+  EquipmentConfig,
+  MarkOptions,
+  ModelFields,
+  ModelSettings,
+  NormBox,
+  PrintState,
+  QuestionsState,
+  RecentProject,
+  ReviewRunDetail,
+  ReviewState,
+  RosterPreviewResponse,
+  SetupState,
+  Student,
+  SystemInfo,
+  TaskSnapshot,
+  WorkspaceState,
+} from './types';
+
+let cachedConfig: BackendConfig | null = null;
+
+function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export async function getBackendConfig(): Promise<BackendConfig> {
+  if (cachedConfig) return cachedConfig;
+  if (isTauriRuntime()) {
+    cachedConfig = await invoke<BackendConfig>('get_backend_config');
+    return cachedConfig;
+  }
+  if(location.hash.startsWith('#local=')){
+    cachedConfig={url:location.origin,token:location.hash.slice(7)};
+    return cachedConfig;
+  }
+  const url = import.meta.env.VITE_BACKEND_URL || 'http://127.0.0.1:8765';
+  const token = import.meta.env.VITE_BACKEND_TOKEN || '';
+  cachedConfig = { url, token };
+  return cachedConfig;
+}
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const { url, token } = await getBackendConfig();
+  const headers: Record<string, string> = {
+    ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+  const resp = await fetch(`${url}${path}`, {
+    ...init,
+    headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
+  });
+  const text = await resp.text();
+  const data = text ? JSON.parse(text) : {};
+  if (!resp.ok) {
+    throw new ApiError(
+      typeof data?.detail === 'string' ? data.detail : `请求失败 (${resp.status})`,
+      resp.status,
+      typeof data?.code === 'string' ? data.code : undefined,
+    );
+  }
+  return data as T;
+}
+
+export async function waitForBackend(timeoutMs = 8000): Promise<void> {
+  const { url } = await getBackendConfig();
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const resp = await fetch(`${url}/api/health`);
+      if (resp.ok) return;
+    } catch {
+      // retry until backend binds
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error('无法连接到本机 GradeDesk Python 引擎，请检查 .venv 环境。');
+}
+
+export function mediaUrl(
+  config: BackendConfig,
+  kind: 'blank' | 'context' | 'pending_front' | 'pending_back',
+  index: number,
+  cacheBust?: number | string,
+): string {
+  const params = new URLSearchParams();
+  if (config.token) params.set('token', config.token);
+  if (cacheBust !== undefined) params.set('v', String(cacheBust));
+  const qs = params.toString();
+  return `${config.url}/api/media/${kind}/${index}${qs ? `?${qs}` : ''}`;
+}
+
+export function submissionMediaUrl(
+  config: BackendConfig,
+  subIndex: number,
+  pageIndex: number,
+  cacheBust?: number | string,
+): string {
+  const params = new URLSearchParams();
+  if (config.token) params.set('token', config.token);
+  if (cacheBust !== undefined) params.set('v', String(cacheBust));
+  const qs = params.toString();
+  return `${config.url}/api/media/submission/${subIndex}/${pageIndex}${qs ? `?${qs}` : ''}`;
+}
+
+export function reviewMediaUrl(
+  config: BackendConfig,
+  runIndex: number,
+  side: number,
+  cacheBust?: number | string,
+): string {
+  const params = new URLSearchParams();
+  if (config.token) params.set('token', config.token);
+  if (cacheBust !== undefined) params.set('v', String(cacheBust));
+  const qs = params.toString();
+  return `${config.url}/api/media/review/${runIndex}/${side}${qs ? `?${qs}` : ''}`;
+}
+
+export async function subscribeTask<T = Record<string, unknown>>(
+  taskId: string,
+  onUpdate: (snap: TaskSnapshot<T>) => void,
+): Promise<TaskSnapshot<T>> {
+  const { url, token } = await getBackendConfig();
+  const q = token ? `?token=${encodeURIComponent(token)}` : '';
+  return new Promise((resolve, reject) => {
+    const es = new EventSource(`${url}/api/tasks/${taskId}/events${q}`);
+    let last: TaskSnapshot<T> | null = null;
+    es.onmessage = (ev) => {
+      try {
+        const snap = JSON.parse(ev.data) as TaskSnapshot<T>;
+        last = snap;
+        onUpdate(snap);
+        if (snap.status === 'done' || snap.status === 'error' || snap.status === 'cancelled') {
+          es.close();
+          resolve(snap);
+        }
+      } catch (err) {
+        es.close();
+        reject(err);
+      }
+    };
+    es.onerror = () => {
+      es.close();
+      if (last && (last.status === 'done' || last.status === 'error' || last.status === 'cancelled')) {
+        resolve(last);
+      } else {
+        request<TaskSnapshot<T>>(`/api/tasks/${taskId}`).then(resolve).catch(reject);
+      }
+    };
+  });
+}
+
+export const api = {
+  systemInfo: () => request<SystemInfo>('/api/system/info'),
+  detectDevices: () => request<DeviceDetection>('/api/system/devices/detect', { method: 'POST' }),
+  openPath: (path: string) => request<{ ok: boolean }>('/api/system/open-path', { method: 'POST', body: JSON.stringify({ path }) }),
+  openPrintSettings: () => request<{ ok: boolean }>('/api/system/open-print-settings', { method: 'POST' }),
+
+  projectState: () => request<WorkspaceState>('/api/projects/state'),
+  recentProjects: () => request<{ items: RecentProject[] }>('/api/projects/recent'),
+  draftInfo: () => request<DraftInfo>('/api/projects/draft'),
+  newProject: (discard_unsaved = false) =>
+    request<WorkspaceState>('/api/projects/new', { method: 'POST', body: JSON.stringify({ discard_unsaved }) }),
+  openProject: (path: string, discard_unsaved = false) =>
+    request<WorkspaceState>('/api/projects/open', { method: 'POST', body: JSON.stringify({ path, discard_unsaved }) }),
+  saveProject: (path?: string) => request<WorkspaceState>('/api/projects/save', { method: 'POST', body: JSON.stringify({ path: path ?? null }) }),
+  setWorkingClass: (class_id: string) => request<WorkspaceState>('/api/projects/working-class', { method: 'POST', body: JSON.stringify({ class_id }) }),
+
+  listClasses: (includeArchived = false) => request<{ items: Classroom[] }>(`/api/classes?include_archived=${includeArchived ? 'true' : 'false'}`),
+  createClass: (name: string) => request<{ id: string; classes: Classroom[] }>('/api/classes', { method: 'POST', body: JSON.stringify({ name }) }),
+  renameClass: (classId: string, name: string) => request<{ id: string; classes: Classroom[] }>(`/api/classes/${classId}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
+  archiveClass: (classId: string, archived: boolean) => request<{ id: string; classes: Classroom[] }>(`/api/classes/${classId}/archive`, { method: 'POST', body: JSON.stringify({ archived }) }),
+  updateStudents: (classId: string, students: Student[]) => request<{ id: string; students: Student[] }>(`/api/classes/${classId}/students`, { method: 'PUT', body: JSON.stringify({ students }) }),
+  previewRoster: (classId: string, path: string) =>
+    request<RosterPreviewResponse>(`/api/classes/${classId}/preview-roster`, {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+  importRoster: (classId: string, path: string, sheet_name?: string, allow_conflicts = false) =>
+    request<{ id: string; sheet: string; sheets: string[]; count: number; students: Student[] }>(
+      `/api/classes/${classId}/import-roster`,
+      { method: 'POST', body: JSON.stringify({ path, sheet_name: sheet_name ?? null, allow_conflicts }) },
+    ),
+
+  getModelSettings: () => request<ModelSettings>('/api/settings/models'),
+  saveModelSettings: (fields: Partial<ModelFields>) =>
+    request<ModelSettings>('/api/settings/models', { method: 'PUT', body: JSON.stringify({ fields }) }),
+
+  getEquipmentSettings: () => request<{ equipment: EquipmentConfig; devices: Record<string, string> }>('/api/settings/equipment'),
+  saveEquipmentSettings: (items: string[], paper: [number, number] | string, devices?: Record<string, string>) =>
+    request<{ equipment: EquipmentConfig; devices: Record<string, string> }>('/api/settings/equipment', {
+      method: 'PUT',
+      body: JSON.stringify({ items, paper, devices: devices ?? null }),
+    }),
+
+  getMarkSettings: () => request<MarkOptions>('/api/settings/marks'),
+  saveMarkSettings: (options: MarkOptions) => request<MarkOptions>('/api/settings/marks', { method: 'PUT', body: JSON.stringify(options) }),
+
+  cancelTask: (taskId: string) => request<TaskSnapshot>(`/api/tasks/${taskId}/cancel`, { method: 'POST' }),
+
+  // Step 1
+  getSetupState: () => request<SetupState>('/api/setup/state'),
+  importSetupFiles: (body: {
+    kind: 'blank' | 'context';
+    paths: string[];
+    teacher_reference?: boolean;
+    physical?: boolean;
+    answer_key?: boolean;
+  }) => request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/import', { method: 'POST', body: JSON.stringify(body) }),
+  deleteSetupPage: (kind: 'blank' | 'context', index: number) =>
+    request<{ setup: SetupState; state: WorkspaceState }>(`/api/setup/pages/${kind}/${index}`, { method: 'DELETE' }),
+  rotateSetupPage: (kind: 'blank' | 'context', index: number) =>
+    request<{ setup: SetupState; state: WorkspaceState }>(`/api/setup/pages/${kind}/${index}/rotate`, { method: 'POST' }),
+  updateSetupOptions: (body: { teacher_answers?: boolean; instructions?: string; paper?: [number, number] | string }) =>
+    request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/options', { method: 'PUT', body: JSON.stringify(body) }),
+  startAnalyze: (body: { instructions?: string; teacher_answers?: boolean }) =>
+    request<TaskSnapshot>('/api/setup/analyze', { method: 'POST', body: JSON.stringify(body) }),
+
+  // Step 2
+  getQuestions: () => request<QuestionsState>('/api/questions'),
+  addQuestion: (body: Record<string, unknown>) =>
+    request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions', { method: 'POST', body: JSON.stringify(body) }),
+  updateQuestion: (
+    questionId: string,
+    body: {
+      group?: string;
+      page?: number;
+      label?: string;
+      type?: string;
+      prompt?: string;
+      answer?: string;
+      rubric?: string;
+      needs_context?: boolean;
+      confirm?: boolean;
+      write_box?: NormBox | null;
+      number_bbox?: NormBox | null;
+      bbox?: NormBox | null;
+    },
+  ) =>
+    request<{ questions: QuestionsState; state: WorkspaceState }>(`/api/questions/${encodeURIComponent(questionId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteQuestion: (questionId: string) =>
+    request<{ questions: QuestionsState; state: WorkspaceState }>(`/api/questions/${encodeURIComponent(questionId)}`, {
+      method: 'DELETE',
+    }),
+  bulkConfirmQuestions: (overrideIds?: string[]) =>
+    request<{ confirmed: number; skipped: number; questions: QuestionsState; state: WorkspaceState }>(
+      '/api/questions/bulk-confirm',
+      { method: 'POST', body: JSON.stringify({ override_ids: overrideIds ?? null }) },
+    ),
+  approveLayout: () =>
+    request<{ questions: QuestionsState; state: WorkspaceState }>('/api/questions/approve-layout', { method: 'POST' }),
+
+  // Step 3
+  getBatches: () => request<BatchesState>('/api/batches'),
+  importPendingPages: (body: { side: 'fronts' | 'backs' | 'duplex'; paths: string[]; is_photos?: boolean }) =>
+    request<{ batches: BatchesState; state: WorkspaceState }>('/api/batches/pending/import', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updatePendingOptions: (body: { name?: string; class_id?: string; reverse?: boolean }) =>
+    request<{ batches: BatchesState; state: WorkspaceState }>('/api/batches/pending/options', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  editPendingItem: (body: { side: 'fronts' | 'backs'; row: number; action: 'rotate' | 'remove' | 'move'; target_row?: number }) =>
+    request<{ batches: BatchesState; state: WorkspaceState }>('/api/batches/pending/edit', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  clearPending: () =>
+    request<{ batches: BatchesState; state: WorkspaceState }>('/api/batches/pending', { method: 'DELETE' }),
+  commitPendingBatch: (body: { name?: string; class_id?: string }) =>
+    request<{ batch_id: string; count: number; ratio_warning: boolean; batches: BatchesState; state: WorkspaceState }>(
+      '/api/batches/pending/commit',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  setBatchClass: (batchId: string, class_id: string) =>
+    request<{ restored: boolean; batches: BatchesState; state: WorkspaceState }>(`/api/batches/${batchId}/class`, {
+      method: 'POST',
+      body: JSON.stringify({ class_id }),
+    }),
+  excludeSubmission: (batchId: string, subIndex: number, excluded: boolean) =>
+    request<{ batches: BatchesState; state: WorkspaceState }>(
+      `/api/batches/${batchId}/submissions/${subIndex}/exclude`,
+      { method: 'POST', body: JSON.stringify({ excluded }) },
+    ),
+  saveBatchPairing: (batchId: string, assignments: Record<string, string>, absent_student_ids: string[]) =>
+    request<{ batches: BatchesState; state: WorkspaceState }>(`/api/batches/${batchId}/pairing`, {
+      method: 'POST',
+      body: JSON.stringify({ assignments, absent_student_ids }),
+    }),
+  startAutoPair: (batchId: string, body: { online?: boolean; refresh_unlocked?: boolean }) =>
+    request<TaskSnapshot>(`/api/batches/${batchId}/auto-pair`, { method: 'POST', body: JSON.stringify(body) }),
+  startGradeBatch: (
+    batchId: string,
+    body: { mode: 'fast' | 'precise'; submission_index?: number | null; full?: boolean; preserve_teacher?: boolean },
+  ) => request<TaskSnapshot>(`/api/batches/${batchId}/grade`, { method: 'POST', body: JSON.stringify(body) }),
+
+  // Step 4
+  getReviewState: () => request<ReviewState>('/api/review/state'),
+  getReviewRun: (runIndex: number) => request<ReviewRunDetail>(`/api/review/runs/${runIndex}`),
+  updateReviewItem: (
+    runIndex: number,
+    questionId: string,
+    body: {
+      verdict?: 'correct' | 'incorrect' | 'partial' | 'needs_review';
+      is_blank?: boolean;
+      transcription?: string;
+      mark_box?: NormBox;
+      confirm_position?: boolean;
+      reviewed?: boolean;
+      check_style?: string;
+      action?: string;
+    },
+  ) =>
+    request<{ before: Record<string, unknown>; run: ReviewRunDetail; review: ReviewState; state: WorkspaceState }>(
+      `/api/review/runs/${runIndex}/items/${encodeURIComponent(questionId)}`,
+      { method: 'PUT', body: JSON.stringify(body) },
+    ),
+  restoreReviewItem: (runIndex: number, questionId: string, snapshot: Record<string, unknown>) =>
+    request<{ run: ReviewRunDetail; review: ReviewState; state: WorkspaceState }>(
+      `/api/review/runs/${runIndex}/items/${encodeURIComponent(questionId)}/restore`,
+      { method: 'POST', body: JSON.stringify(snapshot) },
+    ),
+  adjustBatchOffset: (batch_id: string, side: number, dx: number, dy: number) =>
+    request<{ offset: [number, number]; state: WorkspaceState }>('/api/review/batch-offset', {
+      method: 'POST',
+      body: JSON.stringify({ batch_id, side, dx, dy }),
+    }),
+
+  // Step 5
+  getPrintState: (batchId?: string) =>
+    request<PrintState>(`/api/print/state${batchId ? `?batch_id=${encodeURIComponent(batchId)}` : ''}`),
+  exportDigitalPdf: (body: { batch_id: string; path: string; annotated: boolean; numbers?: string; open_after?: boolean }) =>
+    request<{ path: string }>('/api/print/export-digital', { method: 'POST', body: JSON.stringify(body) }),
+  facePdfAction: (body: {
+    batch_id: string;
+    side: number;
+    action: 'preview' | 'export' | 'print';
+    folder?: string | null;
+    mode?: 'simplex';
+    reverse?: boolean;
+  }) =>
+    request<{ path: string; print?: PrintState; state?: WorkspaceState }>('/api/print/face-pdf', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  duplexPdfAction: (body: {
+    batch_id: string;
+    action: 'preview' | 'export' | 'print';
+    folder?: string | null;
+    mode?: 'duplexlong' | 'duplexshort';
+    reverse?: boolean;
+  }) =>
+    request<{ path: string; print?: PrintState; state?: WorkspaceState }>('/api/print/duplex-pdf', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  confirmPrintJob: (jobId: string) =>
+    request<{ print: PrintState; state: WorkspaceState }>(`/api/print/jobs/${jobId}/confirm`, { method: 'POST' }),
+  calibrationProbe: (direct_print: boolean) =>
+    request<{ path: string }>('/api/print/calibration/probe', { method: 'POST', body: JSON.stringify({ direct_print }) }),
+  saveCalibration: (side: number, shifts: [number, number, number, number]) =>
+    request<{ shifts: number[]; print: PrintState; state: WorkspaceState }>('/api/print/calibration', {
+      method: 'PUT',
+      body: JSON.stringify({ side, shifts }),
+    }),
+  statReport: (body: {
+    batch_id?: string | null;
+    action: 'preview' | 'export' | 'print';
+    path?: string | null;
+    answers?: boolean;
+    rates?: boolean;
+    summary?: boolean;
+  }) => request<{ path: string; detail: Record<string, unknown> }>('/api/print/report', { method: 'POST', body: JSON.stringify(body) }),
+  scorecard: (body: { batch_id: string; action: 'preview' | 'export' | 'print'; path?: string | null }) =>
+    request<{ path: string }>('/api/print/scorecard', { method: 'POST', body: JSON.stringify(body) }),
+  exportStatsCsv: (batch_id: string | null, path: string) =>
+    request<{ path: string }>('/api/print/export-stats-csv', { method: 'POST', body: JSON.stringify({ batch_id, path }) }),
+
+  // Learning
+  archiveLearning: (batch_id: string, name?: string, day?: string) =>
+    request<{ saved_rows: number; unbound: number; pending: number }>('/api/learning/archive', {
+      method: 'POST',
+      body: JSON.stringify({ batch_id, name: name ?? null, day: day ?? null }),
+    }),
+  getClassLearning: (classId: string, studentId?: string) =>
+    request<ClassLearningSummary>(
+      `/api/learning/classes/${classId}${studentId ? `?student_id=${encodeURIComponent(studentId)}` : ''}`,
+    ),
+  exportLearningCsv: (class_id: string, path: string, student_id?: string, scope?: string) =>
+    request<{ path: string }>('/api/learning/export-csv', {
+      method: 'POST',
+      body: JSON.stringify({ class_id, path, student_id: student_id ?? null, scope: scope ?? '当前选择' }),
+    }),
+};
+
+export async function pickFolder(title: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    if ((window as any).pywebview?.api) return (window as any).pywebview.api.choose('folder','');
+    return window.prompt(`${title}（请输入文件夹路径）`);
+  }
+  const selected = await dialogOpen({ title, directory: true, multiple: false });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function pickOpenFile(title: string, extensions: string[]): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    if ((window as any).pywebview?.api) return (window as any).pywebview.api.choose('file','');
+    return window.prompt(`${title}（请输入完整文件路径）`);
+  }
+  const selected = await dialogOpen({
+    title,
+    multiple: false,
+    filters: [{ name: title, extensions }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function pickOpenFiles(title: string, extensions: string[]): Promise<string[]> {
+  if (!isTauriRuntime()) {
+    if ((window as any).pywebview?.api) return (window as any).pywebview.api.choose('multiple','');
+    const raw = window.prompt(`${title}（多个路径请用逗号分隔）`);
+    return raw ? raw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+  }
+  const selected = await dialogOpen({
+    title,
+    multiple: true,
+    filters: [{ name: title, extensions }],
+  });
+  if (Array.isArray(selected)) return selected;
+  return typeof selected === 'string' ? [selected] : [];
+}
+
+export async function pickSaveFile(title: string, defaultPath: string, extensions: string[]): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    if ((window as any).pywebview?.api) return (window as any).pywebview.api.choose('save',defaultPath);
+    return window.prompt(`${title}（请输入保存文件路径）`, defaultPath);
+  }
+  const selected = await dialogSave({
+    title,
+    defaultPath,
+    filters: [{ name: title, extensions }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}

@@ -1,5 +1,6 @@
 """Teacher controls for curriculum labels, separate from editing answers."""
 import copy
+from core import dialog_ui
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -15,7 +16,7 @@ def backfill_dialog(app):
         messagebox.showinfo('课标标签','已有题目均已补标。',parent=app.root)
         return
     win=tk.Toplevel(app.root);win.title('补全课标与知识点标签');win.transient(app.root)
-    body=ttk.Frame(win,padding=16);body.pack(fill='both',expand=True)
+    body=dialog_ui.form(win,16)
     ttk.Label(body,text=f'为 {count} 道题补全英语标签',style='Title.TLabel').pack(anchor='w')
     ttk.Label(body,text='使用题干、参考答案和评分要点，请选择题目适用学段。').pack(anchor='w',pady=(5,8))
     level=ttk.Combobox(body,values=GRADE_BANDS,state='readonly',width=24);level.current(1);level.pack(anchor='w')
@@ -36,7 +37,9 @@ def backfill_dialog(app):
                            (' 当前是旧版项目，点击「保存」后写入标签。' if app.project['version']==1 else ''))
         app.worker(lambda:backfill_curriculum(config,snapshot,app.record,band),done)
         app.task_phase='正在补全英语课标与知识点'
-    ttk.Button(body,text='开始补标',style='Primary.TButton',command=start).pack(anchor='e',pady=(12,0))
+    foot=dialog_ui.action_bar(win)
+    ttk.Button(foot,text='取消',command=win.destroy).pack(side='left')
+    ttk.Button(foot,text='开始补标',style='Primary.TButton',command=start).pack(side='right')
     win.grab_set()
 
 
@@ -66,7 +69,7 @@ def edit_selected_curriculum(app):
     question=next(q for q in app.project['questions'] if q['id']==selected[0])
     metadata=question_metadata(question)
     win=tk.Toplevel(app.root);win.title('课标与知识点 · '+question['label']);win.transient(app.root)
-    body=ttk.Frame(win,padding=14);body.pack(fill='both',expand=True)
+    body=dialog_ui.form(win,14)
     ttk.Label(body,text=question.get('prompt','')[:260],wraplength=520).pack(anchor='w',pady=(0,8))
     form=ttk.Frame(body);form.pack(fill='x')
     tags={}
@@ -127,5 +130,7 @@ def edit_selected_curriculum(app):
     pick.bind('<<ComboboxSelected>>',lambda e:select(pick.current()))
     ttk.Button(row,text='更新考点',command=update_atom).pack(side='left',padx=5)
     ttk.Button(row,text='移除选中',command=remove).pack(side='left')
-    ttk.Button(body,text='保存标签',style='Primary.TButton',command=save).pack(anchor='e',pady=(10,0))
+    foot=dialog_ui.action_bar(win)
+    ttk.Button(foot,text='取消',command=win.destroy).pack(side='left')
+    ttk.Button(foot,text='保存标签',style='Primary.TButton',command=save).pack(side='right')
     select(0);win.grab_set()

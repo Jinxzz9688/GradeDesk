@@ -33,16 +33,20 @@ class MarkTests(TestCase):
             self.assertEqual(reopened.equipment()['items'],['computer'])
             self.assertEqual(mark_options({'wrong':'???','hide_correct':'false'}),mark_options())
 
-    def test_pdf_cross_centre_and_no_distortion(self):
+    def test_pdf_cross_bottom_right_corner_and_no_distortion(self):
+        from core.marks import base_mark_box
         row=mark()
+        cb=base_mark_box(row['mark_box'],'incorrect',{'wrong':'cross'},(210,297))
+        cx_mm=210*(cb[0]+cb[2])/2+2
+        cy_mm=297*(cb[1]+cb[3])/2+1
         with fitz.open(stream=overlay_pdf([row],[1],210,297,2,1,marks={'wrong':'cross'}),filetype='pdf') as doc:
             lines=doc[0].get_drawings()
             self.assertEqual(len(lines),2)
             for line in lines:
                 r=line['rect']
                 self.assertAlmostEqual(r.width,r.height,places=2)
-                self.assertAlmostEqual((r.x0+r.x1)*25.4/144,210*.275+2,places=2)
-                self.assertAlmostEqual((r.y0+r.y1)*25.4/144,297*.215+1,places=2)
+                self.assertAlmostEqual((r.x0+r.x1)*25.4/144,cx_mm,places=2)
+                self.assertAlmostEqual((r.y0+r.y1)*25.4/144,cy_mm,places=2)
         self.assertEqual(row,mark())
 
     def test_preserve_blank_sheet_and_partial(self):
@@ -65,6 +69,7 @@ class MarkTests(TestCase):
             self.assertFalse(render()[1])
 
     def test_canvas_cross_resize_updates_existing_lines(self):
+        from core.marks import base_mark_box,mark_options as norm_opts
         row=mark()
         pane=SimpleNamespace(app=SimpleNamespace(mark_options=dict(wrong='cross')),w=800,h=1000,can=Mock(),selected=None)
         ReviewPane.draw_mark(pane,row,0,0)
@@ -74,7 +79,9 @@ class MarkTests(TestCase):
         row['mark_box']=[.2,.2,.4,.25]
         ReviewPane.resize_mark(pane,row,before,0,0)
         self.assertEqual(pane.can.create_line.call_count,2)
-        for i,(a,b) in enumerate(cross_lines([160,200,320,250])):
+        nb=base_mark_box(row['mark_box'],'incorrect',norm_opts({'wrong':'cross'}),(195,270))
+        px_box=[nb[0]*800,nb[1]*1000,nb[2]*800,nb[3]*1000]
+        for i,(a,b) in enumerate(cross_lines(px_box)):
             pane.can.coords.assert_any_call(f'mark_{id(row)}_cross{i}',*a,*b)
 
     def test_block_unapproved_hidden_ticks(self):

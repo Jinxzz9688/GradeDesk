@@ -299,7 +299,9 @@ def _collect(ws,command,folder,paper,duplex,progress,notify,cancel):
         if path.resolve().parent!=folder or path.is_symlink() or path.stat().st_size>_MAX:
             raise ValueError('扫描文件不在本次临时目录中或文件过大。')
         data=path.read_bytes()
-        if i>len(digests):pages.append(_page(data,paper,i))
+        if i>len(digests):
+            pages.append(_page(data,paper,i))
+            if notify:notify(pages)
         elif hashlib.sha256(data).digest()!=digests[i-1]:
             raise ValueError('回传图像与落盘文件顺序或内容不一致，已停止导入。')
     if not pages or (duplex and len(pages)%2):

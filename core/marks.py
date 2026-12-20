@@ -16,15 +16,32 @@ def mark_options(value=None):
     if value.get('tick') in tuple(STYLES):opts['tick']=value['tick']
     return opts
 
+def base_mark_box(box,verdict,options,paper=None,*,manual_size=False):
+    """For wrong='cross', anchor a fixed-size corner box at the bottom-right of the writing area, matching checkmarks."""
+    opts=mark_options(options)
+    if verdict=='incorrect' and opts['wrong']=='cross' and not manual_size and valid_box(box):
+        pw,ph=paper if (paper and len(paper)==2 and paper[0]>10 and paper[1]>10) else (195.0,270.0)
+        x,y,u,v=box
+        cw,ch=5.2/pw,4.2/ph
+        x0=max(min(x,max(.002,u-3.8/pw)),u-cw)
+        y0=max(min(y,max(.002,v-3.2/ph)),v-ch)
+        return [x0,y0,u,v]
+    return box
+
 def symbol_box(box,verdict,options):
     if verdict not in DECIDED:return box
-    factor=options.get('wrong_pct' if verdict=='incorrect' else 'check_pct',100)/100
+    opts=mark_options(options)
+    factor=opts.get('wrong_pct' if verdict=='incorrect' else 'check_pct',100)/100
     if factor==1:return box
     x,y,u,v=box
-    if verdict in CHECK_VERDICTS:return [u-(u-x)*factor,v-(v-y)*factor,u,v]
+    if verdict in CHECK_VERDICTS or (verdict=='incorrect' and opts['wrong']=='cross'):
+        return [u-(u-x)*factor,v-(v-y)*factor,u,v]
     dx=(u-x)*(factor-1)/2
     dy=(v-y)*(factor-1)/2
     return [x-dx,y-dy,u+dx,v+dy]
+
+def display_mark_box(box,verdict,options,paper=None,*,manual_size=False):
+    return symbol_box(base_mark_box(box,verdict,options,paper,manual_size=manual_size),verdict,options)
 
 def wrong_symbol(options):
     return '×' if mark_options(options)['wrong']=='cross' else '○'

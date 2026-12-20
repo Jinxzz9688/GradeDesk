@@ -3,6 +3,7 @@ from collections import Counter
 from datetime import date
 from pathlib import Path
 import sqlite3
+from core import dialog_ui
 import tkinter as tk
 from tkinter import filedialog,messagebox,ttk
 
@@ -30,7 +31,7 @@ def pairing_dialog(app,batch,classroom,*,auto_open=False):
     dirty=False
     task=(id(app.project),batch['id'])
     win=tk.Toplevel(app.root);win.title('配对学生名单');win.geometry(f'{min(1140,win.winfo_screenwidth()-36)}x{min(850,win.winfo_screenheight()-96)}');win.transient(app.root)
-    body=ttk.Frame(win,padding=14);body.pack(fill='both',expand=True)
+    body=dialog_ui.form(win,14)
     ttk.Label(body,text=classroom['name']+' · 配对学生名单',style='Title.TLabel').pack(anchor='w')
     ttk.Label(body,text='待确认的卷头排在前面。确认后可归档学情。也可以先标记缺交，再按学号顺序配对。',
               style='Muted.TLabel').pack(anchor='w',pady=6)
@@ -45,12 +46,13 @@ def pairing_dialog(app,batch,classroom,*,auto_open=False):
                  values=['仅补配未绑定试卷','重新识别全部未锁定试卷']).pack(side='left')
     online=tk.BooleanVar(value=app.project.get("settings",{}).get("roster_online",True))
     ttk.Checkbutton(options,text='联网识别卷头（取消即离线）',variable=online).pack(side='left',padx=6)
-    footer=ttk.Frame(body);footer.pack(side='bottom',before=body.pack_slaves()[0],fill='x')
+    footer=dialog_ui.action_bar(win)
     detail=ttk.Frame(body,padding=(0,5));detail.pack(side='bottom',fill='x')
     table=app.tree(body,['paper','match','status'],['原纸编号','配对学生','状态'],[230,280,130])
     table.tag_configure('pending',foreground=theme.GOLD_TEXT)
     table.tag_configure('matched',foreground=theme.ACCENT_HOVER)
     table.configure(height=5)
+    table.configure(height=4)
     preview=ttk.Label(detail,text='选择待确认试卷即可查看卷头');preview.pack(anchor='w')
     strip=tk.Canvas(detail,height=92,highlightthickness=0)
     scroll=ttk.Scrollbar(detail,orient='vertical',command=strip.yview)
@@ -179,12 +181,12 @@ def pairing_dialog(app,batch,classroom,*,auto_open=False):
     ttk.Button(tools,text='跳过选中卷',command=lambda:assign(False)).pack(side='left')
     ttk.Button(tools,text='按学号顺序配对',command=auto).pack(side='right')
 
-    ttk.Label(footer,textvariable=status).pack(side='left')
+    ttk.Label(footer,textvariable=status,wraplength=520).pack(side='left',fill='x',expand=True)
     def commit():
         try:app.save_student_pairing(batch,entries,by_id,chosen,missing,confirmed=set(manual))
         except (ValueError,OSError) as exc:messagebox.showerror('无法保存配对',str(exc),parent=win);return
         win.destroy()
-    ttk.Button(footer,text='确认配对',style='Primary.TButton',command=commit).pack(side='right')
+    ttk.Button(footer,text='确认配对',style='Primary.TButton',command=commit).pack(side='right',before=footer.pack_slaves()[0])
     refresh()
     if table.get_children():table.selection_set(table.get_children()[0])
     if students[0]['id'] in missing:flag.configure(text='取消缺交')
@@ -194,7 +196,7 @@ def pairing_dialog(app,batch,classroom,*,auto_open=False):
 
 def archive_dialog(app,batch,classroom):
     win=tk.Toplevel(app.root);win.title('归档到班级学情库');win.transient(app.root)
-    body=ttk.Frame(win,padding=16);body.pack(fill='both',expand=True)
+    body=dialog_ui.form(win,16)
     ttk.Label(body,text=classroom['name']+' · 归档作业',style='Title.TLabel').grid(row=0,columnspan=2,sticky='w',pady=(0,10))
     name=tk.StringVar(value=Path(app.path).name.removesuffix('.gradedesk.json') if app.path else batch['name'])
     day=tk.StringVar(value=date.today().isoformat())
@@ -219,14 +221,16 @@ def archive_dialog(app,batch,classroom):
             app.status.set(tip)
         except (ValueError,OSError,sqlite3.Error) as exc:messagebox.showerror('无法归档',str(exc),parent=win);return
         messagebox.showinfo('归档完成',tip,parent=win);win.destroy()
-    ttk.Button(body,text='确认归档',style='Primary.TButton',command=save).grid(row=3,column=1,sticky='e',pady=(12,0))
+    foot=dialog_ui.action_bar(win)
+    ttk.Button(foot,text='取消',command=win.destroy).pack(side='left')
+    ttk.Button(foot,text='确认归档',style='Primary.TButton',command=save).pack(side='right')
     win.grab_set()
 
 
 class LearningWindow(tk.Toplevel):
     def __init__(self,app):
         super().__init__(app.root);self.app=app;self.title('班级与个人学情');self.geometry('1040x680')
-        body=ttk.Frame(self,padding=14);body.pack(fill='both',expand=True)
+        body=dialog_ui.form(self,14)
         ttk.Label(body,text='学情与错题',style='Title.TLabel').pack(anchor='w')
         filters=ttk.Frame(body);filters.pack(fill='x',pady=8)
         self.classes=app.class_register.list(include_archived=True)
@@ -471,10 +475,12 @@ class LearningWindow(tk.Toplevel):
         if not dictation_items(self.masteries,20):
             messagebox.showinfo('暂无回炉错词','当前范围内没有未攻克的拼写词。',parent=self);return
         win=tk.Toplevel(self);win.title('错词回炉默写单');win.transient(self)
-        body=ttk.Frame(win,padding=14);body.pack(fill='both',expand=True)
+        body=dialog_ui.form(win,14)
         ttk.Label(body,text='最多选取多少个错词？').pack(anchor='w')
         limit=ttk.Combobox(body,state='readonly',values=['15','20'],width=7);limit.current(0);limit.pack(anchor='w',pady=5)
-        ttk.Button(body,text='查看并导出',command=lambda:self._show_dictation(win,int(limit.get()))).pack(anchor='e',pady=5)
+        bar=dialog_ui.action_bar(win)
+        ttk.Button(bar,text='取消',command=win.destroy).pack(side='left')
+        ttk.Button(bar,text='查看并导出',style='Primary.TButton',command=lambda:self._show_dictation(win,int(limit.get()))).pack(side='right')
         win.grab_set()
 
     def _show_dictation(self,win,limit):
@@ -487,7 +493,7 @@ class LearningWindow(tk.Toplevel):
         if not targets:
             messagebox.showinfo('暂无变式考点','当前范围内没有未攻克的语法或语篇线索。',parent=self);return
         win=tk.Toplevel(self);win.title('靶向变式练习');win.transient(self)
-        body=ttk.Frame(win,padding=14);body.pack(fill='both',expand=True)
+        body=dialog_ui.form(win,14)
         text='、'.join(t['atom_label'] for t in targets)
         ttk.Label(body,text='考点：'+text,wraplength=425).pack(anchor='w')
         ttk.Label(body,text='仅向模型发送考点和错因频次。').pack(anchor='w',pady=4)
@@ -503,14 +509,17 @@ class LearningWindow(tk.Toplevel):
             self.app.worker(lambda:generate_practice(config,targets,n,self.app.record),
                             lambda items:self.practice_exports(items,'靶向变式练习') if self.winfo_exists() else None)
             self.app.task_phase='正在生成靶向变式练习'
-        ttk.Button(body,text='开始生成',style='Primary.TButton',command=start).pack(anchor='e',pady=(9,0))
+        bar=dialog_ui.action_bar(win)
+        ttk.Button(bar,text='取消',command=win.destroy).pack(side='left')
+        ttk.Button(bar,text='开始生成',style='Primary.TButton',command=start).pack(side='right')
         win.grab_set()
 
     def practice_exports(self,items,title):
-        win=tk.Toplevel(self);win.title(title);win.transient(self);win.geometry('775x570')
-        body=ttk.Frame(win,padding=12);body.pack(fill='both',expand=True)
-        draft=tk.Text(body,wrap='word');scroll=ttk.Scrollbar(body,command=draft.yview)
-        toolbar=ttk.Frame(body);toolbar.pack(side='bottom',fill='x',pady=(8,0))
+        win=tk.Toplevel(self);win.title(title);win.transient(self)
+        win.geometry(f'{min(775,win.winfo_screenwidth()-60)}x{min(570,win.winfo_screenheight()-90)}')
+        toolbar=dialog_ui.action_bar(win)
+        frame=ttk.Frame(win,padding=12);frame.pack(fill='both',expand=True)
+        draft=tk.Text(frame,wrap='word');scroll=ttk.Scrollbar(frame,command=draft.yview)
         scroll.pack(side='right',fill='y');draft.pack(fill='both',expand=True);draft.configure(yscrollcommand=scroll.set)
         text='\n\n'.join(f"{i}. {r['prompt']}\n参考：{r['answer']}\n{r['explanation']}" for i,r in enumerate(items,1))
         draft.insert('1.0',text);draft.configure(state='disabled')
@@ -530,3 +539,4 @@ class LearningWindow(tk.Toplevel):
         for label,kind in (('学生练习 PDF','student'),('附答案 PDF','teacher'),
                            ('答案与解析文本','draft'),('保存为回测项目','project')):
             ttk.Button(toolbar,text=label,command=lambda k=kind:export(k)).pack(side='left',padx=(0,5))
+        ttk.Button(toolbar,text='关闭',command=win.destroy).pack(side='right')

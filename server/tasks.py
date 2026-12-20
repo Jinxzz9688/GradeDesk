@@ -1,0 +1,128 @@
+"""Background task runner with progress reporting, cancellation, and SSE streaming."""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+import json
+from threading import Event, Lock
+import time
+import uuid
+
+
+@dataclass
+class TaskRecord:
+    id: str
+    kind: str
+    status: str = 'pending'
+    message: str = '等待开始'
+    progress: float | None = None
+    result: object = None
+    error: str | None = None
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    cancel_event: Event = field(default_factory=Event)
+    changed_event: Event = field(default_factory=Event)
+
+    def snapshot(self):
+        return {
+            'id': self.id,
+            'kind': self.kind,
+            'status': self.status,
+            'message': self.message,
+            'progress': self.progress,
+            'result': self.result,
+            'error': self.error,
+            'updated_at': self.updated_at,
+        }
+
+
+class TaskManager:
+    def __init__(self, max_workers=4):
+        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='gradedesk-task')
+        self._lock = Lock()
+        self._tasks: dict[str, TaskRecord] = {}
+
+    def submit(self, kind: str, fn, *, on_start=None, on_finish=None):
+        task_id = uuid.uuid4().hex
+        rec = TaskRecord(id=task_id, kind=kind)
+        if on_start is not None:
+            on_start(task_id)
+        with self._lock:
+            self._tasks[task_id] = rec
+            if len(self._tasks) > 100:
+                oldest = sorted(self._tasks.values(), key=lambda t: t.created_at)[:-60]
+                for item in oldest:
+                    if item.status in ('done', 'error', 'cancelled'):
+                        self._tasks.pop(item.id, None)
+
+        def report(message: str, progress: float | None = None):
+            with self._lock:
+                rec.message = str(message)
+                if progress is not None:
+                    rec.progress = max(0.0, min(1.0, float(progress)))
+                rec.updated_at = time.time()
+                rec.changed_event.set()
+
+        def runner():
+            with self._lock:
+                rec.status = 'running'
+                rec.message = '正在执行…'
+                rec.updated_at = time.time()
+                rec.changed_event.set()
+            try:
+                value = fn(report, rec.cancel_event)
+                with self._lock:
+                    if rec.cancel_event.is_set():
+                        rec.status = 'cancelled'
+                        rec.message = '已取消'
+                    else:
+                        rec.status = 'done'
+                        rec.progress = 1.0
+                        rec.message = '已完成'
+                        rec.result = value
+                    rec.updated_at = time.time()
+                    rec.changed_event.set()
+            except Exception as exc:
+                with self._lock:
+                    rec.status = 'cancelled' if rec.cancel_event.is_set() else 'error'
+                    rec.error = str(exc)
+                    rec.message = str(exc) or '任务执行失败'
+                    rec.updated_at = time.time()
+                    rec.changed_event.set()
+            finally:
+                if on_finish is not None:
+                    on_finish(task_id)
+
+        self._pool.submit(runner)
+        return rec.snapshot()
+
+    def get(self, task_id: str):
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            return rec.snapshot() if rec else None
+
+    def cancel(self, task_id: str):
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if not rec:
+                return None
+            rec.cancel_event.set()
+            rec.message = '正在取消…'
+            rec.updated_at = time.time()
+            rec.changed_event.set()
+            return rec.snapshot()
+
+    def iter_events(self, task_id: str):
+        with self._lock:
+            rec = self._tasks.get(task_id)
+        if rec is None:
+            yield f'event: error\ndata: {json.dumps({"detail": "找不到任务"}, ensure_ascii=False)}\n\n'
+            return
+        while True:
+            snap = rec.snapshot()
+            yield f'data: {json.dumps(snap, ensure_ascii=False)}\n\n'
+            if snap['status'] in ('done', 'error', 'cancelled'):
+                break
+            rec.changed_event.clear()
+            rec.changed_event.wait(timeout=1.0)
+
+    def shutdown(self):
+        self._pool.shutdown(wait=False, cancel_futures=True)

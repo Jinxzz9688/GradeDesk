@@ -57,6 +57,8 @@ def dpi_pixels(pixels,dpi=96):
 
 
 def install_theme(root):
+    from core.dialog_ui import install
+    install(root)
     import tkinter.font as tkfont
     from tkinter import ttk
     style=ttk.Style(root)

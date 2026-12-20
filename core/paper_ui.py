@@ -17,7 +17,8 @@ def calibrate(app):
     win=tk.Toplevel(app.root)
     win.title('首次校准 · 选择实际纸张')
     win.transient(app.root)
-    frame=ttk.Frame(win,padding=20);frame.pack()
+    from core import dialog_ui
+    frame=dialog_ui.form(win,20)
     ttk.Label(frame,text='请选择要校准的纸型，或自定义宽和高（70–600 mm）。').pack()
     picker=ttk.Frame(frame);picker.pack(fill='x')
     read=paper_picker(picker,app.paper_size())
@@ -28,7 +29,9 @@ def calibrate(app):
         win.destroy()
         _calibrate_size(app,size)
     ttk.Label(frame,text='只校准所选尺寸，不改变现有作业纸型。打印时请按实际大小输出。').pack(pady=8)
-    ttk.Button(frame,text='下一步 · 生成校准纸',command=proceed).pack()
+    foot=dialog_ui.action_bar(win)
+    ttk.Button(foot,text='取消',command=win.destroy).pack(side='left')
+    ttk.Button(foot,text='下一步 · 生成校准纸',style='Primary.TButton',command=proceed).pack(side='right')
     win.grab_set()
 
 def _calibrate_size(app,paper):
@@ -36,8 +39,8 @@ def _calibrate_size(app,paper):
     win=tk.Toplevel(app.root)
     win.title('首次使用 · 校准纸张')
     win.transient(app.root)
-    box=ttk.Frame(win,padding=20)
-    box.pack()
+    from core import dialog_ui
+    box=dialog_ui.form(win,20)
     printer=cfg.get('printer_name') or '未配置打印机'
     ttk.Label(box,text=f'{printer}  ·  {paper[0]:g} × {paper[1]:g} mm  ·  实际大小 100%',style='Title.TLabel').pack(anchor='w')
     ttk.Label(box,text='请使用与作业相同的纸型和进纸方式。更换设备或纸型后请重新校准。\n默认校准一次，正背面共用。只有背面试印仍偏时才需要单独校准。').pack(pady=10,anchor='w')
@@ -105,7 +108,9 @@ def _calibrate_size(app,paper):
         if messagebox.askyesno('清除','清除本面校准？若另一面有校准记录，将自动沿用。',parent=win):
             store(side.get(),None);refresh()
     ttk.Label(box,text='③ 保存后，在打印与讲评中选择「仅试印第一张」核对。').pack(anchor='w',pady=12)
-    ttk.Button(box,text='清除该面校准',command=reset).pack(side='left')
-    ttk.Button(box,text='更换纸型',command=lambda:(win.destroy(),calibrate(app))).pack(side='left')
-    if list(app.paper_size())==paper:ttk.Button(box,text='手动校准',command=lambda:(win.destroy(),app.print_calibration_dialog())).pack(side='right')
+    foot=dialog_ui.action_bar(win)
+    ttk.Button(foot,text='清除该面校准',command=reset).pack(side='left')
+    ttk.Button(foot,text='更换纸型',command=lambda:(win.destroy(),calibrate(app))).pack(side='left',padx=6)
+    ttk.Button(foot,text='关闭',command=win.destroy).pack(side='right',padx=(6,0))
+    if list(app.paper_size())==paper:ttk.Button(foot,text='手动校准',command=lambda:(win.destroy(),app.print_calibration_dialog())).pack(side='right')
     win.grab_set()

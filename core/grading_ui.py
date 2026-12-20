@@ -136,7 +136,8 @@ def show_connections(app):
     if previous and previous.winfo_exists():previous.lift();return
     win=tk.Toplevel(app.root);app.daily_model_window=win
     win.title('批改连接');win.transient(app.root)
-    frame=ttk.Frame(win,padding=20);frame.pack(fill='both',expand=True)
+    from core import dialog_ui
+    frame=dialog_ui.form(win,20)
     frame.columnconfigure(1,weight=1)
     ttk.Label(frame,text='批改连接',style='Title.TLabel').grid(row=0,column=0,columnspan=2,sticky='w')
     from core.platform_utils import is_macos
@@ -161,7 +162,7 @@ def show_connections(app):
             else:field.grid()
     update();source.bind('<<ComboboxSelected>>',update)
     ttk.Label(frame,text='每个输入框填写一把 Key。需要更多时点「添加 Key」。',style='Muted.TLabel').grid(row=6,column=0,columnspan=2,sticky='w')
-    bar=ttk.Frame(frame);bar.grid(row=7,column=0,columnspan=2,sticky='ew',pady=(12,0))
+    bar=dialog_ui.action_bar(win)
     finish=lambda:app.finish_model_settings(win)
     win.protocol('WM_DELETE_WINDOW',finish)
     ttk.Button(bar,text='保存到本机',style='Primary.TButton',command=finish).pack(side='right')

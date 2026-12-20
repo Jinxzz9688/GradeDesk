@@ -102,6 +102,6 @@ def show(pane):
         win.destroy();pane.draw()
     idx.bind('<<ComboboxSelected>>',draw)
     canvas.bind('<Button-1>',click)
-    ttk.Button(tools,text='撤回本题调整',command=lambda:(boxes.pop(qs[idx.current()]['id'],None),draw())).pack(pady=8)
-    ttk.Button(tools,text='保存调整',command=save,style='Primary.TButton').pack()
+    ttk.Button(tools,text='保存调整',command=save,style='Primary.TButton').pack(side='bottom',fill='x',pady=(4,0))
+    ttk.Button(tools,text='撤回本题调整',command=lambda:(boxes.pop(qs[idx.current()]['id'],None),draw())).pack(side='bottom',fill='x',pady=6)
     draw(True);win.grab_set()

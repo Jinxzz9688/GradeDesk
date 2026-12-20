@@ -197,12 +197,23 @@ def match_roster(readings, students, reserved=()):
         if (collision(k) and name and exact_counts[name]==1 and len(ids)==1
                 and ids[0] not in reserved and r.get('name_confidence')!='low'):
             by_name[k]=ids[0]
+    priority={}
+    for k,r in readings.items():
+        name=_name(r.get('raw_name'))
+        ids=[i for i,n in roster_names.items() if n==name]
+        if (name and exact_counts[name]==1 and len(ids)==1 and ids[0] not in reserved
+                and r.get('name_confidence')=='high'):
+            priority[k]=ids[0]
+    fixed.update(priority.values())
     for key,reading in readings.items():
         name=_name(reading.get('raw_name'))
         sid=next(iter(hits[key])) if len(hits[key])==1 else None
         state='pending'
         exact={sid_ for sid_,value in roster_names.items() if name and value==name}
-        if collision(key):
+        if key in priority:
+            sid=priority[key];state='matched'
+        elif sid in priority.values():state='number_conflict'
+        elif collision(key):
             candidate=by_name.get(key)
             others=[k for k in readings if k!=key and
                     (numbers[k]==numbers[key] or hits[k]&hits[key])]
@@ -343,7 +354,7 @@ def read_headers(entries, template, questions, aligned, *, local_ocr=local_read,
                     or (names[old] and old!=name)):continue
             # A fresh number cannot silently override an earlier conflict.
             retry_hits=_number_hits(_number(r.get('raw_student_no')),students)
-            if retry_hits and not any(s['id'] in retry_hits and _name(s['name'])==name for s in students):continue
+            if retry_hits and r.get('name_confidence')!='high' and not any(s['id'] in retry_hits and _name(s['name'])==name for s in students):continue
             data[k]=({**prev,'raw_name':name,'name_confidence':'high'},header)
         return data
 

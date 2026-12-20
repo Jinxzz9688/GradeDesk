@@ -19,3 +19,7 @@
 从 main 新建分支，针对单一问题提交修改和回归测试。提交合并请求时说明改动范围、复现方法和测试结果。涉及判分的修改请包含防止误放行的反例。
 
 [设备适配反馈](https://edyeen.github.io/GradeDesk/#feedback) · [安全反馈](SECURITY.md)
+
+## 学科规则与 AI 协作
+
+初次贡献请先看 [AI 开发约定](AGENTS.md) 和 [学科包格式](subjects/README.md)。把 [共建助手](skills/gradedesk-contribute/SKILL.md) 交给本地 Agent 即可准备待审材料。请说明原作者和授权范围，保留第三方署名。不要上传含学生信息、模型密钥的材料。

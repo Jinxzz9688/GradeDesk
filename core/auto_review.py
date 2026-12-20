@@ -280,6 +280,11 @@ def _recheck_completed(config,initial,questions,templates,submission,paper,recor
 
 
 def grade_with_review(config,questions,templates,submission,paper,record,progress=lambda _:None,*,reviewer=None,scope='issues',only_ids=None,prepared=None):
+    from core.choice_stats import record_choices
+    run=_grade_run(config,questions,templates,submission,paper,record,progress,reviewer=reviewer,scope=scope,only_ids=only_ids,prepared=prepared)
+    return record_choices(questions,run)
+
+def _grade_run(config,questions,templates,submission,paper,record,progress,*,reviewer,scope,only_ids,prepared):
     if config.get('_card_judge'):
         from core.card_judge import judge_pending
         fast=dict(config,_grading_mode='fast')
@@ -376,5 +381,17 @@ def _grade_prepared_sheet(config,planned,templates,submission,paper,record,progr
     if reviewer is not None:
         from core.dual_review import collect_usage
         initial['dual_first_usage']=collect_usage(logs)['grading']
-    return recheck_completed(config,initial,planned,templates,submission,paper,record,progress,prepared=prepared,
-                             reviewer=reviewer,scope=scope,evidence_cache=evidence_cache)
+    local=[r for r in initial['results'] if 'omr_levels' in r]
+    if not local:
+        return recheck_completed(config,initial,planned,templates,submission,paper,record,progress,prepared=prepared,
+                                 reviewer=reviewer,scope=scope,evidence_cache=evidence_cache)
+    original=initial['original_results']
+    rest={**initial,**{k:[r for r in initial[k] if 'omr_levels' not in r] for k in ('results','original_results')}}
+    if rest['results']:
+        rest=recheck_completed(config,rest,planned,templates,submission,paper,record,progress,prepared=prepared,
+                               reviewer=reviewer,scope=scope,evidence_cache=evidence_cache)
+    else:rest['auto_review_summary']=dict(attempted=0,resolved=0)
+    byid={r['id']:r for r in rest['results']+local}
+    rest.update(results=[byid[r['id']] for r in original],original_results=original)
+    rest['auto_review_summary']['remaining']=sum(review_issue(r) for r in rest['results'])
+    return rest

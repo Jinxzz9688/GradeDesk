@@ -54,6 +54,7 @@ def evidence_boxes(run,row):
 
 
 def show(pane,*,sheet=False):
+    from core import dialog_ui
     import tkinter as tk
     from tkinter import ttk,messagebox
     from PIL import Image,ImageTk
@@ -70,8 +71,7 @@ def show(pane,*,sheet=False):
     win.title('逐题检查试批' if sheet else '抽查本批改写与 T/F')
     win.transient(app.root)
     win.geometry(f'{min(960,win.winfo_screenwidth()-50)}x{min(600,win.winfo_screenheight()-100)}')
-    body=ttk.Frame(win,padding=14)
-    body.pack(fill='both',expand=True)
+    body=dialog_ui.form(win,14)
     heading=ttk.Label(body,style='Title.TLabel')
     heading.pack(anchor='w')
     actions=ttk.Frame(body)

@@ -8,7 +8,7 @@ def signature(project, questions=None):
     qs=project['questions'] if questions is None else questions
     fields=('page','id','label','write_box','number_bbox','choice_slot_box','read_region','read_padding','anchor','ink_row_y')
     pages=[image_base64_hash(p) for p in project['blank']]
-    rows=[[q.get(k) for k in fields] for q in qs]
+    rows=[[q.get(k) for k in fields]+([q['omr_boxes']] if q.get('omr_boxes') else []) for q in qs]
     return sha256(json.dumps([pages,rows],sort_keys=True).encode()).hexdigest()
 
 def approved(project,questions=None):

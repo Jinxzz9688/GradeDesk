@@ -85,6 +85,7 @@ def judge_pending(config,run,questions,paper,record,progress,*,reset=False,targe
     summary=dict(attempted=0,resolved=0) if reset else run.setdefault('auto_review_summary',dict(attempted=0,resolved=0))
     run['auto_review_summary']=summary
     for row in run['results']:
+        if 'omr_levels' in row:continue
         if targets is not None and row['id'] not in targets:continue
         q=byid.get(row['id'])
         if (not q or not review_issue(row) or row.get('teacher_verdict') or row.get('reviewed')

@@ -1,10 +1,19 @@
 """Review local answer crops without opening every full sheet."""
 from collections import OrderedDict
 import math
-import tkinter as tk
-from tkinter import ttk
+try:
+    from core import dialog_ui
+    import tkinter as tk
+    from tkinter import ttk
+except ImportError:
+    tk = None
+    ttk = None
 
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw
+try:
+    from PIL import ImageTk
+except ImportError:
+    ImageTk = None
 
 from core import theme
 from core.batching import latest_runs
@@ -14,13 +23,13 @@ from core.marks import DECIDED, valid_box, wrong_symbol
 from core.print_geometry import physical_box
 
 
-def batch_issues(project,current):
+def batch_issues(project,current,blocked=()):
     if not current or current['revision']!=project['revision'] or current.get('comparison_only'):
         return []
     submission=project['submissions'][current['submission']]
     batch=submission.get('batch_id')
     runs=latest_runs(project,batch) if batch else ({} if submission.get('excluded') else {current['submission']:current})
-    return [(run,row) for _,run in sorted(runs.items())
+    return [(run,row) for index,run in sorted(runs.items()) if index not in blocked
             for row in sorted(run['results'],key=lambda item:item['page']) if review_issue(row)]
 
 
@@ -47,6 +56,15 @@ class IssueQueue:
                 return self.current
         self.index=-1
         return None
+
+    def extend(self,items):
+        seen={(id(run),id(row)) for run,row in self.items}
+        for run,row in items:
+            key=(id(run),id(row))
+            if key not in seen and review_issue(row):
+                self.items.append((run,row))
+                seen.add(key)
+        if self.current is None:self.advance()
 
     def revisit(self,run,row):
         for index,(prior,item) in enumerate(self.items):
@@ -124,10 +142,11 @@ def read_crop(project,images,run,row,question):
     crop=image.crop((x,y,math.ceil(rect[2]*w),math.ceil(rect[3]*h)))
     return crop,target,(x,y,w,h),row
 
-class FastReviewWindow(tk.Toplevel):
+class FastReviewWindow(tk.Toplevel if tk is not None else object):
     def __init__(self,pane,items):
         super().__init__(pane.app.root)
         self.pane=pane;self.app=pane.app;self.queue=IssueQueue(items)
+        self.source_run=items[0][0]
         self.images=OrderedDict();self.current_crop=None;self.crop_rect=None
         self.questions={q['id']:q for q in self.app.project['questions']}
         self.originals={}
@@ -138,14 +157,16 @@ class FastReviewWindow(tk.Toplevel):
         ttk.Label(title,textvariable=self.counter,style='Title.TLabel').pack(side='left')
         ttk.Button(title,text='关闭',command=self.close).pack(side='right')
         body=ttk.Frame(self,padding=(16,0,16,16));body.pack(fill='both',expand=True)
-        side=ttk.Frame(body,padding=(14,12),style='Card.TFrame',width=325)
-        side.pack(side='right',fill='y',padx=(12,0));side.pack_propagate(False)
+        rail=ttk.Frame(body,width=355)
+        rail.pack(side='right',fill='y',padx=(12,0));rail.pack_propagate(False)
+        side=dialog_ui.form(rail,(14,12),request=False)
+        side.configure(style='Card.TFrame')
         self.identity=tk.StringVar(self);self.answer=tk.StringVar(self)
         ttk.Label(side,textvariable=self.identity,style='CardTitle.TLabel',wraplength=292).pack(anchor='w')
         ttk.Label(side,text='参考答案',style='Mode.TLabel').pack(anchor='w',pady=(10,0))
         ttk.Label(side,textvariable=self.answer,font=('',21,'bold'),wraplength=290).pack(anchor='w',pady=(1,8))
         detail=ttk.Frame(side);detail.pack(fill='both',expand=True)
-        self.notes=tk.Text(detail,wrap='word',height=4,relief='flat',state='disabled',takefocus=False,padx=5,pady=5)
+        self.notes=tk.Text(detail,wrap='word',width=18,height=4,relief='flat',state='disabled',takefocus=False,padx=5,pady=5)
         scroll=ttk.Scrollbar(detail,command=self.notes.yview)
         self.notes.configure(yscrollcommand=scroll.set)
         scroll.pack(side='right',fill='y');self.notes.pack(side='left',fill='both',expand=True)
@@ -213,7 +234,7 @@ class FastReviewWindow(tk.Toplevel):
         self.crop_rect=None
         w,h=can.winfo_width(),can.winfo_height()
         if self.current_crop is None:
-            message='当前批次的疑点已全部核对' if not self.queue.current else '此题未保存可靠的局部位置，请展开整卷查看'
+            message=('已核对完当前结果，等待后续试卷…' if getattr(self.app,'grading_task',False) else '当前批次的疑点已全部核对') if not self.queue.current else '此题未保存可靠的局部位置，请展开整卷查看'
             can.create_text(w/2,h/2,text=message,font=('',13),fill=theme.TEXT)
             return
         crop,target,(x,y,iw,ih),row=self.current_crop
@@ -231,6 +252,12 @@ class FastReviewWindow(tk.Toplevel):
         self.photo=ImageTk.PhotoImage(enlarged)
         can.create_image(w/2,h/2,image=self.photo)
         self.crop_rect=(w/2-size[0]/2,h/2-size[1]/2,size[0],size[1],factor,x,y,iw,ih)
+
+    def sync_results(self):
+        active=self.queue.current
+        self.queue.extend(batch_issues(self.app.project,self.source_run,getattr(self.app,'grading_pending',())))
+        if active is None:self.render()
+        else:self.counter.set(f'疑点快刷 · 剩余 {self.queue.remaining} 题')
 
     def render(self):
         item=self.queue.current
@@ -272,8 +299,8 @@ class FastReviewWindow(tk.Toplevel):
             else:
                 self.position.configure(text='保留原判分并确认位置 (Enter)',style='TButton')
         else:
-            self.identity.set('已全部核对');self.answer.set('—')
-            self.app.status.set('当前批次的疑点已全部核对，无争议题已自动通过，可直接到第 5 步打印或导出。')
+            self.identity.set('等待后续试卷' if getattr(self.app,'grading_task',False) else '已全部核对');self.answer.set('—')
+            self.app.status.set('已核对完当前结果，等待后续试卷…' if getattr(self.app,'grading_task',False) else '当前可用结果已核对，请到第 5 步检查批次状态。')
             self.position.configure(text='保留原判分并确认位置 (Enter)',style='TButton')
         self.notes.configure(state='normal');self.notes.delete('1.0','end')
         self.notes.insert('1.0',text);self.notes.configure(state='disabled')
@@ -290,6 +317,7 @@ class FastReviewWindow(tk.Toplevel):
             self.close(focus=False);self.pane.focus_issue(run,row)
 
     def close(self,*,focus=True):
+        self.pane.fast_window=None
         self.grab_release();self.destroy()
         if focus:
             row=self.pane.selected

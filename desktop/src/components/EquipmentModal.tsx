@@ -1,0 +1,329 @@
+import { useEffect, useState } from 'react';
+import { ExternalLink, RefreshCw } from 'lucide-react';
+import { api } from '../api';
+import type { DeviceDetection, MarkOptions, SystemInfo } from '../types';
+import { Modal } from './Modal';
+
+interface EquipmentModalProps {
+  open: boolean;
+  info: SystemInfo;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+  onNotify: (msg: string) => void;
+}
+
+export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: EquipmentModalProps) {
+  const [tab, setTab] = useState<'equipment' | 'marks'>('equipment');
+  const [items, setItems] = useState<string[]>(['computer']);
+  const [paperPreset, setPaperPreset] = useState<string>('A4 · 210 × 297 mm');
+  const [customW, setCustomW] = useState('210');
+  const [customH, setCustomH] = useState('297');
+  const [printerName, setPrinterName] = useState('');
+  const [detected, setDetected] = useState<DeviceDetection | null>(null);
+  const [detecting, setDetecting] = useState(false);
+
+  const [marks, setMarks] = useState<MarkOptions>({ wrong: 'circle', hide_correct: false });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    Promise.all([api.getEquipmentSettings(), api.getMarkSettings()])
+      .then(([eqRes, markRes]) => {
+        setItems(eqRes.equipment.items);
+        const [w, h] = eqRes.equipment.paper;
+        setCustomW(String(w));
+        setCustomH(String(h));
+        const matched = Object.entries(info.papers).find(([, dims]) => dims[0] === w && dims[1] === h);
+        setPaperPreset(matched ? matched[0] : '__custom__');
+        setPrinterName(eqRes.devices.printer_name ?? '');
+        setMarks(markRes);
+      })
+      .catch((e) => setError((e as Error).message));
+  }, [open, info.papers]);
+
+  function toggleItem(key: string) {
+    setItems((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
+  }
+
+  async function handleDetect() {
+    setDetecting(true);
+    setError(null);
+    try {
+      const res = await api.detectDevices();
+      setDetected(res);
+      if (!printerName && res.printers.length > 0) {
+        setPrinterName(res.printers[0].name);
+      }
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setDetecting(false);
+    }
+  }
+
+  async function handleSave() {
+    setSaving(true);
+    setError(null);
+    try {
+      const paperVal: [number, number] | string =
+        paperPreset === '__custom__' ? `${customW}x${customH}` : info.papers[paperPreset];
+      const deviceUpdates: Record<string, string> = {};
+      if (printerName.trim()) {
+        deviceUpdates.printer_name = printerName.trim();
+        if (info.platform === 'macos') {
+          deviceUpdates.print_exe = '/usr/bin/lp';
+        }
+      }
+      await api.saveEquipmentSettings(items, paperVal, Object.keys(deviceUpdates).length ? deviceUpdates : undefined);
+      await api.saveMarkSettings(marks);
+      await onSaved();
+      onNotify('已保存设备、纸张与批注样式');
+      onClose();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      title="设备、纸张与批注样式"
+      subtitle={`当前系统：${info.platform === 'macos' ? 'macOS（原生 CUPS 打印支持）' : info.platform}`}
+      widthClass="max-w-2xl"
+      onClose={onClose}
+      footer={
+        <>
+          <button
+            type="button"
+            onClick={() => void api.openPrintSettings().catch((e) => setError((e as Error).message))}
+            className="mr-auto inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            打开系统打印设置
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-slate-300 bg-white px-4 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void handleSave()}
+            className="rounded-lg bg-[#0D9488] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+          >
+            {saving ? '保存中…' : '保存设置'}
+          </button>
+        </>
+      }
+    >
+      {error && (
+        <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">
+          {error}
+        </div>
+      )}
+
+      <div className="mb-5 flex gap-2 border-b border-slate-200">
+        {[
+          ['equipment', '设备与纸型'],
+          ['marks', '批注符号样式'],
+        ].map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setTab(id as 'equipment' | 'marks')}
+            className={`border-b-2 px-3 pb-2.5 text-sm font-medium transition ${
+              tab === id
+                ? 'border-[#0D9488] text-[#0D9488]'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'equipment' ? (
+        <div className="space-y-5">
+          <div>
+            <div className="mb-2 text-sm font-medium text-slate-700">手头已有设备</div>
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+              {info.equipment_options.map((opt) => {
+                const checked = items.includes(opt.key);
+                return (
+                  <label
+                    key={opt.key}
+                    className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-sm transition ${
+                      checked
+                        ? 'border-teal-400 bg-teal-50/70 text-teal-900'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleItem(opt.key)}
+                      className="accent-[#0D9488]"
+                    />
+                    <span>{opt.label}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-sm font-medium text-slate-700">常用纸型</label>
+            <select
+              value={paperPreset}
+              onChange={(e) => setPaperPreset(e.target.value)}
+              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500"
+            >
+              {Object.keys(info.papers).map((label) => (
+                <option key={label} value={label}>
+                  {label}
+                </option>
+              ))}
+              <option value="__custom__">自定义大小（毫米）</option>
+            </select>
+            {paperPreset === '__custom__' && (
+              <div className="mt-2.5 flex items-center gap-2 text-sm">
+                <input
+                  type="number"
+                  value={customW}
+                  onChange={(e) => setCustomW(e.target.value)}
+                  className="w-24 rounded-lg border border-slate-200 px-2.5 py-1.5 outline-none focus:border-teal-500"
+                />
+                <span className="text-slate-400">×</span>
+                <input
+                  type="number"
+                  value={customH}
+                  onChange={(e) => setCustomH(e.target.value)}
+                  className="w-24 rounded-lg border border-slate-200 px-2.5 py-1.5 outline-none focus:border-teal-500"
+                />
+                <span className="text-xs text-slate-500">mm（范围 70–600）</span>
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-medium text-slate-700">本机打印机检测</span>
+              <button
+                type="button"
+                disabled={detecting}
+                onClick={() => void handleDetect()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${detecting ? 'animate-spin' : ''}`} />
+                {detecting ? '正在检测…' : '检测本机设备'}
+              </button>
+            </div>
+            <div className="mt-3">
+              <label className="mb-1 block text-xs text-slate-500">默认打印机队列名</label>
+              <input
+                type="text"
+                value={printerName}
+                onChange={(e) => setPrinterName(e.target.value)}
+                placeholder={info.platform === 'macos' ? '例如 EPSON_L3250_Series' : '填写 Windows 打印机名称'}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm outline-none focus:border-teal-500"
+              />
+            </div>
+            {detected && (
+              <div className="mt-3 space-y-1.5 text-xs">
+                {detected.printers.length === 0 ? (
+                  <p className="text-slate-400">未检测到本机打印机，仍可导出批注 PDF 打印。</p>
+                ) : (
+                  detected.printers.map((p) => (
+                    <button
+                      key={p.name}
+                      type="button"
+                      onClick={() => setPrinterName(p.name)}
+                      className={`flex w-full items-center justify-between rounded-lg border px-3 py-1.5 text-left transition ${
+                        printerName === p.name
+                          ? 'border-teal-400 bg-teal-50 text-teal-900'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span className="font-mono font-medium">{p.name}</span>
+                      <span className="text-slate-500">{p.note}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <div>
+            <label className="mb-1.5 block text-sm font-medium text-slate-700">错题标记样式</label>
+            <div className="flex gap-3">
+              {[
+                ['circle', '红圈（○）'],
+                ['cross', '红叉（×）'],
+              ].map(([val, label]) => (
+                <label
+                  key={val}
+                  className={`flex cursor-pointer items-center gap-2 rounded-lg border px-4 py-2 text-sm ${
+                    marks.wrong === val
+                      ? 'border-teal-400 bg-teal-50/70 text-teal-900'
+                      : 'border-slate-200 bg-white text-slate-700'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="wrong-style"
+                    checked={marks.wrong === val}
+                    onChange={() => setMarks((m) => ({ ...m, wrong: val as 'circle' | 'cross' }))}
+                    className="accent-[#0D9488]"
+                  />
+                  {label}
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <label className="flex cursor-pointer items-center gap-2.5 text-sm text-slate-700">
+            <input
+              type="checkbox"
+              checked={marks.hide_correct}
+              onChange={(e) => setMarks((m) => ({ ...m, hide_correct: e.target.checked }))}
+              className="accent-[#0D9488]"
+            />
+            只标错题与半对，隐藏全对红勾
+          </label>
+
+          <div>
+            <label className="mb-1.5 block text-sm font-medium text-slate-700">红勾笔形</label>
+            <select
+              value={marks.tick ?? ''}
+              onChange={(e) =>
+                setMarks((m) => {
+                  const next = { ...m };
+                  if (e.target.value) next.tick = e.target.value;
+                  else delete next.tick;
+                  return next;
+                })
+              }
+              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500"
+            >
+              <option value="">按题目自动变化（默认）</option>
+              {info.check_styles.map((style) => (
+                <option key={style} value={style}>
+                  {style}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
+}

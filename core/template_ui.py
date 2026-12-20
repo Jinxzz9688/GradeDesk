@@ -1,4 +1,5 @@
 import copy
+from core import dialog_ui
 import tkinter as tk
 from tkinter import ttk, messagebox
 from PIL import Image, ImageTk
@@ -17,7 +18,8 @@ class TemplateEditor(tk.Toplevel):
         super().__init__(app.root)
         self.app = app
         self.title('批改前请确认所有页的题框 · 拖动调整位置，拖右下角调整大小 · 关闭窗口不代表确认')
-        self.geometry('1160x820')
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f'{min(1180, max(760, sw - 48))}x{min(820, max(540, sh - 104))}')
         self.grab_set()
         self.qs = __import__('core.layout', fromlist=['seed_layout']).seed_layout(
             copy.deepcopy(app.project['questions'] if questions is None else questions)
@@ -46,13 +48,15 @@ class TemplateEditor(tk.Toplevel):
         if self.qs:
             self.pick.current(0)
         self.pick.bind('<<ComboboxSelected>>', lambda e: self.choose())
-        for mode in ['书写区', '题号']:
+        for mode in ['书写区', '题号', '＋框选涂卡']:
             ttk.Radiobutton(bar, text=mode, value=mode, variable=self.mode, command=self.draw).pack(side='left', padx=3)
+        ttk.Button(bar, text='＋新增非选择题', command=self.add_subjective_box).pack(side='left', padx=(4, 2))
+        ttk.Button(bar, text='删除本题', command=self.delete_current_box).pack(side='left', padx=2)
         ttk.Button(bar, text='确认本题并下一题', command=self.next).pack(side='left', padx=6)
 
         ttk.Label(
             self,
-            text='绿框=当前选中题的书写区（蓝虚线=初始搜索区，批改时按每份卷的差分笔迹调整）；橙框=同页其他题。直接点击任意框即可切换并拖动调整；在空白处拖曳可为当前题重画新框。',
+            text='绿框=当前选中题（内部蓝格=本地色块识别的涂卡选项，无需发给大模型）；橙框=同页其他题。切到「＋框选涂卡」可在任意答题卡上一拖生成整块选择题框。',
             wraplength=1100
         ).pack(fill='x', padx=8)
 
@@ -90,13 +94,16 @@ class TemplateEditor(tk.Toplevel):
     def edit_header(self):
         page=self.app.project['blank'][0]
         dialog=tk.Toplevel(self);dialog.title('设置卷头姓名与学号区域');dialog.transient(self)
-        ttk.Label(dialog,text='在第 1 面拖框，圈住姓名与学号栏。').pack(anchor='w',padx=10,pady=6)
+        ttk.Label(dialog,text='在第 1 面拖框，圈住姓名与学号栏。').pack(side='top',anchor='w',padx=10,pady=6)
+        buttons=ttk.Frame(dialog,padding=10);buttons.pack(side='bottom',fill='x')
+        max_w=min(560,max(320,dialog.winfo_screenwidth()-120))
+        max_h=min(560,max(260,dialog.winfo_screenheight()-230))
         image=Image.fromarray(decode(page))
-        image.thumbnail((560,590))
+        image.thumbnail((max_w,max_h))
         width,height=image.size
         photo=ImageTk.PhotoImage(image)
         canvas=tk.Canvas(dialog,width=width,height=height,highlightthickness=0)
-        canvas.pack(padx=10)
+        canvas.pack(padx=10,pady=4)
         canvas.create_image(0,0,anchor='nw',image=photo)
         canvas.image=photo
         entry=list(page.get('header_box') or [0,0,1,.14])
@@ -130,7 +137,6 @@ class TemplateEditor(tk.Toplevel):
                 messagebox.showerror('无法保存卷头',str(exc),parent=dialog);return
             close()
         canvas.bind('<Button-1>',begin);canvas.bind('<B1-Motion>',drag);canvas.bind('<ButtonRelease-1>',drag)
-        buttons=ttk.Frame(dialog,padding=10);buttons.pack(fill='x')
         ttk.Button(buttons,text='恢复默认顶部 14%',command=lambda:save(True)).pack(side='left')
         ttk.Button(buttons,text='保存卷头区域',command=save,style='Primary.TButton').pack(side='right')
         dialog.protocol('WM_DELETE_WINDOW',close);dialog.grab_set()
@@ -189,7 +195,7 @@ class TemplateEditor(tk.Toplevel):
         self.can.create_image(0, 0, anchor='nw', image=self.photo)
         self.can.configure(scrollregion=(0, 0, self.w, self.h))
 
-        key = 'write_box' if self.mode.get() == '书写区' else 'number_bbox'
+        key = 'number_bbox' if self.mode.get() == '题号' else 'write_box'
         # Draw all other questions on this page first
         for q in self.page_questions():
             if q is self.q:
@@ -198,22 +204,33 @@ class TemplateEditor(tk.Toplevel):
             if valid_box(b):
                 col = theme.ACCENT if q.get('layout_confirmed') else theme.INK_PENDING
                 self.can.create_rectangle(b[0] * self.w, b[1] * self.h, b[2] * self.w, b[3] * self.h, outline=col, width=1.5, dash=(3, 2))
+                for cell in (q.get('omr_boxes') or () if key == 'write_box' else ()):
+                    if valid_box(cell):
+                        self.can.create_rectangle(cell[0] * self.w, cell[1] * self.h, cell[2] * self.w, cell[3] * self.h, outline='#3b82f6', width=1)
                 self.can.create_text(b[0] * self.w + 2, max(8, b[1] * self.h - 8), text=str(q.get('label', '')), anchor='w', fill=col, font=('', 8, 'bold'))
 
         # Draw selected question prominently
-        for k, col in [('write_box', theme.ACCENT_HOVER), ('number_bbox', theme.GOLD)]:
-            b = self.q.get(k)
-            if valid_box(b):
-                w = 2.5 if k == key else 1.5
-                self.can.create_rectangle(b[0] * self.w, b[1] * self.h, b[2] * self.w, b[3] * self.h, outline=col, width=w)
-                if k == key:
-                    x2, y2 = b[2] * self.w, b[3] * self.h
-                    self.can.create_rectangle(x2 - 5, y2 - 5, x2 + 5, y2 + 5, fill=theme.SELECTION, outline='white')
-                    self.can.create_text(b[0] * self.w, max(10, b[1] * self.h - 10), text=f"{self.q.get('label','')} ({self.q.get('id','')})", anchor='w', fill=theme.SELECTION, font=('', 9, 'bold'))
-        if valid_box(self.q.get('write_box')):
-            from core.answer_location import reading_window
-            b = reading_window(self.q,{},self.page_questions(),search=True)
-            self.can.create_rectangle(b[0] * self.w, b[1] * self.h, b[2] * self.w, b[3] * self.h, outline=theme.READ_REGION, dash=(5, 4), width=1.5)
+        if self.q:
+            for k, col in [('write_box', theme.ACCENT_HOVER), ('number_bbox', theme.GOLD)]:
+                b = self.q.get(k)
+                if valid_box(b):
+                    w = 2.5 if k == key else 1.5
+                    self.can.create_rectangle(b[0] * self.w, b[1] * self.h, b[2] * self.w, b[3] * self.h, outline=col, width=w)
+                    if k == 'write_box' and self.q.get('omr_boxes'):
+                        letters = 'ABCDEFGH'
+                        for ci, cell in enumerate(self.q['omr_boxes']):
+                            if valid_box(cell):
+                                self.can.create_rectangle(cell[0] * self.w, cell[1] * self.h, cell[2] * self.w, cell[3] * self.h, outline='#2563eb', width=1.5)
+                                if ci < len(letters):
+                                    self.can.create_text((cell[0] + cell[2]) / 2 * self.w, max(8, cell[1] * self.h - 7), text=letters[ci], fill='#2563eb', font=('', 7, 'bold'))
+                    if k == key:
+                        x2, y2 = b[2] * self.w, b[3] * self.h
+                        self.can.create_rectangle(x2 - 5, y2 - 5, x2 + 5, y2 + 5, fill=theme.SELECTION, outline='white')
+                        self.can.create_text(b[0] * self.w, max(10, b[1] * self.h - 10), text=f"{self.q.get('label','')} ({self.q.get('type', self.q.get('id',''))})", anchor='w', fill=theme.SELECTION, font=('', 9, 'bold'))
+            if valid_box(self.q.get('write_box')) and not self.q.get('omr_boxes'):
+                from core.answer_location import reading_window
+                b = reading_window(self.q,{},self.page_questions(),search=True)
+                self.can.create_rectangle(b[0] * self.w, b[1] * self.h, b[2] * self.w, b[3] * self.h, outline=theme.READ_REGION, dash=(5, 4), width=1.5)
 
     def redetect_group(self):
         ids = [q['id'] for q in self.qs if section(q) == section(self.q)]
@@ -240,7 +257,8 @@ class TemplateEditor(tk.Toplevel):
     def padding_dialog(self):
         win=tk.Toplevel(self);win.title('应用本组识别范围');win.transient(self)
         self.grab_release();win.grab_set()
-        body=ttk.Frame(win,padding=14);body.pack(fill='both',expand=True)
+        foot=dialog_ui.action_bar(win)
+        body=dialog_ui.form(win,14)
         def close():
             win.destroy()
             if self.winfo_exists():self.grab_set();self.lift()
@@ -252,7 +270,46 @@ class TemplateEditor(tk.Toplevel):
         def apply():
             close()
             self.padding()
-        ttk.Button(body,text='应用',command=apply).pack(anchor='e',pady=(8,0))
+        ttk.Button(foot,text='取消',command=close).pack(side='left')
+        ttk.Button(foot,text='应用',style='Primary.TButton',command=apply).pack(side='right')
+
+    def add_subjective_box(self):
+        nums = [int(str(q.get('label', '')).strip()) for q in self.qs if str(q.get('label', '')).strip().isdigit()]
+        lbl = str(max(nums, default=0) + 1)
+        pno = self.page_no
+        qid = f'P{pno}:P{pno}-Q{lbl}'
+        used = {q['id'] for q in self.qs}
+        k = 2
+        while qid in used:
+            qid = f'P{pno}:P{pno}-Q{lbl}-{k}'; k += 1
+        wb = [.15, .45, .75, .52]
+        nq = dict(
+            id=qid, page=pno, label=lbl, type='填空题', prompt=f'第 {lbl} 题',
+            answer='', rubric='', confirmed=False, needs_context=True,
+            context_note='请录入本题参考答案', bbox=wb[:], write_box=wb[:],
+            anchor=[.45, .485], ink_row_y=.485, layout_source='manual', layout_confirmed=False,
+        )
+        self.undo_qs = copy.deepcopy(self.qs)
+        self.qs.append(nq)
+        self.pages = sorted({q.get('page', 1) for q in self.qs}) or [1]
+        self.pick.configure(values=[f"P{q['page']} {q['label']} ({q.get('type', q.get('id',''))})" for q in self.qs])
+        self.pick.current(len(self.qs) - 1)
+        self.mode.set('书写区')
+        self.choose()
+
+    def delete_current_box(self):
+        if not self.qs or not self.q:
+            return
+        if len(self.qs) == 1:
+            messagebox.showinfo('保留至少一题', '至少需保留一道题目。', parent=self)
+            return
+        self.undo_qs = copy.deepcopy(self.qs)
+        del self.qs[self.index]
+        self.index = min(self.index, len(self.qs) - 1)
+        self.pages = sorted({q.get('page', 1) for q in self.qs}) or [1]
+        self.pick.configure(values=[f"P{q['page']} {q['label']} ({q.get('type', q.get('id',''))})" for q in self.qs])
+        self.pick.current(self.index)
+        self.choose()
 
     def padding(self):
         try:
@@ -272,14 +329,37 @@ class TemplateEditor(tk.Toplevel):
     def point(self, e):
         return [min(1, max(0, self.can.canvasx(e.x) / self.w)), min(1, max(0, self.can.canvasy(e.y) / self.h))]
 
+    @staticmethod
+    def _transform_omr_cells(cells, old_wb, new_wb):
+        if not cells or not valid_box(old_wb) or not valid_box(new_wb):
+            return cells
+        ow = max(1e-6, old_wb[2] - old_wb[0])
+        oh = max(1e-6, old_wb[3] - old_wb[1])
+        nw = new_wb[2] - new_wb[0]
+        nh = new_wb[3] - new_wb[1]
+        out = []
+        for cx0, cy0, cx1, cy1 in cells:
+            out.append([
+                round(new_wb[0] + (cx0 - old_wb[0]) / ow * nw, 6),
+                round(new_wb[1] + (cy0 - old_wb[1]) / oh * nh, 6),
+                round(new_wb[0] + (cx1 - old_wb[0]) / ow * nw, 6),
+                round(new_wb[1] + (cy1 - old_wb[1]) / oh * nh, 6),
+            ])
+        return out
+
     def press(self, e):
         p = self.point(e)
+        if self.mode.get() == '＋框选涂卡':
+            self.drag_state = ('omr_grid', p, None)
+            return
+        if not self.qs:
+            return
         key = 'write_box' if self.mode.get() == '书写区' else 'number_bbox'
         cur_box = self.q.get(key)
         # 1) Check corner resize handle on selected question
         if valid_box(cur_box):
             if abs(p[0] - cur_box[2]) * self.w < 12 and abs(p[1] - cur_box[3]) * self.h < 12:
-                self.drag_state = ('resize', p, cur_box[:])
+                self.drag_state = ('resize', p, cur_box[:], copy.deepcopy(self.q.get('omr_boxes')))
                 return
         # 2) Check if user clicked inside any question's box on this page
         hits = []
@@ -298,24 +378,31 @@ class TemplateEditor(tk.Toplevel):
                 self.q = q
                 self.pick.current(idx)
                 self.draw()
-            self.drag_state = ('move', p, b[:])
+            self.drag_state = ('move', p, b[:], copy.deepcopy(self.q.get('omr_boxes')))
             return
         # 3) Otherwise start drawing a new box for the currently selected question
-        self.drag_state = ('draw', p, None)
+        self.drag_state = ('draw', p, None, None)
 
     def drag(self, e):
         if not self.drag_state:
             return
-        kind, start_p, orig_b = self.drag_state
+        kind, start_p, orig_b, *rest = self.drag_state
+        orig_omr = rest[0] if rest else None
         p = self.point(e)
         key = 'write_box' if self.mode.get() == '书写区' else 'number_bbox'
-        if kind == 'draw':
+        if kind in ('draw', 'omr_grid'):
             self.can.delete('draft')
-            self.can.create_rectangle(start_p[0] * self.w, start_p[1] * self.h, p[0] * self.w, p[1] * self.h, outline='blue', width=2, tags='draft')
+            col = '#0ca678' if kind == 'omr_grid' else 'blue'
+            self.can.create_rectangle(start_p[0] * self.w, start_p[1] * self.h, p[0] * self.w, p[1] * self.h, outline=col, width=2, dash=(4, 2) if kind == 'omr_grid' else (), tags='draft')
         elif kind == 'move':
             dx = max(-orig_b[0], min(1 - orig_b[2], p[0] - start_p[0]))
             dy = max(-orig_b[1], min(1 - orig_b[3], p[1] - start_p[1]))
             b = [orig_b[0] + dx, orig_b[1] + dy, orig_b[2] + dx, orig_b[3] + dy]
+            if key == 'write_box' and orig_omr:
+                cells = self._transform_omr_cells(orig_omr, orig_b, b)
+                self.q['omr_boxes'] = cells
+                from core.omr import rect as omr_rect
+                b = omr_rect(cells)
             self.q[key] = b
             self.q.pop('read_region', None)
             self.q['layout_source'] = 'manual'
@@ -327,6 +414,11 @@ class TemplateEditor(tk.Toplevel):
             self.draw()
         elif kind == 'resize':
             b = [orig_b[0], orig_b[1], min(1, max(orig_b[0] + .01, p[0])), min(1, max(orig_b[1] + .008, p[1]))]
+            if key == 'write_box' and orig_omr:
+                cells = self._transform_omr_cells(orig_omr, orig_b, b)
+                self.q['omr_boxes'] = cells
+                from core.omr import rect as omr_rect
+                b = omr_rect(cells)
             self.q[key] = b
             self.q.pop('read_region', None)
             self.q['layout_source'] = 'manual'
@@ -340,8 +432,19 @@ class TemplateEditor(tk.Toplevel):
     def release(self, e):
         if not self.drag_state:
             return
-        kind, start_p, _ = self.drag_state
+        kind, start_p, *_ = self.drag_state
         self.drag_state = None
+        if kind == 'omr_grid':
+            p = self.point(e)
+            b = [min(start_p[0], p[0]), min(start_p[1], p[1]), max(start_p[0], p[0]), max(start_p[1], p[1])]
+            self.can.delete('draft')
+            if not valid_box(b) or (b[2] - b[0]) * self.w < 12 or (b[3] - b[1]) * self.h < 8:
+                self.draw()
+                return
+            self.mode.set('书写区')
+            from core.omr_ui import create_bubble_grid_dialog
+            create_bubble_grid_dialog(self, b)
+            return
         if kind == 'draw':
             p = self.point(e)
             b = [min(start_p[0], p[0]), min(start_p[1], p[1]), max(start_p[0], p[0]), max(start_p[1], p[1])]
@@ -349,6 +452,11 @@ class TemplateEditor(tk.Toplevel):
                 self.draw()
                 return
             key = 'write_box' if self.mode.get() == '书写区' else 'number_bbox'
+            if key == 'write_box' and self.q.get('omr_boxes'):
+                cells = self._transform_omr_cells(self.q['omr_boxes'], self.q.get('write_box') or b, b)
+                self.q['omr_boxes'] = cells
+                from core.omr import rect as omr_rect
+                b = omr_rect(cells)
             self.q[key] = b
             self.q.pop('read_region', None)
             self.q['layout_source'] = 'manual'
@@ -357,7 +465,8 @@ class TemplateEditor(tk.Toplevel):
                 self.q.pop('choice_slot_box',None)
                 self.q.pop('ink_row_y',None)
                 self.q['anchor'] = [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]
-        self.q['layout_confirmed'] = False
+        if self.q:
+            self.q['layout_confirmed'] = False
         self.draw()
 
     def next(self):

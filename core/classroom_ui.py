@@ -4,6 +4,7 @@ from collections import Counter
 from pathlib import Path
 import shutil
 import sqlite3
+from core import dialog_ui
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 import zipfile
@@ -33,8 +34,7 @@ class ClassroomWindow(tk.Toplevel):
         self.transient(app.root)
         self.minsize(700, 420)
         self.geometry('850x540')
-        body = ttk.Frame(self, padding=16)
-        body.pack(fill='both', expand=True)
+        body = dialog_ui.form(self,16)
         header = ttk.Frame(body)
         header.pack(fill='x', pady=(0, 10))
         ttk.Label(header, text='班级管理', style='Title.TLabel').pack(side='left')
@@ -57,15 +57,17 @@ class ClassroomWindow(tk.Toplevel):
         self.class_list.pack(fill='both', expand=True, pady=8)
         self.class_list.bind('<<ListboxSelect>>', self.show_class)
         self.archive_button = ttk.Button(classes, text='归档班级', command=self.toggle_archive)
-        self.archive_button.pack(fill='x')
+        self.archive_button.pack(side='bottom',fill='x',before=self.class_list)
 
         right = ttk.Frame(columns, padding=13, style='Card.TFrame')
         right.pack(side='left', fill='both', expand=True)
         self.heading = tk.StringVar(self)
         ttk.Label(right, textvariable=self.heading, style='CardTitle.TLabel').pack(anchor='w')
+        self.class_list.configure(height=5)
         self.students = app.tree(right, ['number', 'name'], ['学号／序号', '姓名'], [125, 195])
+        self.students.configure(height=5)
         footer = ttk.Frame(right)
-        footer.pack(fill='x')
+        footer.pack(side='bottom',fill='x',before=right.pack_slaves()[0])
         self.import_button = ttk.Button(footer, text='导入名单', style='Primary.TButton', command=self.import_students)
         self.import_button.pack(side='right')
         self.roster_online=tk.BooleanVar(self,value=app.settings().get('roster_online',True))
@@ -168,8 +170,7 @@ class ClassroomWindow(tk.Toplevel):
         dialog.title('导入名单预览')
         dialog.transient(self)
         dialog.geometry('620x505')
-        body = ttk.Frame(dialog, padding=14)
-        body.pack(fill='both', expand=True)
+        body=dialog_ui.form(dialog,14)
         ttk.Label(body, text=f"导入到 {classroom['name']}", style='Title.TLabel').pack(anchor='w')
         row = ttk.Frame(body)
         row.pack(fill='x', pady=(8, 0))
@@ -183,8 +184,8 @@ class ClassroomWindow(tk.Toplevel):
             ttk.Label(body, text=f"当前名单有 {len(classroom['students'])} 人。确认后会用预览中的名单更新全班。",
                       style='Muted.TLabel').pack(anchor='w', pady=(4, 0))
         preview = self.app.tree(body, ['number', 'name', 'state'], ['学号／序号', '姓名', '提示'], [125, 190, 120])
-        footer = ttk.Frame(body)
-        footer.pack(fill='x')
+        preview.configure(height=5)
+        footer = dialog_ui.action_bar(dialog)
         incoming = []
 
         def check_sheet(event=None):

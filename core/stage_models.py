@@ -36,10 +36,12 @@ def apply(app,c,reviewer,flash):
 def dialog(app):
     import tkinter as tk
     from tkinter import ttk,messagebox
+    from core import dialog_ui
     w=tk.Toplevel(app.root)
     w.title('批次工具 · 分阶段选择模型')
     w.transient(app.root)
-    panel=ttk.Frame(w,padding=18);panel.pack(fill='both',expand=True)
+    foot=dialog_ui.action_bar(w)
+    panel=dialog_ui.form(w,18)
     ttk.Label(panel,text='初批和复批用于两种模式，审核仅用于精确模式。').pack(anchor='w')
     options=['自动推荐',*QWEN_MODELS,*profiles(app)]
     boxes=[]
@@ -59,5 +61,7 @@ def dialog(app):
         app.mode_connection.set(OFFICIAL)
         app.status.set('已保存分阶段模型设置。')
         w.destroy()
-    ttk.Button(panel,text='其他品牌连接设置',command=lambda:(w.destroy(),app.model_settings())).pack(side='left',pady=10)
-    ttk.Button(panel,text='保存',command=save).pack(side='right')
+    ttk.Button(foot,text='其他品牌连接设置',command=lambda:(w.destroy(),app.model_settings())).pack(side='left')
+    ttk.Button(foot,text='取消',command=w.destroy).pack(side='right',padx=(6,0))
+    ttk.Button(foot,text='保存',style='Primary.TButton',command=save).pack(side='right')
+    w.grab_set()

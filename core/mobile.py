@@ -140,4 +140,7 @@ def receive(app,duplex,callback,teacher=True):
         if importing:callback(server.files,folder)
         else:folder.cleanup()
     win.protocol('WM_DELETE_WINDOW',close)
-    ttk.Button(win,text='完成上传并导入',command=lambda:close(True)).pack(pady=12)
+    foot=ttk.Frame(win,padding=(12,10))
+    foot.pack(side='bottom',fill='x',before=win.pack_slaves()[0])
+    ttk.Button(foot,text='取消',command=close).pack(side='left')
+    ttk.Button(foot,text='完成上传并导入',style='Primary.TButton',command=lambda:close(True)).pack(side='right')

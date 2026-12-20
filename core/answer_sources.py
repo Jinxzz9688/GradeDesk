@@ -122,12 +122,15 @@ def preview(root,pages,count):
     win=tk.Toplevel(root)
     win.title('检查试题页 · 仅遮挡发给模型的副本')
     win.transient(root)
-    ttk.Label(win,text='调整卷头遮挡，保留题目。确认无姓名、学号后再发送。').pack(padx=14,pady=8)
+    from core import dialog_ui
+    pages=dialog_ui.form(win)
+    footer=dialog_ui.action_bar(win)
+    ttk.Label(pages,text='调整卷头遮挡，保留题目。确认无姓名、学号后再发送。').pack(padx=14,pady=8)
     out=[]
     for i,page in enumerate(pages[:count]):
         image=Image.fromarray(decode(page))
         image.thumbnail((410,430))
-        panel=ttk.Frame(win)
+        panel=ttk.Frame(pages)
         panel.pack(side='left',padx=8)
         canvas=tk.Canvas(panel,width=image.width,height=image.height,highlightthickness=0)
         canvas.pack()
@@ -143,8 +146,8 @@ def preview(root,pages,count):
     def accept():
         result.extend(s.get() for s in out)
         win.destroy()
-    ttk.Button(win,text='确认发送\n可能计费',command=accept,style='Primary.TButton').pack(padx=10,pady=20)
-    ttk.Button(win,text='取消',command=win.destroy).pack()
+    ttk.Button(footer,text='确认发送\n可能计费',command=accept,style='Primary.TButton').pack(side='right')
+    ttk.Button(footer,text='取消',command=win.destroy).pack(side='left')
     win.grab_set()
     root.wait_window(win)
     if not result:return False

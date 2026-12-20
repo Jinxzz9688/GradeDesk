@@ -118,13 +118,13 @@ def update_actions(app):
 
 
 def show(app):
+    from core import dialog_ui
     import tkinter as tk
     from tkinter import ttk,messagebox
     dialog=tk.Toplevel(app.root)
     dialog.title('设备与纸张')
     dialog.transient(app.root)
-    body=ttk.Frame(dialog,padding=14)
-    body.pack(fill='both',expand=True)
+    body=dialog_ui.form(dialog,14)
     ttk.Label(body,text='选择已有设备，可随时修改',style='Title.TLabel').pack(anchor='w')
     from core.platform_utils import is_macos
     platform_note='在 macOS 电脑上运行。已有 PDF 或图片就能试用。' if is_macos() else '在 Windows 电脑上运行。已有 PDF 或图片就能试用。'
@@ -169,7 +169,7 @@ def show(app):
         if notices:messagebox.showinfo('偏好已保存，设备尚未直连','\n'.join(notices),parent=dialog)
         dialog.destroy()
     from core.device_help import show as help_devices
-    buttons=ttk.Frame(body);buttons.pack(fill='x')
+    buttons=dialog_ui.action_bar(dialog)
     ttk.Button(buttons,text='设备连不上？',command=lambda:help_devices(dialog)).pack(side='left')
     ttk.Button(buttons,text='保存并使用',command=save,style='Primary.TButton').pack(side='right')
     dialog.grab_set()

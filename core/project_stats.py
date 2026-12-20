@@ -53,6 +53,8 @@ def project_statistics(project,batch_ids=None,name=ALL_BATCHES):
     for run in project.get('runs', []):
         if run.get('revision') == revision and not run.get('comparison_only') and run.get('submission') in active:
             latest[run['submission']] = run
+    from core.choice_stats import options,selected
+    selections={q['id']:dict.fromkeys((*options(q),'未答','不明'),0) for q in questions if options(q)}
     counts = Counter()
     fully_reviewed = []
     for run in latest.values():
@@ -63,6 +65,10 @@ def project_statistics(project,batch_ids=None,name=ALL_BATCHES):
             if (r.get('reviewed') and not r.get('position_pending') and not r.get('geometry_review')
                     and r.get('verdict') in DECIDED and r.get('page') == q['page']):
                 # A blank is an assessed wrong answer, not a missing review.
+                if q['id'] in selections:
+                    dist=selections[q['id']]
+                    for key in selected(q,r) or ['未答' if r.get('is_blank') else '不明']:
+                        dist[key]+=1
                 value=score(r)
                 counts[(q['id'],value)]+=1
                 reviewed += 1
@@ -73,7 +79,7 @@ def project_statistics(project,batch_ids=None,name=ALL_BATCHES):
     for i,q in enumerate(questions,1):
         correct,partial,wrong=(counts[(q['id'],value)] for value in (1,.5,0))
         n=correct+partial+wrong
-        items.append(dict(question=q,ordinal=i,correct=correct,partial=partial,wrong=wrong,reviewed=n,
+        items.append(dict(question=q,ordinal=i,choice_counts=selections.get(q["id"]),correct=correct,partial=partial,wrong=wrong,reviewed=n,
                           pending=len(active)-n,rate=(correct+.5*partial)/n if n else None))
     averages = sum(fully_reviewed)/len(fully_reviewed) if fully_reviewed else None
     distribution = Counter(band(n,len(questions)) for n in fully_reviewed)

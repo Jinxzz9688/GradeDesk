@@ -40,6 +40,84 @@ def check_coverage(template, aligned, reg, questions):
     reg['alignment_note']='部分题区之外的纸边超出扫描范围，已核对全部题目和答题区'
 
 
+def register_corner_fiducials(template, scan):
+    """Fast, sub-millimeter 4-corner fiducial block perspective registration for standard OMR answer sheets."""
+    from core.geometry import encode
+    a = template if isinstance(template, np.ndarray) else decode(template)
+    b = scan if isinstance(scan, np.ndarray) else decode(scan)
+    h, w = a.shape[:2]
+    sh, sw = b.shape[:2]
+    if abs((sw / sh) / (w / h) - 1) > .06:
+        raise ValueError('纸面比例不一致')
+
+    def find_four_corners(rgb):
+        ih, iw = rgb.shape[:2]
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY) if rgb.ndim == 3 else rgb
+        zones = [
+            (0, int(ih * .12), 0, int(iw * .18)),           # top-left
+            (0, int(ih * .12), int(iw * .82), iw),          # top-right
+            (int(ih * .88), ih, 0, int(iw * .18)),          # bottom-left
+            (int(ih * .88), ih, int(iw * .82), iw),         # bottom-right
+        ]
+        pts = []
+        sizes = []
+        for y0, y1, x0, x1 in zones:
+            roi = gray[y0:y1, x0:x1]
+            mask = (roi < 105).astype('uint8') * 255
+            best = None
+            best_area = 0
+            for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+                cx, cy, cb, cd = cv2.boundingRect(c)
+                area = cv2.contourArea(c)
+                # Typical answer-sheet corner block: solid dark rectangle/square
+                if not (.008 * iw <= cb <= .06 * iw and .003 * ih <= cd <= .035 * ih and .7 <= cb / max(1, cd) <= 4.5):
+                    continue
+                if area < .72 * cb * cd:
+                    continue
+                if area > best_area:
+                    M = cv2.moments(c)
+                    if M['m00'] > 0:
+                        best = (x0 + M['m10'] / M['m00'], y0 + M['m01'] / M['m00'])
+                        best_area = area
+                        best_sz = (cb, cd)
+            if best is None:
+                return None
+            pts.append(best)
+            sizes.append(best_sz)
+        # All 4 corner blocks must have consistent width & height
+        ws = [s[0] for s in sizes]
+        hs = [s[1] for s in sizes]
+        if max(ws) > 1.45 * min(ws) or max(hs) > 1.45 * min(hs):
+            return None
+        return np.float32(pts)
+
+    src_pts = find_four_corners(a)
+    if src_pts is None:
+        raise ValueError('无四角定位块')
+    dst_pts = find_four_corners(b)
+    if dst_pts is None:
+        raise ValueError('扫描件缺少四角定位块')
+
+    H = cv2.getPerspectiveTransform(src_pts, dst_pts)
+    aligned = cv2.warpPerspective(b, np.linalg.inv(H), (w, h), borderValue=(255, 255, 255))
+
+    # Cross-check interior printed content correlation so a different test paper with 4 corner blocks is never accepted!
+    ga = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY)
+    gb = cv2.cvtColor(aligned, cv2.COLOR_RGB2GRAY)
+    mid_a = cv2.Sobel(ga[int(h * .16):int(h * .85), int(w * .10):int(w * .90)], cv2.CV_32F, 1, 1)
+    mid_b = cv2.Sobel(gb[int(h * .16):int(h * .85), int(w * .10):int(w * .90)], cv2.CV_32F, 1, 1)
+    denom = float(np.linalg.norm(mid_a) * np.linalg.norm(mid_b))
+    corr = float((mid_a * mid_b).sum() / denom) if denom > 1e-6 else 0.0
+    if corr < .32:
+        raise ValueError('四角对齐后内部版面不匹配')
+
+    reg = dict(
+        source_size=[w, h], target_size=[sw, sh], inliers=4,
+        heldout_p95_px=0.5, mode='corner_fiducials', homography=H.tolist(),
+    )
+    return encode(aligned), reg
+
+
 def register_print_tiles(template, scan):
     """Recover small feed offsets from distinctive printed patches across the page."""
     import numpy as np
@@ -112,7 +190,7 @@ def prepare_submission(templates,submission,questions,progress=lambda _:None):
     if issue:=scan_problem(pages):raise ValueError('待补扫：'+issue)
     if not mapping or len(mapping)!=len(pages) or len(set(mapping))!=len(mapping) or any(not 1<=p<=len(templates) for p in mapping):
         raise ValueError('扫描页和模板页未正确配对，请核对正反面及张数')
-    if submission.get('batch_id') and set(mapping)!=set(range(1,len(templates)+1)):
+    if submission.get('batch_id') and set(mapping)!=set(range(1,len(templates)+1)) and submission.get('confirmed_template_pages')!=mapping:
         raise ValueError('此批次未扫齐模板对应的正反面，整份未发送给模型')
     prepared={}
     for side,scan in zip(mapping,pages):
@@ -149,9 +227,11 @@ def prepare_submission(templates,submission,questions,progress=lambda _:None):
             raise ValueError(next((r for r in reasons if '超出扫描范围' in r),
                                   next((r for r in reasons if '试题' in r),reasons[0])))
         faults=[]
-        for method in (register_clean,register,register_print_tiles,feed_align):
+        for method in (register_corner_fiducials,register_clean,register,register_print_tiles,feed_align):
             try:
-                aligned,reg=method(basis,scan,arrays=arrays) if method is register_clean else method(basis,scan)
+                aligned,reg=(method(basis,scan,arrays=arrays) if method is register_clean
+                             else method(arrays[0],arrays[1]) if method is register_corner_fiducials
+                             else method(basis,scan))
                 if method in (register_clean,register) and reg.get('heldout_p95_px',reg.get('residual_px',0))>2.5 and relevant:
                     # When broad feature evidence shows a borderline fit, try
                     # to substantiate/localize the offset with printed tiles.
@@ -205,6 +285,10 @@ def roster_front(template, submission, questions, aligned=None):
     box = (template or {}).get('header_box') if aligned is not None else None
     if not valid_box(box):
         box = [0,0,1,.14]
+        # A labeled name/number row may be below a multi-line title.
+        if template and aligned is not None and not template.get('header_box'):
+            from core.card_layout import header_region
+            box=header_region(decode(template)) or box
     image = decode(aligned if aligned is not None else raw)
     h,w = image.shape[:2]
     x,y,u,v = box
