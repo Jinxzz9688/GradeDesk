@@ -1,5 +1,7 @@
 # 纸羽 GradeDesk
 
+[查看中文更新日志](更新日志.md)
+
 老师写好一份答案，把同版学生作业拍照、扫描或导入电脑。纸羽按题批改，集中展示疑点，老师确认后可以导出带批注的电子作业，也可以把红勾和红圈印回学生的原纸上。
 
 [按设备查看搭建教程](https://edyeen.github.io/GradeDesk/) · [反馈问题](https://github.com/edyeen/GradeDesk/issues/new/choose) · [数据与安全](SECURITY.md)
