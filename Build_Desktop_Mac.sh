@@ -58,9 +58,9 @@ mkdir -p "$DESKTOP_DIR/src-tauri/resources"
     --hidden-import server.tasks \
     --hidden-import server.workflow_ops \
     --hidden-import server.review_print_ops \
-    --add-data "LICENSE:." \
-    --add-data "subjects:subjects" \
-    --add-data "assets:assets" \
+    --add-data "$PROJECT_DIR/LICENSE:." \
+    --add-data "$PROJECT_DIR/subjects:subjects" \
+    --add-data "$PROJECT_DIR/assets:assets" \
     --collect-submodules core \
     --collect-all rapidocr \
     --collect-all onnxruntime \
