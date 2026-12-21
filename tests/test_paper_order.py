@@ -77,4 +77,3 @@ class TestPaperOrder(unittest.TestCase):
         for change in [dict(id="Q2"),dict(answer="F"),dict(page=2),dict(write_box=None)]:
             self.assertFalse(geometry_only([q],[dict(q,**change)]))
         self.assertFalse(geometry_only([q],[]))
-

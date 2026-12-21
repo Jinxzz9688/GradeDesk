@@ -207,9 +207,9 @@ def _measure_rectified(rgb, paper, *, px_per_mm=5.0, from_photo=False):
         if np.max(abs(top-bottom))>tol_tb or np.max(abs(errors[4]-errors[0]-19*slope))>tol_orient:
             best_err=('flatness','五点无法匹配同一张平整纸面，请检查纸张是否展平或折角后重试')
             continue
-        shifts=output_calibration(*np.round(np.mean(errors[:2],0),2),*np.round(np.mean(errors[2:4],0),2),paper)
-        if np.max(abs(slope))*(w-2*margin(w))>.12:shifts+=np.round(slope,7).tolist()
         try:
+            shifts=output_calibration(*np.round(np.mean(errors[:2],0),2),*np.round(np.mean(errors[2:4],0),2),paper)
+            if np.max(abs(slope))*(w-2*margin(w))>.12:shifts+=np.round(slope,7).tolist()
             return validate_profile(shifts,paper),None
         except ValueError as exc:
             best_err=('validate',str(exc))
@@ -559,6 +559,15 @@ def _find_paper_edges_guided(rgb, paper, H_mm_to_img):
     edge_count=sum(1 for st,_ in results.values() if st=='edge')
     used_boundary=edge_count<4
 
+    # An image boundary alone cannot distinguish a flush edge from a small crop.
+    # Compare opposite edges in dot coordinates so a common printer shift cancels.
+    for first,second,span in (('left','right',h),('top','bottom',w)):
+        if {results[first][0],results[second][0]} != {'edge','boundary'}:continue
+        missing=next(side for side in (first,second) if results[side][0]=='boundary')
+        offsets=[results[side][1][:2] for side in (first,second)]
+        if sum(a*span/2+b for a,b in offsets)<-2.4:
+            return None,('cropped',f'无法确认校准纸的{edge_labels[missing]}是否完整，请露出四边后重拍')
+
     # Convert fitted (slope, intercept) lines into canonical mm equations:
     # left:   x = -t = -(a_l*y + b_l)  =>  x + a_l*y = -b_l
     # right:  x = w + (a_r*y + b_r)    =>  x - a_r*y = w + b_r
@@ -668,6 +677,17 @@ def _find_quad_fallback(rgb, paper):
     return None
 
 
+def _visible_desk_margin(rgb):
+    """A photo can have the exact paper aspect ratio while still showing the desk."""
+    thumb=cv2.resize(rgb,(256,256),interpolation=cv2.INTER_AREA).astype(np.int16)
+    # Compare the outer edge with the adjacent paper, ignoring corners and isolated ink.
+    for axis in (thumb,thumb.swapaxes(0,1)):
+        for side in (axis,axis[::-1]):
+            contrast=side[12,48:208]-side[0,48:208]
+            if np.median(np.max(contrast,axis=1))>24:return True
+    return False
+
+
 def measure_with_info(rgb, paper):
     """Measure calibration shifts from either a full-page scan or a phone photo."""
     w,h=paper
@@ -675,15 +695,16 @@ def measure_with_info(rgb, paper):
     ratio=width/height
     target_ratio=w/h
     direct_err=None
+    full_page=not _visible_desk_margin(rgb)
 
     # 1) Direct full-page scan path (upright).
-    if abs(ratio/target_ratio-1)<=.035:
+    if full_page and abs(ratio/target_ratio-1)<=.035:
         shifts,direct_err=_measure_rectified(rgb,paper,px_per_mm=5.0,from_photo=False)
         if shifts is not None:
             return shifts,{'source':'scan','rotated':0}
 
     # 2) Direct full-page scan rotated 90° CW/CCW (when paper is non-square).
-    if abs(w-h)>1e-3 and abs((height/width)/target_ratio-1)<=.035:
+    if full_page and abs(w-h)>1e-3 and abs((height/width)/target_ratio-1)<=.035:
         for code,deg in ((cv2.ROTATE_90_CLOCKWISE,90),(cv2.ROTATE_90_COUNTERCLOCKWISE,270)):
             shifts,_=_measure_rectified(cv2.rotate(rgb,code),paper,px_per_mm=5.0,from_photo=False)
             if shifts is not None:
@@ -706,8 +727,8 @@ def measure_with_info(rgb, paper):
                     return shifts,{'source':'photo','rotated':deg}
                 photo_err=rect_err
 
-    # 4) Fallback global white-paper contour quad detection (skip if upright full-page scan was simply upside down).
-    if not (direct_err and direct_err[0]=='upside_down'):
+    # 4) A contour clipped by the frame cannot disprove a detected crop.
+    if not (direct_err and direct_err[0]=='upside_down') and not (photo_err and photo_err[0]=='cropped'):
         fallback=_find_quad_fallback(rgb,paper)
         if fallback is not None:
             return fallback

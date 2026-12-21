@@ -39,6 +39,7 @@ export function DeviceCalibration({size,printer,platform,setBusy}:Props) {
       }
       if(!path && (kind==='import'||kind==='export'))return;
       if(kind==='manual') {
+        if(manual.some(v=>!v.trim())) throw new Error('请填全四项偏移，没有偏移的项填 0。');
         const parsed=manual.map(v=>Number(v.trim()));
         if(parsed.some(v=>!Number.isFinite(v))) throw new Error('请输入有效的毫米数字（范围 −25 到 25）。');
         shifts=parsed as [number,number,number,number];

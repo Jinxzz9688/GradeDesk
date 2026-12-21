@@ -177,6 +177,30 @@ class PhonePhotoCalibration(unittest.TestCase):
   with self.assertRaisesRegex(ValueError,'下边'):
    measure_with_info(cropped,paper)
 
+ def test_page_ratio_does_not_turn_desk_margins_into_printer_offsets(self):
+  paper=[210,297]
+  sheet=self._render_shifted(paper,(1.5,-2.0),(1.0,-1.0),dpi=127)
+  for x,y,rot in ((.012,.012,0),(.012,.012,1),(0,.025,0)):
+   with self.subTest(margins=(x,y),rotation=rot):
+    photo=self._phone_photo(sheet,canvas_wh=(1050,1485),shadow=False,rot_k=rot,
+                            quad_norm=((x,y),(1-x,y),(1-x,1-y),(x,1-y)))
+    vals,info=measure_with_info(photo,paper)
+    self.assertEqual(info['source'],'photo')
+    self.assertTrue(np.allclose(vals[:4],[1.5,-2,1,-1],atol=.55),vals)
+  vals,info=measure_with_info(sheet,paper)
+  self.assertEqual(info['source'],'scan')
+  self.assertTrue(np.allclose(vals[:4],[1.5,-2,1,-1],atol=.3),vals)
+
+ def test_cropped_edge_must_not_be_used_as_a_paper_corner(self):
+  paper=[210,297]
+  sheet=self._render_shifted(paper,(1.5,-2.0),(1.0,-1.0),dpi=127)
+  for bottom in (1.01,1.02,1.03):
+   with self.subTest(bottom=bottom):
+    photo=self._phone_photo(sheet,canvas_wh=(1050,1485),shadow=False,
+                            quad_norm=((.075,.075),(.925,.075),(.925,bottom),(.075,bottom)))
+    with self.assertRaisesRegex(ValueError,'下边'):
+     measure_with_info(photo,paper)
+
  def test_phone_photo_tight_and_flush_edges_at_074_ratio(self):
   paper=[210,297]
   sheet=self._render_shifted(paper,(1.5,-2.0),(1.0,-1.0))
