@@ -9,6 +9,22 @@ from core.classrooms import (
 
 
 class ClassroomTests(unittest.TestCase):
+    def test_number_after_name_stays_in_its_own_roster(self):
+        for header, row, expected in (
+            (['姓名', '学号'], ['示例甲', '001'], [('示例甲', '001')]),
+            (['姓名', '学号', '姓名', '学号'], ['示例甲', '001', '示例乙', '002'],
+             [('示例甲', '001'), ('示例乙', '002')]),
+            (['姓名', '学号', '', '姓名'], ['示例甲', '001', '', '示例乙'],
+             [('示例甲', '001'), ('示例乙', '')]),
+        ):
+            with self.subTest(header=header):
+                students = roster_rows([header, row])
+                self.assertEqual([(s['name'], s['number']) for s in students], expected)
+
+    def test_right_hand_numbers_still_check_for_duplicates(self):
+        with self.assertRaisesRegex(ValueError, '学号重复'):
+            roster_rows([['姓名', '学号', '姓名', '学号'], ['示例甲', '001', '示例乙', '００１']])
+
     def test_multiple_name_columns_merge_and_deduplicate(self):
         rows = [
             ['学号', '姓名', '', '', '学号', '姓名'],

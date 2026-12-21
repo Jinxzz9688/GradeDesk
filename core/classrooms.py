@@ -292,14 +292,19 @@ def roster_rows_with_summary(rows):
     else:
         raise ValueError('没有找到「姓名」列。请选正确的工作表或用导入模板。')
 
-    number_for_name = {}
-    for number_col in number_cols:
-        candidates = [name_col for name_col in name_cols if name_col > number_col]
-        if candidates:
-            nearest_name = min(candidates, key=lambda col: col - number_col)
-            current = number_for_name.get(nearest_name)
-            if current is None or nearest_name - number_col < nearest_name - current:
-                number_for_name[nearest_name] = number_col
+    # Keep complete side-by-side pairs together in either header order.
+    pairs = list(zip(name_cols, number_cols))
+    if len(name_cols) == len(number_cols) and all(max(a) < min(b) for a, b in zip(pairs, pairs[1:])):
+        number_for_name = dict(pairs)
+    else:
+        # Some groups have names only. Prefer the nearest name, then the
+        # usual number-before-name order if the distances are equal.
+        number_for_name = {}
+        for number_col in number_cols:
+            nearest = min(name_cols, key=lambda col: (abs(col - number_col), col < number_col))
+            current = number_for_name.get(nearest)
+            if current is None or abs(nearest - number_col) < abs(nearest - current):
+                number_for_name[nearest] = number_col
 
     incoming = []
     number_owners = {}
