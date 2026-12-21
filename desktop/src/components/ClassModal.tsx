@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
-import { AlertTriangle, Archive, ArchiveRestore, FileSpreadsheet, Plus, Trash2, UserPlus } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, Archive, ArchiveRestore, ClipboardPaste, CopyCheck, FileSpreadsheet, Plus, Trash2, UserPlus } from 'lucide-react';
 import { api, pickOpenFile } from '../api';
 import type { Classroom, RosterPreviewResponse, Student } from '../types';
 import { Modal } from './Modal';
+import { appendPastedNames, dedupeRoster } from '../rosterTools';
 
 interface ClassModalProps {
   open: boolean;
@@ -17,6 +18,12 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
   const [newClassName, setNewClassName] = useState('');
   const [renameText, setRenameText] = useState('');
   const [students, setStudents] = useState<Student[]>([]);
+  const [pastedNames, setPastedNames] = useState('');
+  const [saveSummary, setSaveSummary] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
+  const duplicateCount = useMemo(() => dedupeRoster(students).removed, [students]);
   const [dirtyStudents, setDirtyStudents] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -41,6 +48,8 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
       setRenameText(cur?.name ?? '');
       setStudents(cur ? cur.students.map((s) => ({ ...s })) : []);
       setDirtyStudents(false);
+      setPastedNames('');
+      setSaveSummary('');
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -60,6 +69,8 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
     setRenameText(item.name);
     setStudents(item.students.map((s) => ({ ...s })));
     setDirtyStudents(false);
+    setPastedNames('');
+    setSaveSummary('');
     setPendingImport(null);
     setError(null);
   }
@@ -105,25 +116,30 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
   }
 
   async function commitImportRoster(path: string, sheetName: string, allowConflicts: boolean) {
-    if (!selected) return;
+    if (!selected || importing) return;
     setError(null);
+    setImporting(true);
     try {
       const res = await api.importRoster(selected.id, path, sheetName, allowConflicts);
       setPendingImport(null);
       await refresh(selected.id);
       await onUpdated();
-      onNotify(`已从「${res.sheet}」导入 ${res.count} 名学生`);
+      const summary = res.duplicates_removed ? '，自动去重 ' + res.duplicates_removed + ' 人' : '';
+      onNotify('已从「' + res.sheet + '」导入 ' + res.count + ' 名学生' + summary);
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      setImporting(false);
     }
   }
 
   async function handleImportRoster() {
-    if (!selected) return;
+    if (!selected || importing || previewing) return;
     const path = await pickOpenFile('选择名单 Excel 或 CSV', ['xlsx', 'csv']);
     if (!path) return;
     setError(null);
     setPendingImport(null);
+    setPreviewing(true);
     try {
       const preview = await api.previewRoster(selected.id, path);
       const validSheets = preview.sheets.filter((s) => !s.error);
@@ -136,20 +152,55 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
       setPendingImport({ path, preview, sheetName: defaultSheet, allowConflicts: false });
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      setPreviewing(false);
     }
   }
 
   async function handleSaveStudents() {
-    if (!selected) return;
+    if (!selected || saving) return;
     setError(null);
+    setSaving(true);
     try {
-      await api.updateStudents(selected.id, students);
+      const normalized = dedupeRoster(students).students.map((student) => ({ ...student, id: student.id || '' })) as Student[];
+      const result = await api.updateStudents(selected.id, normalized);
+      setStudents(result.students.map((student) => ({ ...student })));
+      setDirtyStudents(false);
       await refresh(selected.id);
       await onUpdated();
-      onNotify('已保存学生名单');
+      onNotify(duplicateCount ? '已保存学生名单，自动去重 ' + duplicateCount + ' 人' : '已保存学生名单');
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      setSaving(false);
     }
+  }
+
+  function handlePasteNames() {
+    const result = appendPastedNames(students, pastedNames);
+    if (!result.added && !result.skipped) {
+      setError('请先粘贴学生姓名。');
+      return;
+    }
+    setStudents(result.students.map((student) => ({ ...student, id: student.id || '' })) as Student[]);
+    setDirtyStudents(true);
+    setPastedNames('');
+    setError(null);
+    const duplicateNote = result.skipped ? '，跳过重复 ' + result.skipped + ' 项' : '';
+    const existingNote = result.removedExisting ? '，整理已有重复 ' + result.removedExisting + ' 项' : '';
+    setSaveSummary('已添加 ' + result.added + ' 人' + duplicateNote + existingNote);
+  }
+
+  function handleDeduplicate() {
+    const result = dedupeRoster(students);
+    if (!result.removed) {
+      setSaveSummary('当前名单没有可合并的重复姓名');
+      return;
+    }
+    setStudents(result.students as Student[]);
+    setDirtyStudents(true);
+    setError(null);
+    setSaveSummary('已移除 ' + result.removed + ' 个重复姓名');
   }
 
   function addRow() {
@@ -172,7 +223,7 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
       open={open}
       title="班级与花名册管理"
       subtitle="数据保存在本机 classrooms.sqlite3，可从 Excel (.xlsx) 或 CSV 直接导入。"
-      widthClass="max-w-4xl"
+      widthClass="max-w-5xl"
       onClose={onClose}
       footer={
         <button
@@ -282,10 +333,21 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
                       <button
                         type="button"
                         onClick={() => void handleImportRoster()}
+                        disabled={importing || previewing}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                       >
                         <FileSpreadsheet className="h-3.5 w-3.5 text-teal-600" />
-                        导入 Excel / CSV
+                        {previewing ? '正在读取…' : importing ? '正在导入…' : '导入 Excel / CSV'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDeduplicate}
+                        disabled={students.length === 0}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                        title="同名且学号相同或缺失时合并，学号不同的同名学生会保留"
+                      >
+                        <CopyCheck className="h-3.5 w-3.5" />
+                        去重{duplicateCount > 0 ? `（${duplicateCount}）` : ''}
                       </button>
                       <button
                         type="button"
@@ -363,6 +425,16 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
                               <div className="flex flex-wrap items-center gap-2">
                                 <span className="font-medium text-slate-900">{sh.name}</span>
                                 {!sh.error && <span className="text-slate-500">{sh.count} 人</span>}
+                                {!sh.error && sh.source_columns.length > 0 && (
+                                  <span className="rounded bg-teal-50 px-1.5 py-0.5 text-[10px] text-teal-700">
+                                    姓名列 {sh.source_columns.join('、')}
+                                  </span>
+                                )}
+                                {!sh.error && sh.duplicates_removed > 0 && (
+                                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                                    去重 {sh.duplicates_removed} 人
+                                  </span>
+                                )}
                                 {sh.conflicts.length > 0 && (
                                   <span className="rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-medium text-red-700">
                                     {sh.conflicts.length} 处学号冲突
@@ -411,6 +483,9 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
                         </label>
                       </div>
                     )}
+                    {hasConflicts && !pendingImport.allowConflicts && (
+                      <p className="mt-2 text-[11px] font-medium text-red-700">请先勾选上方的学号核对确认，确认导入按钮才会启用。</p>
+                    )}
                     <div className="mt-2.5 flex justify-end gap-2">
                       <button
                         type="button"
@@ -421,7 +496,7 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
                       </button>
                       <button
                         type="button"
-                        disabled={!canConfirm}
+                        disabled={!canConfirm || importing || previewing}
                         onClick={() =>
                           void commitImportRoster(
                             pendingImport.path,
@@ -429,15 +504,45 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
                             pendingImport.allowConflicts,
                           )
                         }
-                        className="rounded-lg bg-[#0D9488] px-3 py-1 font-medium text-white hover:bg-[#0F766E] disabled:opacity-40"
+                        className="rounded-lg bg-[#0D9488] px-3 py-1 font-medium text-white hover:bg-[#0F766E] disabled:cursor-not-allowed disabled:opacity-40"
                       >
-                        确认导入
+                        {importing ? '正在导入…' : '确认导入'}
                       </button>
                     </div>
                   </div>
                 );
               })()}
 
+              {!selected.archived && (
+                <div className="mb-3 rounded-xl border border-slate-200 bg-slate-50/80 p-3">
+                  <label htmlFor="roster-paste" className="mb-1.5 block text-xs font-medium text-slate-700">一次粘贴多个姓名</label>
+                  <textarea
+                    id="roster-paste"
+                    value={pastedNames}
+                    onChange={(event) => setPastedNames(event.target.value)}
+                    onPaste={(event) => {
+                      const text = event.clipboardData.getData('text');
+                      if (text.includes('\t') || text.includes('\n')) {
+                        event.preventDefault();
+                        setStudents(appendPastedNames(students, text).students.map((student) => ({ ...student, id: student.id || '' })) as Student[]);
+                        setDirtyStudents(true);
+                        setError(null);
+                        setSaveSummary('已直接添加剪贴板中的姓名，可核对后点击「保存名单」');
+                      }
+                    }}
+                    onKeyDown={(event) => { if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); handlePasteNames(); } }}
+                    rows={2}
+                    placeholder="从微信、表格或文档复制姓名后粘贴。空格、换行、顿号和逗号都会分隔学生"
+                    className="w-full resize-y rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500"
+                  />
+                  <div className="mt-2 flex items-center justify-between gap-3">
+                    <p className="text-[11px] text-slate-500">重复姓名会合并，学号不同的同名学生会保留。⌘/Ctrl + Enter 可添加</p>
+                    <button type="button" onClick={handlePasteNames} disabled={!pastedNames.trim()} className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#0D9488] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0F766E] disabled:cursor-not-allowed disabled:opacity-40">
+                      <ClipboardPaste className="h-3.5 w-3.5" />添加粘贴名单
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="flex-1 overflow-y-auto rounded-xl border border-slate-200">
                 <table className="w-full border-collapse text-sm">
                   <thead className="sticky top-0 bg-slate-50 text-left text-xs text-slate-500">
@@ -451,7 +556,7 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
                     {students.length === 0 ? (
                       <tr>
                         <td colSpan={3} className="px-4 py-10 text-center text-xs text-slate-400">
-                          名单为空，可点击上方「导入 Excel / CSV」或「加一行」
+                          名单为空，可直接粘贴多名学生，或导入 Excel / CSV
                         </td>
                       </tr>
                     ) : (
@@ -498,13 +603,14 @@ export function ClassModal({ open, onClose, onUpdated, onNotify }: ClassModalPro
 
               {!selected.archived && dirtyStudents && (
                 <div className="mt-3 flex items-center justify-between rounded-lg bg-amber-50 px-3.5 py-2 text-xs text-amber-800">
-                  <span>名单有未保存修改</span>
+                  <span>{saveSummary || (duplicateCount ? ('名单有未保存修改，可合并 ' + duplicateCount + ' 个重复姓名') : '名单有未保存修改')}</span>
                   <button
                     type="button"
+                    disabled={saving}
                     onClick={() => void handleSaveStudents()}
-                    className="rounded-md bg-[#0D9488] px-3 py-1 font-medium text-white hover:bg-[#0F766E]"
+                    className="rounded-md bg-[#0D9488] px-3 py-1 font-medium text-white hover:bg-[#0F766E] disabled:cursor-wait disabled:opacity-60"
                   >
-                    保存名单
+                    {saving ? '正在保存…' : '保存名单'}
                   </button>
                 </div>
               )}

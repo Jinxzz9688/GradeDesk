@@ -196,6 +196,15 @@ def ordered_students(students):
     return sorted((s for s in students if s.get('number')),key=key)
 
 
+def ordered_roster_students(students):
+    """Sort a roster while retaining students whose ID number is not known yet."""
+    numbered = ordered_students(students)
+    numbered_ids = {s['id'] for s in numbered}
+    unnumbered = sorted((s for s in students if s.get('id') not in numbered_ids),
+                        key=lambda s: (s.get('name', '').casefold(), s.get('id', '')))
+    return numbered + unnumbered
+
+
 def pair_in_order(papers,students,missing,choices):
     """Keep manual selections and anonymous skips, filling the remaining papers in order."""
     fixed={value for value in choices.values() if value}
@@ -205,6 +214,54 @@ def pair_in_order(papers,students,missing,choices):
 
 NAME_HEADERS = {'姓名', '学生姓名', '名字', 'name', 'studentname'}
 NUMBER_HEADERS = {'学号', '学生学号', '学生编号', '编号', '序号', '座号', 'studentid', 'number'}
+
+
+def normalize_student_name(value):
+    return re.sub(r'\s+', '', unicodedata.normalize('NFKC', str(value or ''))).casefold()
+
+
+def dedupe_roster_students(students):
+    """Merge duplicate names when their student numbers agree or one is missing."""
+    return summarize_roster_rows(students)
+
+
+def summarize_roster_rows(students):
+    """Return merged duplicates while preserving IDs and numbered namesakes."""
+    result = []
+    positions = {}
+    removed = 0
+    for source in students:
+        student = {**source,
+                   'number': str(source.get('number') or '').strip(),
+                   'name': str(source.get('name') or '').strip()}
+        key = normalize_student_name(student['name'])
+        if not key:
+            continue
+        number_key = unicodedata.normalize('NFKC', student['number']).casefold()
+        matches = positions.get(key, [])
+        duplicate = next((idx for idx in matches
+                          if not result[idx]['number'] or not student['number']
+                          or unicodedata.normalize('NFKC', result[idx]['number']).casefold() == number_key), None)
+        if duplicate is None:
+            positions.setdefault(key, []).append(len(result))
+            result.append(student)
+            continue
+        if not result[duplicate]['number'] and student['number']:
+            result[duplicate]['number'] = student['number']
+            if student.get('id') and not result[duplicate].get('id'):
+                result[duplicate]['id'] = student['id']
+        removed += 1
+    return result, removed
+
+
+def _column_name(index):
+    """Convert a zero-based spreadsheet column index to its Excel label."""
+    label = ''
+    index += 1
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        label = chr(65 + remainder) + label
+    return label
 
 
 def cell_text(value):
@@ -220,35 +277,66 @@ def clean_header(value):
 
 
 def roster_rows(rows):
-    """Find the roster header after any title and keep IDs as text."""
+    """Find all roster columns after any title and keep IDs as text."""
+    return roster_rows_with_summary(rows)['students']
+
+
+def roster_rows_with_summary(rows):
+    """Merge adjacent roster tables, preserve valid namesakes, and report duplicates."""
     for index, row in enumerate(rows[:20]):
         labels = [clean_header(value) for value in row]
-        name_col = next((i for i, label in enumerate(labels) if label in NAME_HEADERS), None)
-        if name_col is not None:
-            number_col = next((i for i, label in enumerate(labels) if label in NUMBER_HEADERS), None)
+        name_cols = [i for i, label in enumerate(labels) if label in NAME_HEADERS]
+        if name_cols:
+            number_cols = [i for i, label in enumerate(labels) if label in NUMBER_HEADERS]
             break
     else:
         raise ValueError('没有找到「姓名」列。请选正确的工作表或用导入模板。')
 
-    students, numbers = [], {}
-    for line, row in enumerate(rows[index + 1:], index + 2):
-        name = cell_text(row[name_col]) if name_col < len(row) else ''
-        number = cell_text(row[number_col]) if number_col is not None and number_col < len(row) else ''
-        if not name and not number:
-            continue
-        if not name:
-            raise ValueError(f'第 {line} 行有学号但缺少姓名。')
-        if name.startswith('=') or number.startswith('='):
-            raise ValueError(f'第 {line} 行为公式。请把姓名和学号粘贴为值。')
-        key = unicodedata.normalize('NFKC', number).casefold()
-        if number and key in numbers:
-            raise ValueError(f'第 {line} 行与第 {numbers[key]} 行的学号重复。')
-        if number:
-            numbers[key] = line
-        students.append({'number': number, 'name': name})
+    number_for_name = {}
+    for number_col in number_cols:
+        candidates = [name_col for name_col in name_cols if name_col > number_col]
+        if candidates:
+            nearest_name = min(candidates, key=lambda col: col - number_col)
+            current = number_for_name.get(nearest_name)
+            if current is None or nearest_name - number_col < nearest_name - current:
+                number_for_name[nearest_name] = number_col
+
+    incoming = []
+    number_owners = {}
+    duplicates_removed = 0
+    for name_col in name_cols:
+        column_students = []
+        for line, row in enumerate(rows[index + 1:], index + 2):
+            name = cell_text(row[name_col]) if name_col < len(row) else ''
+            number_col = number_for_name.get(name_col)
+            number = cell_text(row[number_col]) if number_col is not None and number_col < len(row) else ''
+            if not name and not number:
+                continue
+            if not name:
+                raise ValueError(f'第 {line} 行有学号但缺少姓名。')
+            if name.startswith('=') or number.startswith('='):
+                raise ValueError(f'第 {line} 行为公式。请把姓名和学号粘贴为值。')
+            if number:
+                number_key = unicodedata.normalize('NFKC', number).casefold()
+                owner = number_owners.get(number_key)
+                name_key = normalize_student_name(name)
+                if owner and owner[0] != name_key:
+                    raise ValueError(f'学号重复：{number}（第 {owner[1]} 行与第 {line} 行）')
+                number_owners.setdefault(number_key, (name_key, line))
+            column_students.append({'number': number, 'name': name})
+        column_students, removed_in_column = dedupe_roster_students(column_students)
+        duplicates_removed += removed_in_column
+        incoming.extend(column_students)
+
+    students, removed_across_columns = summarize_roster_rows(incoming)
+    duplicates_removed += removed_across_columns
     if not students:
         raise ValueError('没有找到学生。请填写姓名后重新导入。')
-    return students
+    return {
+        'students': students,
+        'duplicates_removed': duplicates_removed,
+        'source_columns': [_column_name(col) for col in name_cols],
+    }
 
 
 def read_roster(path):

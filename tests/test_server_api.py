@@ -101,6 +101,48 @@ class LocalBackendTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(imported['count'], 2)
         self.assertEqual([s['name'] for s in imported['students']], ['张三', '李四'])
+        self.assertEqual(imported['source_columns'], ['B'])
+
+        from openpyxl import Workbook
+        xlsx_path = Path(self.tmp.name) / 'side_by_side_rosters.xlsx'
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = '五年级1班'
+        for row in ([None, '姓名', None, None, None, None, '姓名'],
+                    [None, '示例甲', None, None, None, None, '示例乙'],
+                    [None, '示例丙', None, None, None, None, '示例甲']):
+            sheet.append(row)
+        workbook.save(xlsx_path)
+        workbook.close()
+        status, preview = _http_json(
+            self.base_url, f'/api/classes/{cid}/preview-roster',
+            method='POST', token=self.token, body={'path': str(xlsx_path)},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(preview['sheets'][0]['source_columns'], ['B', 'G'])
+        self.assertEqual(preview['sheets'][0]['count'], 3)
+        self.assertEqual(preview['sheets'][0]['duplicates_removed'], 1)
+        status, merged = _http_json(
+            self.base_url, f'/api/classes/{cid}/import-roster',
+            method='POST', token=self.token,
+            body={'path': str(xlsx_path), 'sheet_name': '五年级1班'},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(merged['count'], 3)
+        self.assertEqual(merged['duplicates_removed'], 1)
+        self.assertEqual({s['name'] for s in merged['students']}, {'示例甲', '示例乙', '示例丙'})
+
+        status, saved = _http_json(
+            self.base_url, f'/api/classes/{cid}/students',
+            method='PUT', token=self.token,
+            body={'students': [{'id': '', 'number': '', 'name': '未编号学生'}]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual([s['name'] for s in saved['students']], ['未编号学生'])
+        status, listed = _http_json(self.base_url, '/api/classes', token=self.token)
+        self.assertEqual(status, 200)
+        current = next(item for item in listed['items'] if item['id'] == cid)
+        self.assertEqual([s['name'] for s in current['students']], ['未编号学生'])
 
         status, renamed = _http_json(self.base_url, f'/api/classes/{cid}', method='PATCH', token=self.token, body={'name': '五年级一班'})
         self.assertEqual(status, 200)
@@ -749,6 +791,8 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(len(prev['sheets']), 2)
         sheet2 = next(sh for sh in prev['sheets'] if sh['name'] == '三年级2班')
         self.assertEqual(sheet2['count'], 2)
+        self.assertEqual(sheet2['source_columns'], ['B'])
+        self.assertEqual(sheet2['duplicates_removed'], 0)
         self.assertEqual(len(sheet2['conflicts']), 1)
         self.assertEqual(sheet2['conflicts'][0]['previous_name'], '原学生')
         self.assertEqual(sheet2['conflicts'][0]['incoming_name'], '乙同学')
