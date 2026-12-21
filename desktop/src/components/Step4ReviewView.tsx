@@ -468,7 +468,7 @@ export function Step4ReviewView({
               type="button"
               onClick={() => setMode('fast')}
               className={`inline-flex items-center gap-1 rounded-md px-3 py-1 font-medium transition ${
-                mode === 'fast' ? 'bg-[#0D9488] text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                mode === 'fast' ? 'bg-[#0071EC] text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <Zap className="h-3.5 w-3.5" />
@@ -531,7 +531,7 @@ export function Step4ReviewView({
           <button
             type="button"
             onClick={() => onGoStep(4)}
-            className="inline-flex items-center gap-1 rounded-lg bg-[#0E232B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45]"
+            className="inline-flex items-center gap-1 rounded-lg bg-[#1D1D1F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45]"
           >
             第 5 步打印与讲评
             <ArrowRight className="h-3.5 w-3.5" />
@@ -551,7 +551,7 @@ export function Step4ReviewView({
           <button
             type="button"
             onClick={() => onGoStep(2)}
-            className="mt-1 rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white hover:bg-[#0F766E]"
+            className="mt-1 rounded-lg bg-[#0071EC] px-4 py-2 text-sm font-medium text-white hover:bg-[#0062CE]"
           >
             返回第 3 步批改
           </button>
@@ -577,7 +577,7 @@ export function Step4ReviewView({
                 <button
                   type="button"
                   onClick={() => onGoStep(4)}
-                  className="rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white hover:bg-[#0F766E]"
+                  className="rounded-lg bg-[#0071EC] px-4 py-2 text-sm font-medium text-white hover:bg-[#0062CE]"
                 >
                   前往第 5 步打印与讲评
                 </button>
@@ -606,7 +606,7 @@ export function Step4ReviewView({
                   </button>
                 </div>
 
-                <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#DCE3E8]/60 p-4">
+                <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#E8E8ED]/60 p-4">
                   <FastCropPreview
                     src={reviewMediaUrl(backend, currentFastIssue.run_index, currentFastIssue.page, mediaVer)}
                     crop={currentFastIssue.crop_rect}
@@ -731,7 +731,7 @@ export function Step4ReviewView({
                     type="button"
                     onClick={() => setSide(s)}
                     className={`rounded-md px-2.5 py-1 font-medium ${
-                      side === s ? 'bg-[#0E232B] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      side === s ? 'bg-[#1D1D1F] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                     }`}
                   >
                     {s === 1 ? '正面' : s === 2 ? '背面' : `第 ${s} 面`}
@@ -783,7 +783,7 @@ export function Step4ReviewView({
           </div>
 
           {/* Center: Draggable Annotation Canvas */}
-          <div className="flex min-w-0 flex-1 flex-col bg-[#DCE3E8]/70">
+          <div className="flex min-w-0 flex-1 flex-col bg-[#E8E8ED]/70">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-1.5 text-xs">
               <div className="flex items-center gap-2 text-slate-600">
                 <span>提示：可直接拖动红勾/红圈调整批注位置</span>
@@ -792,7 +792,7 @@ export function Step4ReviewView({
                   disabled={!selectedItem}
                   onClick={() => setPlaceMode((v) => !v)}
                   className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
-                    placeMode ? 'bg-[#0D9488] text-white' : 'bg-white text-slate-700 hover:bg-slate-100'
+                    placeMode ? 'bg-[#0071EC] text-white' : 'bg-white text-slate-700 hover:bg-slate-100'
                   }`}
                 >
                   <Crosshair className="h-3.5 w-3.5" />
@@ -1088,7 +1088,7 @@ function FastCropPreview({
         ctx.strokeRect(bx, by, bw, bh);
         ctx.restore();
       };
-      drawBox(targetBox, '#0D9488', true);
+      drawBox(targetBox, '#0071EC', true);
       drawBox(markBox, '#DD8500', false);
     };
     img.src = src;

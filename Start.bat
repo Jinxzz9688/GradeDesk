@@ -5,6 +5,7 @@ if not exist ".venv\Scripts\python.exe" (
   echo First run: Python 3.12 is required. Creating local environment...
   py -3.12 -m venv .venv 2>nul
   if errorlevel 1 py -3.11 -m venv .venv 2>nul
+  if errorlevel 1 python -m venv .venv 2>nul
   if not exist ".venv\Scripts\python.exe" (
     echo Please install Python 3.12 from https://www.python.org/downloads/windows/
     pause

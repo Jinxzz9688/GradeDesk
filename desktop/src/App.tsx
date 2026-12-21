@@ -233,10 +233,10 @@ export default function App() {
 
   if (stopped) {
     return (
-      <div className="flex h-full items-center justify-center bg-[#F6F8FA] p-8">
-        <div className="max-w-md rounded-2xl border border-slate-200 bg-white p-7 text-center shadow-lg">
-          <h1 className="text-base font-semibold text-slate-900">纸羽本地服务已安全退出</h1>
-          <p className="mt-2.5 text-sm text-slate-600">当前进度与草稿已保存，你可以直接关闭此窗口。</p>
+      <div className="flex h-full items-center justify-center bg-[#F2F2F7] p-8">
+        <div className="apple-card max-w-md p-7 text-center">
+          <h1 className="text-[17px] font-semibold tracking-tight text-[#1D1D1F]">纸羽本地服务已安全退出</h1>
+          <p className="mt-2 text-[13.5px] text-[rgba(60,60,67,0.75)]">当前进度与草稿已保存，你可以直接关闭此窗口。</p>
         </div>
       </div>
     );
@@ -244,21 +244,21 @@ export default function App() {
 
   if (bootError) {
     return (
-      <div className="flex h-full items-center justify-center bg-[#F6F8FA] p-8">
-        <div className="max-w-lg rounded-2xl border border-red-200 bg-white p-7 shadow-lg">
-          <div className="flex items-center gap-2.5 text-red-600">
+      <div className="flex h-full items-center justify-center bg-[#F2F2F7] p-8">
+        <div className="apple-card max-w-lg p-7">
+          <div className="flex items-center gap-2.5 text-[#C41E14]">
             <AlertCircle className="h-5 w-5" />
-            <h1 className="text-base font-semibold">无法连接本地 Python 核心引擎</h1>
+            <h1 className="text-[17px] font-semibold tracking-tight">无法连接本地 Python 核心引擎</h1>
           </div>
-          <p className="mt-3 text-sm leading-relaxed text-slate-600">{bootError}</p>
-          <p className="mt-2 text-xs text-slate-500">
+          <p className="mt-3 text-[13.5px] leading-relaxed text-[#1D1D1F]">{bootError}</p>
+          <p className="mt-2 text-xs text-[rgba(60,60,67,0.75)]">
             如持续无法启动，请检查本机日志目录（macOS: ~/.cache/GradeDesk/logs，Windows: %LOCALAPPDATA%\GradeDesk\logs）。
           </p>
           <div className="mt-5 flex flex-wrap items-center gap-2.5">
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white hover:bg-[#0F766E]"
+              className="apple-btn-prominent px-4 py-2 text-sm"
             >
               重试连接
             </button>
@@ -270,9 +270,9 @@ export default function App() {
 
   if (!state || !info || !backend) {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-3 bg-[#F6F8FA] text-slate-500">
-        <Loader2 className="h-7 w-7 animate-spin text-[#0D9488]" />
-        <p className="text-sm">正在启动纸羽本地核心引擎…</p>
+      <div className="flex h-full flex-col items-center justify-center gap-3 bg-[#F2F2F7] text-[rgba(60,60,67,0.75)]">
+        <Loader2 className="h-7 w-7 animate-spin text-[#0071EC]" />
+        <p className="text-[13.5px] font-medium">正在启动纸羽本地核心引擎…</p>
       </div>
     );
   }
@@ -286,34 +286,39 @@ export default function App() {
         : '未保存';
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-[#F6F8FA]">
-      {/* Dark Brand Sidebar */}
-      <aside className="flex w-[224px] shrink-0 flex-col bg-[#0E232B] text-[#D8E6E9] select-none">
-        <div className="flex items-center gap-2.5 px-4 pt-5 pb-4">
-          <img src="./logo.png" alt="纸羽" className="h-9 w-9 rounded-lg object-cover shadow-xs" />
+    <div className="flex h-full w-full overflow-hidden bg-[#F2F2F7]">
+      {/* Apple macOS Translucent Sidebar (sidebars.md & liquid-glass.md) */}
+      <aside className="apple-sidebar flex w-[236px] shrink-0 flex-col text-[#1D1D1F] select-none">
+        <div className="flex items-center gap-3 px-4 pt-5 pb-3.5">
+          <img
+            src="./logo.png"
+            alt="纸羽"
+            className="h-9 w-9 rounded-[10px] border border-black/[0.06] object-cover shadow-xs"
+          />
           <div className="min-w-0">
-            <div className="truncate text-sm font-bold tracking-wide text-white">纸羽 · GradeDesk</div>
-            <div className="text-[11px] text-[#9AB2B8]">3.0 · 本地工作台</div>
+            <div className="truncate text-[14px] font-semibold tracking-tight text-[#1D1D1F]">纸羽 · GradeDesk</div>
+            <div className="text-[11px] font-medium text-[rgba(60,60,67,0.75)]">3.0 · 智能阅卷工作台</div>
           </div>
         </div>
 
-        <div className="mx-3 h-px bg-[#18333B]" />
+        <div className="mx-3.5 h-[0.5px] bg-black/[0.08]" />
 
-        <nav className="flex-1 space-y-1 overflow-y-auto px-2.5 py-3">
+        <nav className="flex-1 space-y-0.5 overflow-y-auto px-2.5 py-3" aria-label="主导航">
           <button
             type="button"
             onClick={() => setView('home')}
-            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition ${
+            aria-current={view === 'home' ? 'page' : undefined}
+            className={`flex w-full items-center gap-2.5 rounded-[10px] px-3 py-2 text-[13.5px] transition ${
               view === 'home'
-                ? 'bg-[#163F45] text-white'
-                : 'text-[#D8E6E9] hover:bg-[#18333B] hover:text-white'
+                ? 'bg-[rgba(0,113,236,0.12)] font-semibold text-[#005BBF]'
+                : 'font-normal text-[#1D1D1F] hover:bg-black/[0.05]'
             }`}
           >
-            <Home className="h-4 w-4 text-teal-400" />
+            <Home className={`h-4 w-4 shrink-0 ${view === 'home' ? 'text-[#0071EC]' : 'text-[rgba(60,60,67,0.68)]'}`} />
             作业首页
           </button>
 
-          <div className="pt-2 pb-1 px-3 text-[11px] font-medium uppercase tracking-wider text-[#7A959C]">
+          <div className="pt-3.5 pb-1.5 px-3 text-[11px] font-semibold tracking-wide text-[rgba(60,60,67,0.68)]">
             批改流程
           </div>
 
@@ -326,26 +331,27 @@ export default function App() {
                 key={name}
                 type="button"
                 onClick={() => setView(idx)}
-                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm transition ${
+                aria-current={active ? 'page' : undefined}
+                className={`flex w-full items-center justify-between rounded-[10px] px-3 py-2 text-[13.5px] transition ${
                   active
-                    ? 'bg-[#163F45] font-medium text-white'
-                    : 'text-[#D8E6E9] hover:bg-[#18333B] hover:text-white'
+                    ? 'bg-[rgba(0,113,236,0.12)] font-semibold text-[#005BBF]'
+                    : 'font-normal text-[#1D1D1F] hover:bg-black/[0.05]'
                 }`}
               >
                 <span className="flex items-center gap-2.5 truncate">
                   {stepStatus === '已完成' ? (
-                    <Check className="h-3.5 w-3.5 shrink-0 text-teal-400" />
+                    <Check className="h-3.5 w-3.5 shrink-0 text-[#1E8E3E]" />
                   ) : stepStatus === '进行中' ? (
-                    <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#D99B4E]" />
+                    <span className="h-2 w-2 shrink-0 rounded-full bg-[#D97706]" />
                   ) : (
-                    <Circle className="h-3 w-3 shrink-0 text-[#657D83]" />
+                    <Circle className="h-3 w-3 shrink-0 text-[rgba(60,60,67,0.38)]" />
                   )}
                   <span className="truncate">
-                    {idx + 1} &nbsp;{name}
+                    {idx + 1}. {name}
                   </span>
                 </span>
                 {pending > 0 && (
-                  <span className="ml-2 rounded-full bg-[#FEF3C7] px-1.5 py-0.5 font-mono text-[11px] font-bold text-[#854D0E]">
+                  <span className="ml-2 rounded-full bg-[#FFF4E0] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#9A5B00]">
                     {pending}
                   </span>
                 )}
@@ -354,46 +360,49 @@ export default function App() {
           })}
         </nav>
 
-        <div className="space-y-1 border-t border-[#18333B] p-2.5">
+        <div className="space-y-0.5 border-t border-black/[0.08] p-2.5">
+          <div className="px-3 pb-1 pt-0.5 text-[11px] font-semibold tracking-wide text-[rgba(60,60,67,0.68)]">
+            工具与设置
+          </div>
           <button
             type="button"
             onClick={() => setClassesOpen(true)}
-            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#D8E6E9] transition hover:bg-[#18333B] hover:text-white"
+            className="flex w-full items-center gap-2.5 rounded-[10px] px-3 py-1.5 text-[13px] text-[#1D1D1F] transition hover:bg-black/[0.05]"
           >
-            <Users className="h-4 w-4 text-[#9AB2B8]" />
+            <Users className="h-4 w-4 text-[rgba(60,60,67,0.68)]" />
             班级与花名册
           </button>
           <button
             type="button"
             onClick={() => setLearningOpen(true)}
-            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#D8E6E9] transition hover:bg-[#18333B] hover:text-white"
+            className="flex w-full items-center gap-2.5 rounded-[10px] px-3 py-1.5 text-[13px] text-[#1D1D1F] transition hover:bg-black/[0.05]"
           >
-            <GraduationCap className="h-4 w-4 text-[#9AB2B8]" />
+            <GraduationCap className="h-4 w-4 text-[rgba(60,60,67,0.68)]" />
             班级讲评与学情
           </button>
           <button
             type="button"
             onClick={() => setEquipmentOpen(true)}
-            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#D8E6E9] transition hover:bg-[#18333B] hover:text-white"
+            className="flex w-full items-center gap-2.5 rounded-[10px] px-3 py-1.5 text-[13px] text-[#1D1D1F] transition hover:bg-black/[0.05]"
           >
-            <Settings className="h-4 w-4 text-[#9AB2B8]" />
+            <Settings className="h-4 w-4 text-[rgba(60,60,67,0.68)]" />
             设备与样式设置
           </button>
           <button
             type="button"
             onClick={() => setLogsOpen(true)}
-            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#D8E6E9] transition hover:bg-[#18333B] hover:text-white"
+            className="flex w-full items-center gap-2.5 rounded-[10px] px-3 py-1.5 text-[13px] text-[#1D1D1F] transition hover:bg-black/[0.05]"
           >
-            <FileText className="h-4 w-4 text-[#9AB2B8]" />
+            <FileText className="h-4 w-4 text-[rgba(60,60,67,0.68)]" />
             运行日志与诊断
           </button>
           <button
             type="button"
             disabled={busy}
             onClick={() => void handleShutdown()}
-            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#D8E6E9] transition hover:bg-[#18333B] hover:text-white disabled:opacity-50"
+            className="flex w-full items-center gap-2.5 rounded-[10px] px-3 py-1.5 text-[13px] text-[#1D1D1F] transition hover:bg-black/[0.05] disabled:opacity-50"
           >
-            <Power className="h-4 w-4 text-[#9AB2B8]" />
+            <Power className="h-4 w-4 text-[rgba(60,60,67,0.68)]" />
             安全退出服务
           </button>
         </div>
@@ -401,26 +410,26 @@ export default function App() {
 
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top Header Bar */}
-        <header className="flex h-14 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-5">
+        {/* Apple Liquid Glass Floating Toolbar (toolbars.md & liquid-glass.md) */}
+        <header className="apple-toolbar z-10 flex h-[52px] shrink-0 items-center justify-between px-5">
           <div className="flex min-w-0 items-center gap-3">
-            <span className="truncate text-sm font-semibold text-slate-900">{state.project.name}</span>
+            <span className="truncate text-[14px] font-semibold tracking-tight text-[#1D1D1F]">{state.project.name}</span>
             <span
-              className={`inline-flex items-center gap-1.5 text-xs ${
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium ${
                 state.project.dirty
-                  ? 'text-amber-700'
+                  ? 'bg-[#FFF5E5] text-[#9A5B00]'
                   : state.project.path
-                    ? 'text-teal-700'
-                    : 'text-slate-400'
+                    ? 'bg-[#EAF8EE] text-[#156F33]'
+                    : 'bg-black/[0.05] text-[rgba(60,60,67,0.75)]'
               }`}
             >
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
                   state.project.dirty
-                    ? 'bg-amber-500'
+                    ? 'bg-[#D97706]'
                     : state.project.path
-                      ? 'bg-teal-500'
-                      : 'bg-slate-300'
+                      ? 'bg-[#1E8E3E]'
+                      : 'bg-[rgba(60,60,67,0.45)]'
                 }`}
               />
               {saveLabel}
@@ -432,27 +441,27 @@ export default function App() {
               type="button"
               disabled={busy}
               onClick={() => void handleOpenPicker()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+              className="apple-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs disabled:opacity-50"
             >
-              <FolderOpen className="h-3.5 w-3.5" />
+              <FolderOpen className="h-3.5 w-3.5 text-[rgba(60,60,67,0.75)]" />
               打开
             </button>
             <button
               type="button"
               disabled={busy}
               onClick={() => void handleSave(false)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+              className="apple-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs disabled:opacity-50"
             >
-              <Save className="h-3.5 w-3.5" />
+              <Save className="h-3.5 w-3.5 text-[rgba(60,60,67,0.75)]" />
               保存
             </button>
             <button
               type="button"
               disabled={busy}
               onClick={() => void handleSave(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+              className="apple-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs disabled:opacity-50"
             >
-              <SaveAll className="h-3.5 w-3.5" />
+              <SaveAll className="h-3.5 w-3.5 text-[rgba(60,60,67,0.75)]" />
               另存为
             </button>
 
@@ -464,25 +473,25 @@ export default function App() {
                   ? `当前快速链路：${state.route_summary.fast_label}`
                   : '点击配置 AI 模型与工序路由'
               }
-              className={`ml-1 inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
+              className={`ml-1 inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition ${
                 state.model_configured
-                  ? 'bg-[#E6F5F2] text-[#0F766E] hover:bg-teal-100'
-                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  ? 'bg-[rgba(0,113,236,0.11)] text-[#0062CE] hover:bg-[rgba(0,113,236,0.17)]'
+                  : 'bg-black/[0.06] text-[rgba(60,60,67,0.75)] hover:bg-black/[0.10]'
               }`}
             >
               <Sparkles className="h-3.5 w-3.5" />
               <span>
                 {state.model_configured
                   ? `${state.route_summary?.active_vendor_name || '模型'} 已就绪`
-                  : '模型未配置'}
+                  : '配置模型'}
               </span>
               {state.model_configured && state.route_summary?.heterogeneous && (
-                <span className="rounded-full bg-indigo-100 px-1.5 py-0.2 text-[10px] font-semibold text-indigo-700">
+                <span className="rounded-full bg-[#EEF2FF] px-1.5 py-0.2 text-[10px] font-semibold text-[#3730A3]">
                   异构
                 </span>
               )}
               {state.model_configured && state.route_summary?.local_only && (
-                <span className="rounded-full bg-emerald-100 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-700">
+                <span className="rounded-full bg-[#EAF8EE] px-1.5 py-0.2 text-[10px] font-semibold text-[#156F33]">
                   离线
                 </span>
               )}
@@ -557,9 +566,9 @@ export default function App() {
         </main>
 
         {/* Status Footer */}
-        <footer className="flex h-8 shrink-0 items-center justify-between border-t border-slate-200 bg-white px-5 text-xs text-slate-400">
-          <span>{toast ?? '就绪'}</span>
-          <span className="font-mono">
+        <footer className="apple-footer flex h-7 shrink-0 items-center justify-between px-5 text-[11.5px] text-[rgba(60,60,67,0.75)]">
+          <span className="truncate font-medium">{toast ?? '就绪'}</span>
+          <span className="font-mono text-[11px]">
             {backend.url.replace('http://', '')} · {state.project.paper[0]}×{state.project.paper[1]}mm
           </span>
         </footer>
@@ -641,7 +650,7 @@ export default function App() {
                 setConflict(null);
                 void handleSave(true);
               }}
-              className="rounded-lg bg-[#0D9488] px-3.5 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+              className="apple-btn-prominent px-3.5 py-1.5 text-sm disabled:opacity-50"
             >
               另存为当前版本
             </button>

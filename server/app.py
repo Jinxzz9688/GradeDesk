@@ -107,6 +107,7 @@ class SetupOptionsBody(BaseModel):
     teacher_answers: bool | None = None
     instructions: str | None = None
     paper: Any = None
+    subject_key: str | None = None
 
 
 class AnalyzeBody(BaseModel):
@@ -612,7 +613,12 @@ def create_app(
             teacher_answers=body.teacher_answers,
             instructions=body.instructions,
             paper=body.paper,card_mode=body.card_mode,pasted=body.pasted,
+            subject_key=body.subject_key,
         ))
+
+    @app.post('/api/setup/subject-import')
+    def setup_subject_import(body: OpenPathBody):
+        return _run(lambda: wf.import_subject_pack(session, body.path))
 
     @app.post('/api/setup/analyze')
     def setup_analyze(body: AnalyzeBody):

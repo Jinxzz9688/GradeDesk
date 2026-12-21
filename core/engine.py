@@ -6,6 +6,9 @@ from PIL import Image, ImageOps
 from core.marks import CHECK_VERDICTS, DECIDED, init_mark,check_points,partial_slash_points,valid_box
 
 PROVIDERS = {
+ 'Google Gemini 3.8 Flash': ('https://generativelanguage.googleapis.com/v1beta/openai','gemini-3.8-flash'),
+ 'Google Gemini 3.5 Flash-Lite': ('https://generativelanguage.googleapis.com/v1beta/openai','gemini-3.5-flash-lite'),
+ 'Google Gemini 4 Neon': ('https://generativelanguage.googleapis.com/v1beta/openai','gemini-4-neon'),
  '智谱 GLM 视觉': ('https://open.bigmodel.cn/api/paas/v4','glm-4.6v-flash'),
  '月之暗面 Kimi 视觉': ('https://api.moonshot.cn/v1','kimi-k2.5'),
  '百度千帆 文心视觉': ('https://qianfan.baidubce.com/v2','ernie-4.5-vl-28b-a3b'),
@@ -263,6 +266,10 @@ def _call_model_network(config,prompt,pages):
   # 千问兼容接口支持JSON Mode；配合SYSTEM中的“仅输出JSON对象”约束。
   body['response_format']={'type':'json_object'}
   body['enable_thinking']=not disable_thinking
+ elif provider.startswith('Google Gemini') or 'generativelanguage.googleapis.com' in endpoint:
+  # Gemini OpenAI兼容接口支持JSON Mode与low思考档位（Gemini 3/4不支持完全关闭思考）。
+  body['response_format']={'type':'json_object'}
+  body['reasoning_effort']='low'
  raw=json.dumps(body).encode()
  if len(raw)>40*1024*1024:raise ValueError('请求图片过大，请减少页数')
  headers={'Content-Type':'application/json'}
@@ -416,7 +423,7 @@ def answer_reason(q):
  if not reasons and not q.get('confirmed'):reasons.append('答案可用，可批量确认')
  return '；'.join(reasons) or '已确认'
 
-READ_PROMPT += "\n以当前学生扫描整图（包含白边）为坐标基准。学生自行修改、划掉、擦除后的答案：只转录并判断清楚保留的最终答案，不因存在修改痕迹而设uncertain=true。只有两个或多个答案都未取消、无法确定最终答案，或最终文字确实无法辨认时才待审核。教师红笔不算学生最终答案。answer_bbox只圈最终保留的学生书写，选择题应定位括号里写的字母，不定位题干横线。必须逐项返回answer_bbox、number_bbox、is_blank，无法定位返回null。"
+READ_PROMPT += "\n以当前学生扫描整图（包含白边）为坐标基准。中文汉字与汉语拼音必须照学生原笔迹忠实转录，保留错别字、漏笔多笔、偏旁误写、生造词及实际标调，严禁按词语惯性自动纠错脑补。学生自行修改、划掉、擦除后的答案：只转录并判断清楚保留的最终答案，不因存在修改痕迹而设uncertain=true。只有两个或多个答案都未取消、无法确定最终答案，或最终文字确实无法辨认时才待审核。教师红笔不算学生最终答案。answer_bbox只圈最终保留的学生书写，选择题应定位括号里写的字母，不定位题干横线。必须逐项返回answer_bbox、number_bbox、is_blank，无法定位返回null。"
 
 # v0.8: automatic template layout is advisory, not a manual prerequisite.
 ANSWER_PROMPT += '\n同时自动定位：每题write_box为允许学生书写的完整答题空间（排除题干），bbox与write_box一致；number_bbox为紧致题号框。均为模板整页0到1坐标。不确定填null，不能因此阻断答案生成。无需教师逐题画框。'

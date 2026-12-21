@@ -119,7 +119,7 @@ export function LogsModal({ open, onClose, onNotify }: LogsModalProps) {
               type="button"
               disabled={busy}
               onClick={() => void handleExport()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0D9488] px-3.5 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0071EC] px-3.5 py-1.5 text-sm font-medium text-white hover:bg-[#0062CE] disabled:opacity-50"
             >
               <Download className="h-4 w-4" />
               导出诊断 (.txt)
@@ -160,7 +160,7 @@ export function LogsModal({ open, onClose, onNotify }: LogsModalProps) {
               onClick={() => setTab('backend')}
               className={`border-b-2 px-3 py-1.5 text-xs font-medium transition ${
                 tab === 'backend' || !hasLauncherLog
-                  ? 'border-[#0D9488] text-[#0F766E]'
+                  ? 'border-[#0071EC] text-[#0062CE]'
                   : 'border-transparent text-slate-500 hover:text-slate-700'
               }`}
             >
@@ -172,7 +172,7 @@ export function LogsModal({ open, onClose, onNotify }: LogsModalProps) {
                 onClick={() => setTab('launcher')}
                 className={`border-b-2 px-3 py-1.5 text-xs font-medium transition ${
                   tab === 'launcher'
-                    ? 'border-[#0D9488] text-[#0F766E]'
+                    ? 'border-[#0071EC] text-[#0062CE]'
                     : 'border-transparent text-slate-500 hover:text-slate-700'
                 }`}
               >

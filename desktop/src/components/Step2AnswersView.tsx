@@ -319,7 +319,7 @@ export function Step2AnswersView({
             type="button"
             disabled={saving || totalCount === 0}
             onClick={() => void handleApproveLayout()}
-            className="inline-flex items-center gap-1 rounded-lg bg-[#0D9488] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-lg bg-[#0071EC] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0062CE] disabled:opacity-50"
           >
             <ShieldCheck className="h-3.5 w-3.5" />
             确认全部题框
@@ -327,7 +327,7 @@ export function Step2AnswersView({
           <button
             type="button"
             onClick={() => onGoStep(2)}
-            className="inline-flex items-center gap-1 rounded-lg bg-[#0E232B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45]"
+            className="inline-flex items-center gap-1 rounded-lg bg-[#1D1D1F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45]"
           >
             第 3 步批改
             <ArrowRight className="h-3.5 w-3.5" />
@@ -362,7 +362,7 @@ export function Step2AnswersView({
                   type="button"
                   onClick={() => setFilter(key as 'all' | 'pending' | 'context')}
                   className={`flex-1 rounded-md py-1 text-[11px] font-medium transition ${
-                    filter === key ? 'bg-[#0E232B] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    filter === key ? 'bg-[#1D1D1F] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
                 >
                   {label}
@@ -416,7 +416,7 @@ export function Step2AnswersView({
         </div>
 
         {/* Center: Interactive Canvas */}
-        <div className="flex min-w-0 flex-1 flex-col bg-[#DCE3E8]/70">
+        <div className="flex min-w-0 flex-1 flex-col bg-[#E8E8ED]/70">
           {/* Canvas Sub-toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs">
             <div className="flex items-center gap-1.5">
@@ -426,7 +426,7 @@ export function Step2AnswersView({
                   type="button"
                   onClick={() => setPage(i + 1)}
                   className={`rounded-md px-2.5 py-1 font-medium transition ${
-                    page === i + 1 ? 'bg-[#0E232B] text-white' : 'bg-white text-slate-600 hover:bg-slate-100'
+                    page === i + 1 ? 'bg-[#1D1D1F] text-white' : 'bg-white text-slate-600 hover:bg-slate-100'
                   }`}
                 >
                   第 {i + 1} 面
@@ -448,7 +448,7 @@ export function Step2AnswersView({
                     onClick={() => setTool(id as ToolMode)}
                     className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
                       tool === id
-                        ? 'bg-[#0D9488] text-white shadow-2xs'
+                        ? 'bg-[#0071EC] text-white shadow-2xs'
                         : 'bg-white text-slate-600 hover:bg-slate-100'
                     }`}
                   >
@@ -543,7 +543,7 @@ export function Step2AnswersView({
                               width={(q.write_box[2] - q.write_box[0]) * 1000}
                               height={(q.write_box[3] - q.write_box[1]) * 1000}
                               fill={isSel ? 'rgba(13, 148, 136, 0.18)' : 'rgba(13, 148, 136, 0.06)'}
-                              stroke={isSel ? '#0D9488' : 'rgba(13, 148, 136, 0.6)'}
+                              stroke={isSel ? '#0071EC' : 'rgba(0, 113, 236, 0.62)'}
                               strokeWidth={isSel ? 3.5 : 1.8}
                               vectorEffect="non-scaling-stroke"
                               className={tool === 'select' ? 'pointer-events-auto cursor-pointer' : ''}
@@ -575,7 +575,7 @@ export function Step2AnswersView({
                         width={(previewBox[2] - previewBox[0]) * 1000}
                         height={(previewBox[3] - previewBox[1]) * 1000}
                         fill={tool === 'draw_number' ? 'rgba(217, 119, 6, 0.25)' : 'rgba(13, 148, 136, 0.25)'}
-                        stroke={tool === 'draw_number' ? '#D97706' : '#0D9488'}
+                        stroke={tool === 'draw_number' ? '#D97706' : '#0071EC'}
                         strokeDasharray="6 4"
                         strokeWidth={2.5}
                         vectorEffect="non-scaling-stroke"
@@ -599,8 +599,8 @@ export function Step2AnswersView({
                         }}
                         className={`absolute rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none shadow-2xs transition ${
                           isSel
-                            ? 'z-20 bg-[#0D9488] text-white'
-                            : 'z-10 bg-slate-800/75 text-white hover:bg-[#0D9488]'
+                            ? 'z-20 bg-[#0071EC] text-white'
+                            : 'z-10 bg-slate-800/75 text-white hover:bg-[#0071EC]'
                         } ${tool !== 'select' ? 'pointer-events-none' : ''}`}
                       >
                         {q.label || q.id}
@@ -722,7 +722,7 @@ export function Step2AnswersView({
                   type="checkbox"
                   checked={Boolean(draft.needs_context)}
                   onChange={(e) => setDraft({ ...draft, needs_context: e.target.checked })}
-                  className="accent-[#0D9488]"
+                  className="accent-[#0071EC]"
                 />
                 仍缺少必要资料（勾选时不可确认）
               </label>
@@ -732,7 +732,7 @@ export function Step2AnswersView({
                   type="button"
                   disabled={saving}
                   onClick={() => void handleSaveQuestion(true)}
-                  className="w-full rounded-lg bg-[#0D9488] py-2 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+                  className="w-full rounded-lg bg-[#0071EC] py-2 text-sm font-medium text-white hover:bg-[#0062CE] disabled:opacity-50"
                 >
                   保存并确认此题
                 </button>

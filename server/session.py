@@ -42,7 +42,8 @@ from core.grading_modes import (
     connections as mode_connections,
 )
 from core.image_store import image_bytes
-from core.local_preferences import LocalPreferences, MODEL_FIELDS
+from core.local_preferences import LocalPreferences, MODEL_FIELDS, _read_dict
+from core.subjects import BUILTINS as SUBJECT_BUILTINS, list_packs as list_subject_packs, title as subject_title, validate as validate_subject_pack
 from core.marks import STYLES as CHECK_STYLES, mark_options
 from core.model_registry import (
     CATALOG_BY_ID,
@@ -146,6 +147,25 @@ class WorkspaceSession:
         self.equipment = equipment_preferences(self.local_preferences)
         self.project.setdefault('settings', {})['paper'] = self.equipment['paper'][:]
         self.mark_options = self.local_preferences.marks()
+        self._apply_default_subject(self.project)
+
+    def available_subject_packs(self) -> list[dict]:
+        opts = _read_dict(self.local_preferences.path)
+        extra = opts.get('subject_packs', []) if isinstance(opts.get('subject_packs'), list) else []
+        return list_subject_packs(extra)
+
+    def _apply_default_subject(self, project: dict) -> None:
+        if 'subject_pack' in project:
+            return
+        packs = {subject_title(p): p for p in self.available_subject_packs()}
+        opts = _read_dict(self.local_preferences.path)
+        default_key = opts.get('default_subject')
+        if default_key == '__none__':
+            return
+        if not isinstance(default_key, str) or default_key not in packs:
+            default_key = subject_title(SUBJECT_BUILTINS[0])
+        if default_key in packs:
+            project['subject_pack'] = copy.deepcopy(packs[default_key])
 
     def _load_model_profile(self):
         defaults = default_model_fields()
@@ -486,6 +506,7 @@ class WorkspaceSession:
                 'printer_offset': [0, 0],
                 'batch_offsets': {},
             }
+            self._apply_default_subject(self.project)
             self.path = None
             self._review_file_baseline = None
             self._review_sidecar_baseline = None

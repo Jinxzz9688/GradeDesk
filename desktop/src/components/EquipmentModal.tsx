@@ -118,7 +118,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
             type="button"
             disabled={saving || calBusy}
             onClick={() => void handleSave()}
-            className="rounded-lg bg-[#0D9488] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+            className="rounded-lg bg-[#0071EC] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0062CE] disabled:opacity-50"
           >
             {saving ? '保存中…' : '保存设置'}
           </button>
@@ -142,7 +142,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
             disabled={calBusy} onClick={() => setTab(id as 'equipment' | 'marks')}
             className={`border-b-2 px-3 pb-2.5 text-sm font-medium transition ${
               tab === id
-                ? 'border-[#0D9488] text-[#0D9488]'
+                ? 'border-[#0071EC] text-[#0071EC]'
                 : 'border-transparent text-slate-500 hover:text-slate-800'
             }`}
           >
@@ -171,7 +171,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
                       type="checkbox"
                       checked={checked}
                       onChange={() => toggleItem(opt.key)}
-                      className="accent-[#0D9488]"
+                      className="accent-[#0071EC]"
                     />
                     <span>{opt.label}</span>
                   </label>
@@ -288,7 +288,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
                     name="wrong-style"
                     checked={marks.wrong === val}
                     onChange={() => setMarks((m) => ({ ...m, wrong: val as 'circle' | 'cross' }))}
-                    className="accent-[#0D9488]"
+                    className="accent-[#0071EC]"
                   />
                   {label}
                 </label>
@@ -301,7 +301,7 @@ export function EquipmentModal({ open, info, onClose, onSaved, onNotify }: Equip
               type="checkbox"
               checked={marks.hide_correct}
               onChange={(e) => setMarks((m) => ({ ...m, hide_correct: e.target.checked }))}
-              className="accent-[#0D9488]"
+              className="accent-[#0071EC]"
             />
             只标错题与半对，隐藏全对红勾
           </label>

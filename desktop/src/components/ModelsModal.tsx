@@ -391,7 +391,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
               type="button"
               disabled={!fields || !hub || saving}
               onClick={() => void handleSave()}
-              className="rounded-lg bg-[#0D9488] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+              className="rounded-lg bg-[#0071EC] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0062CE] disabled:opacity-50"
             >
               {saving ? '保存中…' : '加密保存配置'}
             </button>
@@ -494,7 +494,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
                 onClick={() => setTab('quick')}
                 className={`inline-flex items-center gap-1.5 border-b-2 px-3.5 py-2 text-sm font-medium transition ${
                   tab === 'quick'
-                    ? 'border-[#0D9488] text-[#0F766E]'
+                    ? 'border-[#0071EC] text-[#0062CE]'
                     : 'border-transparent text-slate-500 hover:text-slate-800'
                 }`}
               >
@@ -506,7 +506,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
                 onClick={() => setTab('stages')}
                 className={`inline-flex items-center gap-1.5 border-b-2 px-3.5 py-2 text-sm font-medium transition ${
                   tab === 'stages'
-                    ? 'border-[#0D9488] text-[#0F766E]'
+                    ? 'border-[#0071EC] text-[#0062CE]'
                     : 'border-transparent text-slate-500 hover:text-slate-800'
                 }`}
               >
@@ -549,7 +549,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
                                 onClick={() => handleSelectVendor(v.id)}
                                 className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
                                   isSelected
-                                    ? 'bg-[#0E232B] font-medium text-white shadow-2xs'
+                                    ? 'bg-[#1D1D1F] font-medium text-white shadow-2xs'
                                     : 'text-slate-700 hover:bg-slate-200/60'
                                 }`}
                               >
@@ -1009,7 +1009,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
                         }}
                         className={`cursor-pointer rounded-xl border p-3 transition ${
                           active
-                            ? 'border-[#0D9488] bg-teal-50/50 shadow-2xs'
+                            ? 'border-[#0071EC] bg-teal-50/50 shadow-2xs'
                             : 'border-slate-200 bg-white hover:border-slate-300'
                         }`}
                       >
@@ -1018,7 +1018,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
                           <span
                             className={`h-3.5 w-3.5 rounded-full border ${
                               active
-                                ? 'border-[#0D9488] bg-[#0D9488]'
+                                ? 'border-[#0071EC] bg-[#0071EC]'
                                 : 'border-slate-300 bg-white'
                             }`}
                           />
@@ -1091,7 +1091,7 @@ export function ModelsModal({ open, info, onClose, onSaved, onNotify }: ModelsMo
                         prev ? { ...prev, enabled: true, preset: 'custom_stages' } : prev,
                       )
                     }
-                    className="shrink-0 rounded-md bg-[#0D9488] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#0F766E]"
+                    className="shrink-0 rounded-md bg-[#0071EC] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#0062CE]"
                   >
                     启用四槽位编排
                   </button>

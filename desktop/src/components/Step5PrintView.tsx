@@ -297,7 +297,7 @@ export function Step5PrintView({
           <button
             type="button"
             onClick={onOpenLearning}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0E232B] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#163F45]"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D1D1F] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#163F45]"
           >
             <GraduationCap className="h-3.5 w-3.5" />
             班级与个人学情
@@ -373,7 +373,7 @@ export function Step5PrintView({
               type="button"
               disabled={busy || !batchId}
               onClick={() => void handleExportDigital(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0071EC] px-4 py-2 text-sm font-medium text-white hover:bg-[#0062CE] disabled:opacity-50"
             >
               <Download className="h-4 w-4" />
               导出原卷 + 红笔批注
@@ -434,7 +434,7 @@ export function Step5PrintView({
                           type="checkbox"
                           checked={duplexReverse}
                           onChange={(e) => setDuplexReverse(e.target.checked)}
-                          className="accent-[#0D9488]"
+                          className="accent-[#0071EC]"
                         />
                         逆序
                       </label>
@@ -463,7 +463,7 @@ export function Step5PrintView({
                       type="button"
                       disabled={busy || !duplexReady}
                       onClick={() => void handleDuplexAction('print')}
-                      className="inline-flex items-center gap-1 rounded-lg bg-[#0D9488] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-40"
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#0071EC] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0062CE] disabled:opacity-40"
                     >
                       <Printer className="h-3.5 w-3.5" />
                       直接双面套印
@@ -498,7 +498,7 @@ export function Step5PrintView({
                           onChange={(e) =>
                             setReverseFace((prev) => ({ ...prev, [face.side]: e.target.checked }))
                           }
-                          className="accent-[#0D9488]"
+                          className="accent-[#0071EC]"
                         />
                         逆序输出
                       </label>
@@ -526,7 +526,7 @@ export function Step5PrintView({
                         type="button"
                         disabled={busy || !face.ready}
                         onClick={() => void handleFaceAction(face.side, 'print')}
-                        className="inline-flex items-center gap-1 rounded-lg bg-[#0E232B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45] disabled:opacity-40"
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#1D1D1F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45] disabled:opacity-40"
                       >
                         <Printer className="h-3.5 w-3.5" />
                         单面套印
@@ -549,11 +549,11 @@ export function Step5PrintView({
           </div>
           <div className="mt-3 flex flex-wrap gap-4 text-xs text-slate-700">
             <label className="flex cursor-pointer items-center gap-1.5">
-              <input type="checkbox" checked={repAnswers} onChange={(e) => setRepAnswers(e.target.checked)} className="accent-[#0D9488]" />
+              <input type="checkbox" checked={repAnswers} onChange={(e) => setRepAnswers(e.target.checked)} className="accent-[#0071EC]" />
               印参考答案
             </label>
             <label className="flex cursor-pointer items-center gap-1.5">
-              <input type="checkbox" checked={repRates} onChange={(e) => setRepRates(e.target.checked)} className="accent-[#0D9488]" />
+              <input type="checkbox" checked={repRates} onChange={(e) => setRepRates(e.target.checked)} className="accent-[#0071EC]" />
               印逐题正确率
             </label>
             <label className="flex items-center gap-1.5">
@@ -563,7 +563,7 @@ export function Step5PrintView({
               <input type="checkbox" checked={repAttendance} onChange={e=>setRepAttendance(e.target.checked)} className="accent-teal-600"/>印未交名单
             </label>
             <label className="flex cursor-pointer items-center gap-1.5">
-              <input type="checkbox" checked={repSummary} onChange={(e) => setRepSummary(e.target.checked)} className="accent-[#0D9488]" />
+              <input type="checkbox" checked={repSummary} onChange={(e) => setRepSummary(e.target.checked)} className="accent-[#0071EC]" />
               角落印总分汇总
             </label>
           </div>
@@ -572,7 +572,7 @@ export function Step5PrintView({
               type="button"
               disabled={busy}
               onClick={() => void handleStatReport('preview')}
-              className="inline-flex items-center gap-1 rounded-lg bg-[#0E232B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45]"
+              className="inline-flex items-center gap-1 rounded-lg bg-[#1D1D1F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45]"
             >
               <Eye className="h-3.5 w-3.5" />
               预览讲评卷
@@ -629,7 +629,7 @@ export function Step5PrintView({
                 type="button"
                 disabled={busy || !activeBatch?.classroom}
                 onClick={() => setArchiveOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0D9488] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-40"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0071EC] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0062CE] disabled:opacity-40"
               >
                 <Archive className="h-3.5 w-3.5" />
                 归档到班级学情库
@@ -785,7 +785,7 @@ export function Step5PrintView({
               type="button"
               disabled={busy}
               onClick={() => void handleArchiveLearning()}
-              className="rounded-lg bg-[#0D9488] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E]"
+              className="rounded-lg bg-[#0071EC] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0062CE]"
             >
               确认归档
             </button>

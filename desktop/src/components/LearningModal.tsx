@@ -158,7 +158,7 @@ export function LearningModal({ open, classes, onClose, onNotify }: LearningModa
                       <div key={tag} className="flex items-center gap-3 text-xs">
                         <span className="w-40 truncate text-slate-700">{tag}</span>
                         <div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-100">
-                          <div className="h-full rounded-full bg-[#0D9488]" style={{ width: `${pct}%` }} />
+                          <div className="h-full rounded-full bg-[#0071EC]" style={{ width: `${pct}%` }} />
                         </div>
                         <span className="w-16 text-right font-mono text-slate-600">
                           {count} 次 ({pct}%)

@@ -391,7 +391,7 @@ export function Step3GradingView({
             type="button"
             disabled={busy || Boolean(task) || !activeBatch}
             onClick={() => void handleGrade(false)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0D9488] px-3.5 py-1.5 text-xs font-medium text-white shadow-2xs hover:bg-[#0F766E] disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0071EC] px-3.5 py-1.5 text-xs font-medium text-white shadow-2xs hover:bg-[#0062CE] disabled:opacity-50"
           >
             {task?.kind === 'grade' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
             批改当前批次
@@ -400,7 +400,7 @@ export function Step3GradingView({
             <button
               type="button"
               onClick={() => onGoStep(3)}
-              className="inline-flex items-center gap-1 rounded-lg bg-[#0E232B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45]"
+              className="inline-flex items-center gap-1 rounded-lg bg-[#1D1D1F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45]"
             >
               核对疑点
               <ArrowRight className="h-3.5 w-3.5" />
@@ -432,7 +432,7 @@ export function Step3GradingView({
             </div>
             <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-teal-200/70">
               <div
-                className="h-full rounded-full bg-[#0D9488] transition-all duration-300"
+                className="h-full rounded-full bg-[#0071EC] transition-all duration-300"
                 style={{ width: `${Math.round((task.progress ?? 0.15) * 100)}%` }}
               />
             </div>
@@ -468,7 +468,7 @@ export function Step3GradingView({
             <button
               type="button"
               onClick={() => setWizardOpen(true)}
-              className="mt-1 inline-flex items-center gap-2 rounded-lg bg-[#0D9488] px-4 py-2 text-sm font-medium text-white hover:bg-[#0F766E]"
+              className="mt-1 inline-flex items-center gap-2 rounded-lg bg-[#0071EC] px-4 py-2 text-sm font-medium text-white hover:bg-[#0062CE]"
             >
               <FilePlus2 className="h-4 w-4" />
               打开导入与配对向导
@@ -680,7 +680,7 @@ export function Step3GradingView({
                     type="button"
                     disabled={busy}
                     onClick={() => void handleSavePairing()}
-                    className="mt-3 w-full rounded-lg bg-[#0D9488] py-2 text-xs font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+                    className="mt-3 w-full rounded-lg bg-[#0071EC] py-2 text-xs font-medium text-white hover:bg-[#0062CE] disabled:opacity-50"
                   >
                     保存名单配对
                   </button>
@@ -729,7 +729,7 @@ export function Step3GradingView({
               type="button"
               disabled={busy || !data?.pending.front_count}
               onClick={() => void handleCommitPending()}
-              className="rounded-lg bg-[#0D9488] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0F766E] disabled:opacity-50"
+              className="rounded-lg bg-[#0071EC] px-4 py-1.5 text-sm font-medium text-white hover:bg-[#0062CE] disabled:opacity-50"
             >
               已核对，完成配对并导入
             </button>
@@ -777,7 +777,7 @@ export function Step3GradingView({
                 type="button"
                 disabled={busy}
                 onClick={() => void handlePendingImport('duplex')}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0E232B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45] disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D1D1F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#163F45] disabled:opacity-50"
               >
                 <Upload className="h-3.5 w-3.5" />
                 导入双面交替 PDF
@@ -817,7 +817,7 @@ export function Step3GradingView({
                       const res = await api.updatePendingOptions({ reverse: !e.target.checked });
                       setData(res.batches);
                     }}
-                    className="accent-[#0D9488]"
+                    className="accent-[#0071EC]"
                   />
                   背面顺序与正面相同
                 </label>
@@ -943,7 +943,7 @@ export function Step3GradingView({
                     type="button"
                     onClick={() => setPreviewPage(i)}
                     className={`rounded-lg px-3 py-1 text-xs font-medium ${
-                      previewPage === i ? 'bg-[#0E232B] text-white' : 'bg-slate-100 text-slate-600'
+                      previewPage === i ? 'bg-[#1D1D1F] text-white' : 'bg-slate-100 text-slate-600'
                     }`}
                   >
                     {i === 0 ? '正面' : i === 1 ? '背面' : `第 ${i + 1} 面`}

@@ -23,6 +23,7 @@ import type {
   RouteSummary,
   SetupState,
   Student,
+  SubjectPack,
   SystemInfo,
   TaskSnapshot,
   WorkspaceState,
@@ -290,8 +291,20 @@ export const api = {
     request<{ setup: SetupState; state: WorkspaceState }>(`/api/setup/pages/${kind}/${index}`, { method: 'DELETE' }),
   rotateSetupPage: (kind: 'blank' | 'context', index: number) =>
     request<{ setup: SetupState; state: WorkspaceState }>(`/api/setup/pages/${kind}/${index}/rotate`, { method: 'POST' }),
-  updateSetupOptions: (body: { card_mode?:boolean; pasted?:string; teacher_answers?: boolean; instructions?: string; paper?: [number, number] | string }) =>
+  updateSetupOptions: (body: {
+    card_mode?: boolean;
+    pasted?: string;
+    teacher_answers?: boolean;
+    instructions?: string;
+    paper?: [number, number] | string;
+    subject_key?: string;
+  }) =>
     request<{ setup: SetupState; state: WorkspaceState }>('/api/setup/options', { method: 'PUT', body: JSON.stringify(body) }),
+  importSubjectPack: (path: string) =>
+    request<{ setup: SetupState; state: WorkspaceState; imported: SubjectPack }>('/api/setup/subject-import', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
   startAnalyze: (body: { instructions?: string; teacher_answers?: boolean }) =>
     request<TaskSnapshot>('/api/setup/analyze', { method: 'POST', body: JSON.stringify(body) }),
 

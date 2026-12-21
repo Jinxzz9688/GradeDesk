@@ -143,6 +143,7 @@ PROVIDER_CATALOG: tuple[dict, ...] = (
         'models': [
             {'id': 'doubao-seed-2-0-mini-260428', 'label': 'Doubao Seed 2.0 Mini（高速低成本初读）', 'vision': True, 'reasoning': True, 'stages': ['primary', 'review'], 'status': 'active'},
             {'id': 'doubao-seed-2-0-lite-260428', 'label': 'Doubao Seed 2.0 Lite（均衡拆题与复核）', 'vision': True, 'reasoning': True, 'stages': ['analyze', 'primary', 'review', 'judge'], 'status': 'active'},
+            {'id': 'doubao-seed-2-0-pro-260428', 'label': 'Doubao Seed 2.0 Pro（高阶试卷拆题与疑难终审）', 'vision': True, 'reasoning': True, 'stages': ['analyze', 'review', 'judge'], 'status': 'active'},
             {'id': 'doubao-1-5-vision-pro-32k-250115', 'label': 'Doubao 1.5 Vision Pro 32K', 'vision': True, 'reasoning': False, 'stages': ['analyze', 'review', 'judge'], 'status': 'active'},
             {'id': 'deepseek-v3-250324', 'label': '方舟 DeepSeek-V3（仅纯文本语义判分）', 'vision': False, 'reasoning': False, 'stages': ['judge'], 'status': 'active'},
         ],
@@ -159,6 +160,7 @@ PROVIDER_CATALOG: tuple[dict, ...] = (
         'description': '单 Key 聚合开源视觉与推理主力（Qwen2.5-VL + DeepSeek-V3/R1）。',
         'models': [
             {'id': 'Pro/Qwen/Qwen2.5-VL-7B-Instruct', 'label': 'Qwen2.5-VL-7B Pro（轻量高速识图）', 'vision': True, 'reasoning': False, 'stages': ['primary'], 'status': 'active'},
+            {'id': 'Qwen/Qwen2.5-VL-32B-Instruct', 'label': 'Qwen2.5-VL-32B（高性价比识图与复核）', 'vision': True, 'reasoning': False, 'stages': ['analyze', 'primary', 'review'], 'status': 'active'},
             {'id': 'Qwen/Qwen2.5-VL-72B-Instruct', 'label': 'Qwen2.5-VL-72B（高精度拆题与复核）', 'vision': True, 'reasoning': False, 'stages': ['analyze', 'primary', 'review', 'judge'], 'status': 'active'},
             {'id': 'deepseek-ai/DeepSeek-V3', 'label': 'DeepSeek-V3（纯文本主观题语义判分）', 'vision': False, 'reasoning': False, 'stages': ['judge'], 'status': 'active'},
             {'id': 'deepseek-ai/DeepSeek-R1', 'label': 'DeepSeek-R1（纯文本深度推理终审）', 'vision': False, 'reasoning': True, 'stages': ['judge'], 'status': 'active'},
@@ -253,8 +255,26 @@ PROVIDER_CATALOG: tuple[dict, ...] = (
         'description': 'Google AI Studio 原生多模态协议，整页题框坐标感与英文连笔识别表现突出。',
         'models': [
             {'id': 'gemini-3.5-flash', 'label': 'Gemini 3.5 Flash（高速识图与异构复核首选）', 'vision': True, 'reasoning': True, 'stages': ['analyze', 'primary', 'review', 'judge'], 'status': 'active'},
-            {'id': 'gemini-3.8-flash', 'label': 'Gemini 3.8 Flash（高阶拆题与疑难终审）', 'vision': True, 'reasoning': True, 'stages': ['analyze', 'review', 'judge'], 'status': 'active'},
+            {'id': 'gemini-3.8-flash', 'label': 'Gemini 3.8 Flash（高阶拆题与疑难终审）', 'vision': True, 'reasoning': True, 'stages': ['analyze', 'primary', 'review', 'judge'], 'status': 'active'},
             {'id': 'gemini-3.5-flash-lite', 'label': 'Gemini 3.5 Flash-Lite（超低成本批量初读）', 'vision': True, 'reasoning': False, 'stages': ['primary'], 'status': 'active'},
+            {'id': 'gemini-4-neon', 'label': 'Gemini 4 Neon（旗舰复杂版面拆题与终审）', 'vision': True, 'reasoning': True, 'stages': ['analyze', 'review', 'judge'], 'status': 'active'},
+        ],
+    },
+    {
+        'id': 'gemini_openai',
+        'name': 'Google Gemini（OpenAI 兼容接口）',
+        'short_name': 'Gemini 兼容',
+        'family': 'gemini',
+        'category': 'global',
+        'protocol': 'openai',
+        'default_url': 'https://generativelanguage.googleapis.com/v1beta/openai',
+        'requires_key': True,
+        'description': '通过 OpenAI 兼容协议直连 Google AI Studio 或 Gemini 兼容中转网关，自动启用 JSON Mode 与低延迟思考档位。',
+        'models': [
+            {'id': 'gemini-3.8-flash', 'label': 'Gemini 3.8 Flash（主力拆题、初读与复核）', 'vision': True, 'reasoning': True, 'stages': ['analyze', 'primary', 'review', 'judge'], 'status': 'active'},
+            {'id': 'gemini-3.5-flash', 'label': 'Gemini 3.5 Flash（高速批量识图）', 'vision': True, 'reasoning': True, 'stages': ['analyze', 'primary', 'review', 'judge'], 'status': 'active'},
+            {'id': 'gemini-3.5-flash-lite', 'label': 'Gemini 3.5 Flash-Lite（超低成本批量初读）', 'vision': True, 'reasoning': False, 'stages': ['primary'], 'status': 'active'},
+            {'id': 'gemini-4-neon', 'label': 'Gemini 4 Neon（旗舰拆题与疑难仲裁）', 'vision': True, 'reasoning': True, 'stages': ['analyze', 'review', 'judge'], 'status': 'active'},
         ],
     },
     {
@@ -764,7 +784,7 @@ def _tier_models_for_vendor(vendor_id: str, chosen_model: str) -> tuple[str, str
         return primary, 'qwen3.7-plus', 'qwen3.8-max'
     if vendor_id == 'volcengine' and 'mini' in primary:
         return primary, 'doubao-seed-2-0-lite-260428', 'doubao-seed-2-0-lite-260428'
-    if vendor_id == 'gemini' and 'flash' in primary:
+    if vendor_id in ('gemini', 'gemini_openai') and 'flash' in primary:
         return primary, 'gemini-3.5-flash', 'gemini-3.8-flash'
     if vendor_id == 'openrouter' and 'gemini' in primary and 'flash' in primary:
         return primary, 'anthropic/claude-sonnet-5.5', 'google/gemini-3.8-flash'

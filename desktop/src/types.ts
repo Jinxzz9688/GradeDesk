@@ -310,6 +310,13 @@ export interface SetupPageMeta {
   teacher_layout: string | null;
 }
 
+export interface SubjectPack {
+  schema: number;
+  name: string;
+  version: string;
+  rule: string;
+}
+
 export interface SetupState { card_mode?:boolean;
   blank: SetupPageMeta[];
   context: SetupPageMeta[];
@@ -317,6 +324,8 @@ export interface SetupState { card_mode?:boolean;
   instructions: string;
   notes: string;
   paper: [number, number];
+  subject_pack?: SubjectPack | null;
+  subject_packs?: SubjectPack[];
   has_questions: boolean;
   has_submissions: boolean;
 }

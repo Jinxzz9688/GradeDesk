@@ -33,33 +33,35 @@ export function Modal({
 
   return (
     <div
-      role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-6 backdrop-blur-[2px]"
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/32 p-6 backdrop-blur-[3px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div
-        className={`flex max-h-[86vh] w-full ${widthClass} flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl`}
+        className={`apple-sheet flex max-h-[86vh] w-full ${widthClass} flex-col overflow-hidden`}
       >
-        <div className="flex items-start justify-between border-b border-slate-200 px-6 py-4">
+        <div className="flex items-start justify-between border-b border-black/[0.08] bg-[#FBFBFD] px-6 py-4">
           <div>
-            <h2 className="text-lg font-semibold text-slate-900">{title}</h2>
-            {subtitle && <p className="mt-0.5 text-xs text-slate-500">{subtitle}</p>}
+            <h2 className="text-[17px] font-semibold tracking-tight text-[#1D1D1F]">{title}</h2>
+            {subtitle && <p className="mt-0.5 text-[12.5px] text-[rgba(60,60,67,0.75)]">{subtitle}</p>}
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+            className="flex h-7 w-7 items-center justify-center rounded-full bg-black/[0.06] text-[rgba(60,60,67,0.75)] transition hover:bg-black/[0.12] hover:text-[#1D1D1F]"
             aria-label="关闭"
           >
-            <X className="h-4 w-4" />
+            <X className="h-3.5 w-3.5" />
           </button>
         </div>
 
         <div className="flex-1 overflow-y-auto px-6 py-5">{children}</div>
 
         {footer && (
-          <div className="flex items-center justify-end gap-2.5 border-t border-slate-200 bg-slate-50/80 px-6 py-3.5">
+          <div className="flex items-center justify-end gap-2.5 border-t border-black/[0.08] bg-[#F5F5F7]/85 px-6 py-3.5">
             {footer}
           </div>
         )}

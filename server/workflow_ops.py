@@ -42,6 +42,7 @@ from core.regrade import (
 from core.review_cleanup import needs_saved_choice_check, recheck_saved_choices
 from core.roster_matcher import PAIR_FIELDS, apply_roster_results, pairing_locked, read_headers, roster_entries, switch_class
 from core.spending import SpendingStop, init_request_runtime, request_stopped
+from core.subjects import BUILTINS as SUBJECT_BUILTINS, apply_rules as apply_subject_rules, hint as subject_hint, load as load_subject_file, title as subject_title, validate as validate_subject_pack
 from core.teacher_layout import aligned_samples, detects_coloured_answers, is_teacher_page, validate_template_layout_before_batch
 
 
@@ -186,6 +187,16 @@ def get_setup_state(session):
         settings = session.project.setdefault('settings', {})
         blank = session.project.get('blank', [])
         context = session.project.get('context', [])
+        raw_pack = session.project.get('subject_pack')
+        current_pack = None
+        if isinstance(raw_pack, dict):
+            try:
+                current_pack = validate_subject_pack(raw_pack)
+            except ValueError:
+                current_pack = None
+        packs = session.available_subject_packs()
+        if current_pack and all(subject_title(p) != subject_title(current_pack) for p in packs):
+            packs = [current_pack, *packs]
         return {
             'card_mode': bool(session.project.get('card_mode')),
             'blank': [_page_meta(p, i) for i, p in enumerate(blank)],
@@ -194,6 +205,8 @@ def get_setup_state(session):
             'instructions': str(session.project.get('teacher_instructions', '')),
             'notes': str(session.project.get('notes', '')),
             'paper': settings.get('paper') or session.equipment['paper'],
+            'subject_pack': current_pack,
+            'subject_packs': packs,
             'has_questions': bool(session.project.get('questions')),
             'has_submissions': bool(session.project.get('submissions')),
         }
@@ -300,8 +313,26 @@ def rotate_setup_page(session, kind: str, index: int):
 
 
 def update_setup_options(session, *, teacher_answers: bool | None = None,
-                         instructions: str | None = None, paper=None, card_mode=None, pasted=None):
+                         instructions: str | None = None, paper=None, card_mode=None, pasted=None,
+                         subject_key: str | None = None):
     with session._lock:
+        if subject_key is not None:
+            session._ensure_no_active_project_task('切换学科规则')
+            if session.project.get('questions') or session.project.get('runs'):
+                raise ValueError('为保留已有答案和批改结果，请在新作业识别前选择学科规则。')
+            key = subject_key.strip()
+            if not key or key == '__none__':
+                session.project.pop('subject_pack', None)
+                session.local_preferences._update(default_subject='__none__')
+            else:
+                packs = {subject_title(p): p for p in session.available_subject_packs()}
+                if key not in packs:
+                    raise ValueError('找不到所选的学科规则包。')
+                chosen = copy.deepcopy(packs[key])
+                session.project['subject_pack'] = chosen
+                builtin_titles = {subject_title(b) for b in SUBJECT_BUILTINS}
+                custom_packs = [p for k, p in packs.items() if k not in builtin_titles]
+                session.local_preferences._update(default_subject=key, subject_packs=custom_packs)
         if card_mode is not None or pasted is not None:
             session._ensure_no_active_project_task('设置题型')
             if session.project.get('runs'):raise ValueError('已有批改结果，请另建作业后修改模式或答案。')
@@ -321,6 +352,27 @@ def update_setup_options(session, *, teacher_answers: bool | None = None,
             session.project.setdefault('settings', {})['paper'] = size
         _checkpoint(session)
         return {'setup': get_setup_state(session), 'state': session.state_summary()}
+
+
+def import_subject_pack(session, path: str):
+    if not path or not str(path).strip():
+        raise ValueError('请选择学科规则包文件（.gradedesk-subject.json）。')
+    pack = load_subject_file(str(path).strip())
+    key = subject_title(pack)
+    with session._lock:
+        session._ensure_no_active_project_task('导入学科规则')
+        if session.project.get('questions') or session.project.get('runs'):
+            raise ValueError('为保留已有答案和批改结果，请在新作业识别前导入学科规则。')
+        packs = {subject_title(p): p for p in session.available_subject_packs()}
+        if key in packs and packs[key] != pack:
+            raise ValueError('同名同版本已有不同规则，请提高规则包版本号后再导入。')
+        packs[key] = pack
+        builtin_titles = {subject_title(b) for b in SUBJECT_BUILTINS}
+        custom_packs = [p for k, p in packs.items() if k not in builtin_titles]
+        session.local_preferences._update(default_subject=key, subject_packs=custom_packs)
+        session.project['subject_pack'] = copy.deepcopy(pack)
+        _checkpoint(session)
+        return {'setup': get_setup_state(session), 'state': session.state_summary(), 'imported': pack}
 
 
 def start_analyze_task(session, tasks, *, instructions: str | None = None, teacher_answers: bool | None = None):
@@ -366,7 +418,7 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
             pg['tag'] = f'电子参考答案{i}（仅供匹配）' if pg.get('answer_key') else f'补充资料{i}（不是题目）'
             source.append(pg)
 
-        prompt = ANSWER_PROMPT + '\n教师要求：' + note_text
+        prompt = ANSWER_PROMPT + subject_hint(project_snapshot) + '\n教师要求：' + note_text
         if demos:
             prompt+='\n后附教师示范卡与前面的空白卡逐页对应。只转录示范卡上实际填写的答案和涂黑选项，不自行解题。题框以空白卡为准，空白或无法辨认时留空并标记 needs_context。'
         elif use_teacher:
@@ -1147,6 +1199,8 @@ def start_grade_task(session, tasks, batch_id: str, *, mode: str = 'fast',
             if issues:
                 raise ValueError(f'有 {len(issues)} 道题的书写框需要调整，请先到第 2 步核对并点击「确认全部题框」。')
             approve_layout_signature(session.project)
+
+        qs = apply_subject_rules(session.project, qs)
 
         grader, reviewer, scope = _build_grade_connections(session, mode)
         if session.project.get('layout_engine_version', 0) < 86:
