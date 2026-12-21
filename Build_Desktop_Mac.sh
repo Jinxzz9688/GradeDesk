@@ -58,6 +58,9 @@ mkdir -p "$DESKTOP_DIR/src-tauri/resources"
     --hidden-import server.tasks \
     --hidden-import server.workflow_ops \
     --hidden-import server.review_print_ops \
+    --add-data "LICENSE:." \
+    --add-data "subjects:subjects" \
+    --add-data "assets:assets" \
     --collect-submodules core \
     --collect-all rapidocr \
     --collect-all onnxruntime \
@@ -117,8 +120,10 @@ rm -f "$MACOS_BUNDLE_DIR"/rw.*.GradeDesk_*.dmg 2>/dev/null || true
 if [[ "$BUNDLES" == *"dmg"* ]]; then
   (
     cd "$DESKTOP_DIR"
-    pnpm tauri build --config src-tauri/tauri.standalone.conf.json --bundles app
+    pnpm tauri build --bundles app
   )
+  # Preserve PyInstaller framework symlinks and executable bits.
+  ditto "$RES_BACKEND_DIR" "$MACOS_BUNDLE_DIR/GradeDesk.app/Contents/Resources/backend"
   codesign --force --deep --sign - "$MACOS_BUNDLE_DIR/GradeDesk.app"
   codesign --verify --deep --strict "$MACOS_BUNDLE_DIR/GradeDesk.app"
   ARCH_TAG="$(uname -m)"
