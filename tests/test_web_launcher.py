@@ -67,6 +67,37 @@ class WebLauncherAndDialogTests(unittest.TestCase):
     def tearDown(self):
         app_log.close_logging()
 
+    def test_desktop_origins_can_reach_authenticated_backend(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.addCleanup(app_log.close_logging)
+        with patch.dict(os.environ, {'GRADEDESK_LOG_DIR': tmp}):
+            token = 'desktop-test-session'
+            app = create_app(data_dir=Path(tmp) / 'data', token=token)
+            with _live_server(app) as base_url:
+                url = base_url + '/api/system/info'
+                for origin in ('tauri://localhost', 'http://tauri.localhost', 'https://tauri.localhost',
+                               'http://127.0.0.1:1420'):
+                    with self.subTest(origin=origin):
+                        preflight = urlrequest.Request(url, method='OPTIONS', headers={
+                            'Origin': origin, 'Access-Control-Request-Method': 'GET',
+                            'Access-Control-Request-Headers': 'authorization',
+                        })
+                        with urlrequest.urlopen(preflight, timeout=5) as response:
+                            self.assertEqual(response.headers['Access-Control-Allow-Origin'], origin)
+                        request = urlrequest.Request(url, headers={
+                            'Origin': origin, 'Authorization': f'Bearer {token}',
+                        })
+                        with urlrequest.urlopen(request, timeout=5) as response:
+                            self.assertEqual(response.headers['Access-Control-Allow-Origin'], origin)
+                            self.assertEqual(len(json.load(response)['steps']), 5)
+
+                status, _ = _http_request(base_url, '/api/system/info', headers={'Origin': 'tauri://localhost'})
+                self.assertEqual(status, 401)
+                status, _ = _http_request(base_url, '/api/system/info', method='OPTIONS', headers={
+                    'Origin': 'https://tauri.localhost.example.invalid', 'Access-Control-Request-Method': 'GET',
+                })
+                self.assertEqual(status, 400)
+
     def test_native_dialog_clean_extensions_and_win_filter(self):
         self.assertEqual(native_dialog._clean_extensions(['.PDF', 'png', 'PNG', '../bad', 'jpg']), ['pdf', 'png', 'jpg'])
         flt = native_dialog._win_filter('选择试卷', ['pdf', 'png'])

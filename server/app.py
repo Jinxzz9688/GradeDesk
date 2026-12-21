@@ -287,6 +287,7 @@ def create_app(
 
     app.add_middleware(
         CORSMiddleware,
+        allow_origins=['tauri://localhost', 'http://tauri.localhost', 'https://tauri.localhost'],
         allow_origin_regex=r'^(https?://(localhost|127\.0\.0\.1)(:\d+)?)$',
         allow_credentials=False,
         allow_methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
