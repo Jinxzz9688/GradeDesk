@@ -5,6 +5,7 @@ import unittest
 import cv2
 import numpy as np
 
+from core.alignment_refinement import refine_alignment
 from core.geometry import decode,encode
 from core.ink import _supported
 from core.scan_alignment import prepare_submission
@@ -79,6 +80,42 @@ class AdfAlignmentTests(unittest.TestCase):
         self.assertIn('alignment_note',reg)
         with self.assertRaisesRegex(ValueError,'10-[12].*答题区'):
             self.align(ref,ref[:864],qs)
+
+    def last_answer_scan(self,*,missing_print=False):
+        ref,qs,marks=make_sheet()
+        ink=ref.copy()
+        if missing_print:
+            ink[790:930,355:]=255
+        else:
+            # The last answer loses its only coarse check tile, but adjacent print survives.
+            cv2.putText(ink,'8',(467,888),cv2.FONT_HERSHEY_SIMPLEX,1.6,(0,0,0),5,cv2.LINE_AA)
+        x,y=marks[-1]
+        cv2.circle(ink,(x,y),4,(240,12,20),-1)
+        yy,xx=np.indices((H,W),dtype=np.float32)
+        scan=cv2.remap(ink,xx,yy+7*np.sin(yy/145),cv2.INTER_LINEAR,borderValue=(255,255,255))
+        return ref,scan,qs,(x,y)
+
+    def test_handwriting_over_one_print_anchor_still_aligns_last_answer(self):
+        ref,scan,qs,(x,y)=self.last_answer_scan()
+        page,reg=self.align(ref,scan,qs)
+        self.assertTrue(reg['alignment_checked'])
+        self.assertEqual(reg['verified_questions'],[q['id'] for q in qs])
+        aligned=decode(page)
+        ys,xs=np.nonzero((aligned[:,:,0]>200)&(aligned[:,:,1]<60))
+        self.assertGreater(len(xs),12)
+        self.assertAlmostEqual(float(xs.mean()),x,delta=3)
+        self.assertAlmostEqual(float(ys.mean()),y,delta=3)
+
+    def test_dense_retry_rejects_missing_print_around_last_answer(self):
+        ref,scan,qs,_=self.last_answer_scan(missing_print=True)
+        with self.assertRaisesRegex(ValueError,'第1面对齐未通过'):
+            self.align(ref,scan,qs)
+
+    def test_same_size_alone_cannot_authorize_dense_retry(self):
+        ref,scan,qs,_=self.last_answer_scan()
+        size_only=dict(matrix=[[1,0,0],[0,1,0]])
+        with self.assertRaisesRegex(ValueError,'缺少独立一致的印刷定位'):
+            refine_alignment(None,None,size_only,qs,arrays=(ref,scan))
 
     def test_different_printed_page_rejected_and_upside_down_accepted(self):
         ref,qs,_=make_sheet()

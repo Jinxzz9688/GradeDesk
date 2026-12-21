@@ -55,7 +55,9 @@ def fit_bands(points, shifts,w,h):
     for _ in range(5):
         weight=np.sqrt(good)[:,None]
         fit=np.linalg.lstsq(np.vstack((design*weight,penalty)),np.vstack((shifts*weight,np.zeros((len(penalty),2)))),rcond=None)[0]
-        err=np.linalg.norm(design@fit-shifts,axis=1)
+        # This narrow product can raise spurious matmul warnings on macOS.
+        predicted=np.einsum('ij,jk->ik',design,fit)
+        err=np.linalg.norm(predicted-shifts,axis=1)
         good=np.minimum(1,2.6/np.maximum(err,.01))**2
     return knots,np.column_stack((fit[:len(knots)],fit[len(knots):]))
 
@@ -81,17 +83,7 @@ def validate_tiles(points,shifts,held,questions,w,h):
                 heldout_p95_px=float(np.percentile(error[test],95)),verified_questions=checked)
 
 
-def refine_alignment(template,scan,reg,questions,*,arrays=None,raw=False,dense=False):
-    """Fit on training tiles and accept only with independent, distributed print."""
-    a,b=arrays if arrays is not None else (decode(template),decode(scan))
-    h,w=a.shape[:2]
-    coarse=warp_registered(b,reg,(w,h),border=(255,255,255))
-    source=cv2.GaussianBlur(print_gray(a),(3,3),.65)
-    target=cv2.GaussianBlur(print_gray(coarse),(3,3),.65)
-    points,shifts,held=print_matches(source,target,dense=dense)
-    report=validate_tiles(points,shifts,held,questions,w,h)
-    if report and not dense:
-        return (coarse if raw else encode(coarse)),{**reg,**report}
+def _correct_feed(points,shifts,held,w,h):
     if len(points)<24 or (~held).sum()<18:raise ValueError('可独立验证的试题印刷匹配不足')
     knots,fit=fit_bands(points[~held],shifts[~held],w,h)
     # Reject local folds, excessive feed changes and edge extrapolation.
@@ -103,8 +95,31 @@ def refine_alignment(template,scan,reg,questions,*,arrays=None,raw=False,dense=F
         or np.abs(np.diff(dx,axis=0)).max()>.047*w):
         raise ValueError('局部形变超出可验证范围')
     px,py=band_offsets(knots,fit,points[:,0],points[:,1],w,h)
-    residual=shifts-np.column_stack((px,py))
+    return knots,fit,shifts-np.column_stack((px,py))
+
+
+def refine_alignment(template,scan,reg,questions,*,arrays=None,raw=False,dense=False):
+    """Fit on training tiles and accept only with independent, distributed print."""
+    a,b=arrays if arrays is not None else (decode(template),decode(scan))
+    h,w=a.shape[:2]
+    coarse=warp_registered(b,reg,(w,h),border=(255,255,255))
+    source=cv2.GaussianBlur(print_gray(a),(3,3),.65)
+    target=cv2.GaussianBlur(print_gray(coarse),(3,3),.65)
+    points,shifts,held=print_matches(source,target,dense=dense)
+    if not dense:
+        report=validate_tiles(points,shifts,held,questions,w,h)
+        if report:return (coarse if raw else encode(coarse)),{**reg,**report}
+    knots,fit,residual=_correct_feed(points,shifts,held,w,h)
     report=validate_tiles(points,residual,held,questions,w,h)
+    # A handwritten answer can obscure the only coarse holdout near a box.
+    # Retry only after the page-wide check passed. Fit a fresh grid so the
+    # new holdouts never participate in the transform they verify.
+    if (not report and not dense and reg.get('inliers',0)>=30
+            and not any(q.get('omr_boxes') for q in questions)
+            and validate_tiles(points,residual,held,(),w,h)):
+        points,shifts,held=print_matches(source,target,dense=True)
+        knots,fit,residual=_correct_feed(points,shifts,held,w,h)
+        report=validate_tiles(points,residual,held,questions,w,h)
     if not report:raise ValueError('校正后仍有试题缺少独立一致的印刷定位')
     result={**reg,**report,'feed_bands':[knots.tolist(),fit.tolist()],'mode':'printed_feed_bands',
             'global_tile_p95_px':float(np.percentile(np.linalg.norm(shifts,axis=1),95))}
