@@ -200,6 +200,13 @@ class SlimPackagingTests(unittest.TestCase):
             self.assertTrue((internal / 'onnxruntime/capi/onnxruntime.dll').exists())
             self.assertTrue((internal / 'rapidocr/models/det.onnx').exists())
 
+            wheels = Path(tmp) / 'wheels'
+            wheels.mkdir()
+            whl = wheels / 'opencv_python_headless-4.11.0.86-cp312-cp312-win_amd64.whl'
+            whl.write_bytes(b'PK')
+            self.assertEqual(pwb.find_slim_wheel(wheels, py_tag='cp312'), whl)
+            self.assertIsNone(pwb.find_slim_wheel(wheels, py_tag='cp311'))
+
 
 if __name__ == '__main__':
     unittest.main()

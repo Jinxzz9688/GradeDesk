@@ -55,10 +55,11 @@ if errorlevel 1 (
 set "PACK_PY=%VENV_PY%"
 if not "%GRADEDESK_SLIM_OPENCV%"=="1" goto after_slim_opencv
 
-for /f "delims=" %%T in ('"%VENV_PY%" -c "import sys; print(f'cp{sys.version_info.major}{sys.version_info.minor}')"') do set "PY_TAG=%%T"
-for /f "delims=" %%W in ('dir /b /o-d "%PROJECT_DIR%build\wheels\opencv_python_headless-*-%PY_TAG%-*-win_amd64.whl" 2^>nul') do (
-  if not defined SLIM_WHL set "SLIM_WHL=%PROJECT_DIR%build\wheels\%%W"
-)
+"%VENV_PY%" "%PROJECT_DIR%scripts\prune_win_backend.py" --find-wheel "%PROJECT_DIR%build\wheels" > "%TEMP%\gd_slim_whl.tmp"
+if errorlevel 1 goto fail
+set "SLIM_WHL="
+set /p SLIM_WHL=<"%TEMP%\gd_slim_whl.tmp"
+del /f /q "%TEMP%\gd_slim_whl.tmp" >nul 2>&1
 if defined SLIM_WHL goto install_slim_opencv
 
 where cmake >nul 2>&1
@@ -70,10 +71,15 @@ echo ^>^>^> No cached slim OpenCV wheel found; building FFmpeg-free OpenCV wheel
 powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%scripts\build_slim_opencv.ps1" -PythonExe "%VENV_PY%"
 if errorlevel 1 goto fail
 
-for /f "delims=" %%W in ('dir /b /o-d "%PROJECT_DIR%build\wheels\opencv_python_headless-*-%PY_TAG%-*-win_amd64.whl" 2^>nul') do (
-  if not defined SLIM_WHL set "SLIM_WHL=%PROJECT_DIR%build\wheels\%%W"
+"%VENV_PY%" "%PROJECT_DIR%scripts\prune_win_backend.py" --find-wheel "%PROJECT_DIR%build\wheels" > "%TEMP%\gd_slim_whl.tmp"
+if errorlevel 1 goto fail
+set "SLIM_WHL="
+set /p SLIM_WHL=<"%TEMP%\gd_slim_whl.tmp"
+del /f /q "%TEMP%\gd_slim_whl.tmp" >nul 2>&1
+if not defined SLIM_WHL (
+  echo [ERROR] Slim OpenCV build finished but wheel was not found under %PROJECT_DIR%build\wheels
+  goto fail
 )
-if not defined SLIM_WHL goto after_slim_opencv
 
 :install_slim_opencv
 echo ^>^>^> Preparing isolated packaging venv with slim OpenCV: %SLIM_WHL%
@@ -143,9 +149,9 @@ if not exist "%DESKTOP_DIR%\src-tauri\resources" mkdir "%DESKTOP_DIR%\src-tauri\
   --hidden-import server.review_print_ops ^
   --hidden-import core.pinyin_lite ^
   --hidden-import core.ocr_setup ^
-  --add-data "LICENSE;." ^
-  --add-data "subjects;subjects" ^
-  --add-data "assets;assets" ^
+  --add-data "%PROJECT_DIR%LICENSE;." ^
+  --add-data "%PROJECT_DIR%subjects;subjects" ^
+  --add-data "%PROJECT_DIR%assets;assets" ^
   --collect-submodules core ^
   --collect-all rapidocr ^
   --collect-all onnxruntime ^

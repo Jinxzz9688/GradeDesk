@@ -226,12 +226,32 @@ def dir_size_bytes(path: Path) -> int:
     return sum(f.stat().st_size for f in path.rglob('*') if f.is_file())
 
 
+def find_slim_wheel(wheels_dir: Path, *, py_tag: str | None = None, plat_tag: str = 'win_amd64') -> Path | None:
+    """Return the newest matching slim OpenCV wheel in wheels_dir, or None."""
+    if not wheels_dir.is_dir():
+        return None
+    tag = py_tag or f'cp{sys.version_info.major}{sys.version_info.minor}'
+    pattern = f'opencv_python_headless-*-{tag}-*-{plat_tag}.whl'
+    matches = sorted(wheels_dir.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+    return matches[0] if matches else None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Prune and verify GradeDesk Windows backend.')
-    parser.add_argument('backend_dir', type=Path, help='Path to PyInstaller backend output dir.')
+    parser.add_argument('backend_dir', type=Path, nargs='?', help='Path to PyInstaller backend output dir.')
+    parser.add_argument('--find-wheel', type=Path, default=None, help='Print newest matching slim OpenCV wheel path.')
     parser.add_argument('--bundle-ocr', action='store_true', help='Keep bundled rapidocr/models.')
     parser.add_argument('--smoke-test', action='store_true', help='Run live sidecar handshake check.')
     args = parser.parse_args(argv)
+
+    if args.find_wheel is not None:
+        found = find_slim_wheel(args.find_wheel)
+        if found is not None:
+            print(found.resolve())
+        return 0
+
+    if args.backend_dir is None:
+        parser.error('backend_dir is required unless --find-wheel is specified')
 
     before = dir_size_bytes(args.backend_dir)
     saved = prune_backend(args.backend_dir, bundle_ocr=args.bundle_ocr)
