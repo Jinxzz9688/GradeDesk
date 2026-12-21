@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -237,6 +238,12 @@ def find_slim_wheel(wheels_dir: Path, *, py_tag: str | None = None, plat_tag: st
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(encoding='utf-8', errors='replace')
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description='Prune and verify GradeDesk Windows package.')
     parser.add_argument('backend_dir', type=Path, nargs='?', help='Path to PyInstaller output dir.')
     parser.add_argument('--find-wheel', type=Path, default=None, help='Print newest matching slim OpenCV wheel path.')
@@ -264,7 +271,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.startup_check:
         exe = args.backend_dir / ('GradeDesk.exe' if sys.platform == 'win32' else 'GradeDesk')
-        res = subprocess.run([str(exe), '--startup-check'], capture_output=True, text=True, timeout=30)
+        env = dict(os.environ)
+        env['PYTHONUTF8'] = '1'
+        env['PYTHONIOENCODING'] = 'utf-8'
+        res = subprocess.run(
+            [str(exe), '--startup-check'],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            env=env,
+            timeout=30,
+        )
         if res.returncode != 0:
             raise RuntimeError(f'startup-check failed ({res.returncode}): {res.stdout}\n{res.stderr}')
         print(res.stdout.strip())

@@ -119,8 +119,32 @@ def _wait_ready(base_url: str, timeout: float = 12.0) -> None:
     raise RuntimeError('本地 Web 服务启动超时')
 
 
+def _configure_stdio() -> None:
+    """Ensure stdout/stderr never fail on Windows cp1252 consoles or --windowed runs."""
+    for name in ('stdout', 'stderr'):
+        stream = getattr(sys, name, None)
+        if stream is not None and hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(encoding='utf-8', errors='replace')
+            except Exception:
+                pass
+
+
+def _safe_print(text: str, *, stderr: bool = False) -> None:
+    stream = sys.stderr if stderr else sys.stdout
+    if stream is None:
+        return
+    try:
+        print(text, file=stream, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(stream, 'encoding', None) or 'ascii'
+        fallback = text.encode(enc, errors='replace').decode(enc, errors='replace')
+        print(fallback, file=stream, flush=True)
+
+
 def run_startup_check(dist_dir: Path) -> int:
     """Self-test the local HTTP service, static Web panel, and authenticated API."""
+    _configure_stdio()
     with tempfile.TemporaryDirectory(prefix='gradedesk_check_', ignore_cleanup_errors=True) as tmp:
         token = secrets.token_urlsafe(24)
         sock = _bind_socket('127.0.0.1', 0)
@@ -140,7 +164,7 @@ def run_startup_check(dist_dir: Path) -> int:
             with request.urlopen(req, timeout=3) as r:
                 info = json.loads(r.read().decode('utf-8'))
                 assert len(info.get('steps', [])) == 5, f'系统信息异常: {info}'
-            print(f"GradeDesk Web 自检通过：{base} (platform={info.get('platform')})")
+            _safe_print(f"GradeDesk Web startup check OK: {base} (platform={info.get('platform')})")
             return 0
         finally:
             server.should_exit = True
@@ -151,6 +175,7 @@ def run_startup_check(dist_dir: Path) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     multiprocessing.freeze_support()
+    _configure_stdio()
     parser = argparse.ArgumentParser(description='纸羽 GradeDesk 本地 Web 工作台启动器')
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=0)
@@ -169,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
         dist_dir = find_frontend_dist()
     except FileNotFoundError as exc:
         log.error('启动失败: %s', format_exception_safe(exc))
-        print(str(exc), file=sys.stderr)
+        _safe_print(str(exc), stderr=True)
         return 1
 
     if args.startup_check:
@@ -177,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
             return run_startup_check(dist_dir)
         except Exception as exc:
             log.error('启动自检失败: %s', format_exception_safe(exc))
-            print(f'启动自检失败：{exc}', file=sys.stderr)
+            _safe_print(f'启动自检失败：{exc}', stderr=True)
             return 1
 
     sock = _bind_socket(args.host, args.port)
@@ -222,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
 
         threading.Thread(target=_open_when_ready, name='gradedesk-open-browser', daemon=True).start()
     else:
-        print(json.dumps({'ready': True, 'host': actual_host, 'port': actual_port, 'url': base_url}), flush=True)
+        _safe_print(json.dumps({'ready': True, 'host': actual_host, 'port': actual_port, 'url': base_url}))
 
     try:
         server.run(sockets=[sock])

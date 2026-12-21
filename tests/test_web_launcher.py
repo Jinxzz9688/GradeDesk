@@ -1,15 +1,64 @@
+from contextlib import contextmanager
+import io
+import json
 import os
+import socket
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib import error as urlerror, request as urlrequest
 
-from fastapi.testclient import TestClient
+import uvicorn
 
 from core import app_log, native_dialog
 from server.app import create_app
 import web_launcher
+
+
+def _http_request(base_url, path, *, method='GET', headers=None, body=None):
+    req_headers = dict(headers or {})
+    data = None
+    if body is not None:
+        req_headers['Content-Type'] = 'application/json'
+        data = json.dumps(body, ensure_ascii=False).encode('utf-8')
+    req = urlrequest.Request(base_url + path, data=data, headers=req_headers, method=method)
+    try:
+        with urlrequest.urlopen(req, timeout=5) as resp:
+            return resp.status, resp.read().decode('utf-8')
+    except urlerror.HTTPError as exc:
+        return exc.code, exc.read().decode('utf-8')
+
+
+@contextmanager
+def _live_server(app):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(('127.0.0.1', 0))
+    sock.listen(32)
+    port = sock.getsockname()[1]
+    base_url = f'http://127.0.0.1:{port}'
+    server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, log_level='error', access_log=False))
+    thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                status, text = _http_request(base_url, '/api/health')
+                if status == 200 and json.loads(text).get('ok'):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise RuntimeError('Local test backend failed to start')
+        yield base_url
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+        sock.close()
 
 
 class WebLauncherAndDialogTests(unittest.TestCase):
@@ -59,28 +108,33 @@ class WebLauncherAndDialogTests(unittest.TestCase):
                     static_dir=dist,
                     on_shutdown_request=lambda: shutdown_called.append(True),
                 )
-                with TestClient(app) as client:
+                with _live_server(app) as base_url:
                     # Static UI root is public (no auth header needed)
-                    r_ui = client.get('/')
-                    self.assertEqual(r_ui.status_code, 200)
-                    self.assertIn('<div id="root">', r_ui.text)
+                    ui_code, ui_text = _http_request(base_url, '/')
+                    self.assertEqual(ui_code, 200)
+                    self.assertIn('<div id="root">', ui_text)
 
                     # API routes still strictly require Bearer token
-                    self.assertEqual(client.post('/api/system/pick-path', json={'kind': 'file'}).status_code, 401)
+                    unauth_code, _ = _http_request(
+                        base_url, '/api/system/pick-path', method='POST', body={'kind': 'file'}
+                    )
+                    self.assertEqual(unauth_code, 401)
 
                     auth = {'Authorization': 'Bearer tok-web-test-12345'}
                     with patch('server.app.native_pick_path', return_value=['/tmp/1.pdf', '/tmp/2.pdf']):
-                        r_pick = client.post(
+                        pick_code, pick_text = _http_request(
+                            base_url,
                             '/api/system/pick-path',
+                            method='POST',
                             headers=auth,
-                            json={'kind': 'multiple', 'title': '导入', 'extensions': ['pdf']},
+                            body={'kind': 'multiple', 'title': '导入', 'extensions': ['pdf']},
                         )
-                    self.assertEqual(r_pick.status_code, 200)
-                    self.assertEqual(r_pick.json(), {'paths': ['/tmp/1.pdf', '/tmp/2.pdf'], 'cancelled': False})
+                    self.assertEqual(pick_code, 200)
+                    self.assertEqual(json.loads(pick_text), {'paths': ['/tmp/1.pdf', '/tmp/2.pdf'], 'cancelled': False})
 
                     with patch('server.app.threading.Timer') as timer_cls:
-                        r_stop = client.post('/api/system/shutdown', headers=auth)
-                    self.assertEqual(r_stop.status_code, 200)
+                        stop_code, _ = _http_request(base_url, '/api/system/shutdown', method='POST', headers=auth)
+                    self.assertEqual(stop_code, 200)
                     timer_cls.assert_called_once()
                     # Trigger scheduled callback synchronously to verify wiring
                     timer_cls.call_args.args[1]()
@@ -95,6 +149,18 @@ class WebLauncherAndDialogTests(unittest.TestCase):
             with patch.dict(os.environ, {'GRADEDESK_LOG_DIR': str(Path(tmp) / 'logs')}):
                 rc = web_launcher.run_startup_check(dist)
             self.assertEqual(rc, 0)
+
+    def test_safe_print_handles_cp1252_and_none_stdout(self):
+        raw = io.BytesIO()
+        cp1252_stream = io.TextIOWrapper(raw, encoding='cp1252')
+        with patch.object(web_launcher.sys, 'stdout', cp1252_stream):
+            web_launcher._safe_print('GradeDesk 自检通过 OK')
+        cp1252_stream.flush()
+        self.assertIn(b'GradeDesk', raw.getvalue())
+        self.assertIn(b'OK', raw.getvalue())
+
+        with patch.object(web_launcher.sys, 'stdout', None):
+            web_launcher._safe_print('windowed-mode-no-console')
 
 
 if __name__ == '__main__':

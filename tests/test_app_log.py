@@ -1,15 +1,63 @@
+from contextlib import contextmanager
+import json
 import os
+import socket
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib import error as urlerror, request as urlrequest
 
-from fastapi.testclient import TestClient
+import uvicorn
 
 from core import app_log
 from server.app import create_app
 from server.tasks import TaskManager
+
+
+def _http_json(base_url, path, *, method='GET', headers=None, body=None):
+    req_headers = dict(headers or {})
+    data = None
+    if body is not None:
+        req_headers['Content-Type'] = 'application/json'
+        data = json.dumps(body, ensure_ascii=False).encode('utf-8')
+    req = urlrequest.Request(base_url + path, data=data, headers=req_headers, method=method)
+    try:
+        with urlrequest.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode('utf-8'))
+    except urlerror.HTTPError as exc:
+        payload = exc.read().decode('utf-8')
+        return exc.code, json.loads(payload) if payload else {}
+
+
+@contextmanager
+def _live_server(app):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(('127.0.0.1', 0))
+    sock.listen(32)
+    port = sock.getsockname()[1]
+    base_url = f'http://127.0.0.1:{port}'
+    server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, log_level='error', access_log=False))
+    thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                status, data = _http_json(base_url, '/api/health')
+                if status == 200 and data.get('ok'):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise RuntimeError('Local test backend failed to start')
+        yield base_url
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+        sock.close()
 
 
 class AppLogTests(unittest.TestCase):
@@ -114,39 +162,44 @@ class AppLogTests(unittest.TestCase):
 
             with patch.dict(os.environ, {'GRADEDESK_LOG_DIR': str(log_root)}):
                 app = create_app(data_dir=data_root, token=token)
-                with TestClient(app) as client:
+                with _live_server(app) as base_url:
                     # Unauthorized call is logged as 401 without leaking token
-                    r401 = client.get('/api/system/logs', headers={'Authorization': 'Bearer wrong_secret_99999'})
-                    self.assertEqual(r401.status_code, 401)
+                    code401, _ = _http_json(
+                        base_url,
+                        '/api/system/logs',
+                        headers={'Authorization': 'Bearer wrong_secret_99999'},
+                    )
+                    self.assertEqual(code401, 401)
 
                     auth = {'Authorization': f'Bearer {token}'}
-                    r_logs = client.get('/api/system/logs?lines=50', headers=auth)
-                    self.assertEqual(r_logs.status_code, 200)
-                    payload = r_logs.json()
+                    code_logs, payload = _http_json(base_url, '/api/system/logs?lines=50', headers=auth)
+                    self.assertEqual(code_logs, 200)
                     self.assertEqual(Path(payload['log_dir']), log_root)
                     joined = '\n'.join(payload['entries']['backend'])
                     self.assertIn('/api/system/logs -> 401', joined)
                     self.assertNotIn('wrong_secret_99999', joined)
                     self.assertNotIn(token, joined)
 
-                    r_rep = client.get('/api/system/logs/report?lines=40', headers=auth)
-                    self.assertEqual(r_rep.status_code, 200)
-                    self.assertIn('脱敏运行诊断报告', r_rep.json()['report'])
+                    code_rep, rep_payload = _http_json(base_url, '/api/system/logs/report?lines=40', headers=auth)
+                    self.assertEqual(code_rep, 200)
+                    self.assertIn('脱敏运行诊断报告', rep_payload['report'])
 
-                    r_exp = client.post(
+                    code_exp, _ = _http_json(
+                        base_url,
                         '/api/system/logs/export',
+                        method='POST',
                         headers=auth,
-                        json={'path': str(export_file), 'lines': 60},
+                        body={'path': str(export_file), 'lines': 60},
                     )
-                    self.assertEqual(r_exp.status_code, 200)
+                    self.assertEqual(code_exp, 200)
                     self.assertTrue(export_file.is_file())
                     exported = export_file.read_text(encoding='utf-8-sig')
                     self.assertIn('脱敏运行诊断报告', exported)
                     self.assertNotIn(token, exported)
 
                     with patch('server.app.open_path') as mocked_open:
-                        r_open = client.post('/api/system/logs/open', headers=auth)
-                        self.assertEqual(r_open.status_code, 200)
+                        code_open, _ = _http_json(base_url, '/api/system/logs/open', method='POST', headers=auth)
+                        self.assertEqual(code_open, 200)
                         mocked_open.assert_called_once_with(log_root)
                 app_log.close_logging()
 

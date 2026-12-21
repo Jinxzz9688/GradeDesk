@@ -2,6 +2,8 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
 set "PROJECT_DIR=%~dp0"
 set "VENV_PY=%PROJECT_DIR%.venv\Scripts\python.exe"
 set "DESKTOP_DIR=%PROJECT_DIR%desktop"
