@@ -1,11 +1,15 @@
 import unittest
 from types import SimpleNamespace
 import fitz
+from app import App
 from core.engine import overlay_pdf
 from core.review_fast import IssueQueue, batch_issues
 
 
 class LiveWorkTests(unittest.TestCase):
+    def test_grading_allows_review(self):
+        app = SimpleNamespace(scan_busy=False, busy=True, grading_task=True)
+        self.assertFalse(App.locked(app, allow_grading=True))
 
     def test_live_review(self):
         runs = [dict(submission=i, revision=1, results=[dict(page=1, verdict='needs_review')]) for i in range(3)]

@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import gc
 import json
 import os
 import socket
@@ -41,6 +42,7 @@ def _live_server(app):
     base_url = f'http://127.0.0.1:{port}'
     server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, log_level='error', access_log=False))
     thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
+    gc.collect()
     thread.start()
     try:
         deadline = time.monotonic() + 5

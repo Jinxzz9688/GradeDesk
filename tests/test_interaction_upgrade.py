@@ -13,8 +13,10 @@ from core.pipeline import grade_template
 from core.print_output import print_position_confirmed, remember_print_position
 from core.privacy import optional_edge_mask
 from core.project_store import load_project, new_project, review_file_signature, write_project
+from core.review import ReviewPane
 from core.review_fast import FastReviewWindow, IssueQueue, batch_issues, crop_boxes
 from core.view_zoom import bind_navigation, bounded_zoom, page_raster_size, resize_centered
+from core.workflow import Workflow
 
 
 class PrivacyAndPrintTests(unittest.TestCase):
@@ -39,6 +41,24 @@ class PrivacyAndPrintTests(unittest.TestCase):
                 self.assertEqual(len(crop_images),1)
                 self.assertTrue(np.any(crop_images[0][:,-14:]<50))
 
+    def test_prepared_batch_starts_without_a_confirmation_or_save_picker(self):
+        q=dict(id='q',label='1',page=1,type='简答',prompt='题干',answer='key',rubric='规则',confirmed=True,
+               write_box=[.2,.3,.5,.4],bbox=[.2,.3,.5,.4])
+        project=new_project()
+        project.update(submissions=[dict(batch_id='b',mapping=[1])],layout_engine_version=86)
+        from core.layout_approval import approve
+        project['questions']=[q]
+        approve(project)
+        for path in (None,'saved.gradedesk.json'):
+            pane=SimpleNamespace(project=project,path=path,checkpoint=Mock(),save=Mock(),
+                                 grade_connections=lambda:({'_grading_mode':'fast'},None,'issues'),
+                                 paper_size=lambda:[195,270],batch_progress_text=Mock(),batch_progress_bar=Mock(),worker=Mock())
+            with patch('core.workflow.messagebox') as dialogs:
+                Workflow.start_prepared_batch(pane,'b',None,[q],0)
+                pane.worker.assert_called_once()
+                self.assertEqual(dialogs.mock_calls,[])
+                pane.save.assert_not_called()
+                self.assertEqual(pane.checkpoint.call_count,int(path is None))
 
     def test_legacy_whole_page_hides_header_without_enabling_edge_mask(self):
         image=np.full((200,160,3),255,dtype=np.uint8)
@@ -103,6 +123,40 @@ class ZoomTests(unittest.TestCase):
         self.assertAlmostEqual(zoom.call_args.args[0],1/1.15)
 
 
+class ReviewHarness:
+    quick_verdict=ReviewPane.quick_verdict
+    _apply_verdict=ReviewPane._apply_verdict
+    review_card=ReviewPane.review_card
+    undo=ReviewPane.undo
+    undo_key=ReviewPane.undo_key
+    release=ReviewPane.release
+    press=ReviewPane.press
+    rows=ReviewPane.rows
+    motion=ReviewPane.motion
+    save_edits=ReviewPane.save_edits
+    save_run_edits=ReviewPane.save_run_edits
+    confirm_location=ReviewPane.confirm_location
+
+    def __init__(self,path,project):
+        class Store(Workflow):
+            def paper_size(self):return [195,270]
+            def locked(self):return False
+        self.app=Store();self.app.project=project;self.app.path=path
+        self.app.status=Mock()
+        self.app._review_file_baseline=review_file_signature(path,project)
+        self.run=project['runs'][0];self.selected=self.run['results'][0]
+        self.history=deque(maxlen=40)
+        self.drag=None;self.drag_before=None;self.adjusted_position=None
+        self.page_index=0;self.w,self.h=500,800
+        self.blank=Mock();self.blank.get.return_value=False
+        self.trans=Mock();self.trans.get.return_value='student answer'
+        self.can=Mock(canvasx=lambda x:x,canvasy=lambda y:y,gettags=lambda _:())
+        self.offset=lambda:(0,0)
+        self._is_choice=lambda row:False
+        self.allowed=lambda:True
+        self.sub=lambda:project['submissions'][self.run['submission']]
+        self.focus_issue=Mock();self.select=Mock();self.draw=Mock()
+        self.advance_if_needed=Mock();self.update_review_tools=Mock()
 
 
 def review_case(path):
@@ -119,9 +173,99 @@ def review_case(path):
 
 
 class ReviewUpgradeTests(unittest.TestCase):
+    def test_undo_verdict_and_drag_restores_the_journal_exactly(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'work.gradedesk.json'
+            case=review_case(path);pane=ReviewHarness(path,case)
+            row=pane.selected;original=copy.deepcopy(row)
+            pane.press(SimpleNamespace(x=110,y=181))
+            pane.motion(SimpleNamespace(x=152,y=212))
+            pane.release(None)
+            dragged=copy.deepcopy(row)
+            self.assertNotEqual(dragged['mark_box'],original['mark_box'])
+            self.assertEqual(pane.can.move.call_count,1)
+            pane.quick_verdict('correct',advance=False)
+            self.assertEqual(load_project(path)['runs'][0]['results'][0]['verdict'],'correct')
+            self.assertEqual(pane.undo_key(),'break')
+            self.assertEqual(row,dragged)
+            self.assertEqual(load_project(path)['runs'][0]['results'][0],dragged)
+            self.assertEqual(pane.undo_key(),'break')
+            self.assertEqual(row,original)
+            self.assertEqual(load_project(path)['runs'][0]['results'][0],original)
+            self.assertEqual(pane.focus_issue.call_count,2)
 
+    def test_undo_location_click_blank_and_position_confirmation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'work.gradedesk.json'
+            case=review_case(path);row=case['runs'][0]['results'][0]
+            row.update(verdict='incorrect',position_pending=True,geometry_review=True)
+            write_project(path,case);pane=ReviewHarness(path,case)
+            pending=copy.deepcopy(row)
+            pane.press(SimpleNamespace(x=175,y=233))
+            located=copy.deepcopy(row)
+            self.assertFalse(located['position_pending'])
+            self.assertFalse(located['geometry_review'])
+            self.assertTrue(located['reviewed'])
+            pane.quick_verdict('incorrect',advance=False,blank=True)
+            self.assertTrue(row['is_blank'])
+            self.assertEqual(row['transcription'],'')
+            self.assertTrue(row['reviewed'])
+            for expected in (located,pending):
+                self.assertEqual(pane.undo_key(),'break')
+                self.assertEqual(load_project(path)['runs'][0]['results'][0],expected)
+            # Standalone confirm_location still works and is undoable for geometry-only holds.
+            row.update(verdict='correct',position_pending=False,geometry_review=True,reviewed=False,
+                       mark_box=[.2,.2,.3,.25])
+            before_confirm=copy.deepcopy(row)
+            pane.confirm_location()
+            self.assertTrue(row['reviewed'])
+            self.assertFalse(row['geometry_review'])
+            self.assertEqual(pane.undo_key(),'break')
+            self.assertEqual(load_project(path)['runs'][0]['results'][0],before_confirm)
 
+    def test_fast_queue_skip_grade_cross_sheet_and_undo(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'work.gradedesk.json'
+            case=review_case(path);pane=ReviewHarness(path,case)
+            queue=IssueQueue(batch_issues(case,pane.run))
+            popup=SimpleNamespace(pane=pane,queue=queue,current_crop=object(),render=Mock())
+            self.assertEqual(queue.remaining,2)
+            self.assertEqual(queue.current[0]['submission'],0)
+            # These actions are dispatched by Space, 1, 3 and Ctrl+Z.
+            self.assertEqual(FastReviewWindow.dispatch(popup,'skip'),'break')
+            self.assertEqual(queue.current[0]['submission'],1)
+            self.assertEqual(FastReviewWindow.dispatch(popup,'correct'),'break')
+            data=load_project(path)['runs']
+            self.assertEqual(data[1]['results'][0]['verdict'],'correct')
+            self.assertEqual(data[1]['results'][0]['coordinate_space'],'template')
+            self.assertEqual(queue.current[0]['submission'],0)
+            FastReviewWindow.dispatch(popup,'blank')
+            self.assertIsNone(queue.current)
+            self.assertEqual(queue.remaining,0)
+            row=load_project(path)['runs'][0]['results'][0]
+            self.assertTrue(row['is_blank'])
+            FastReviewWindow.dispatch(popup,'undo')
+            self.assertEqual(queue.remaining,1)
+            self.assertEqual(queue.current[0]['submission'],0)
+            self.assertEqual(load_project(path)['runs'][0]['results'][0]['verdict'],'needs_review')
+            self.assertEqual(popup.render.call_count,4)
 
+    def test_fast_score_keeps_position_pending_and_does_not_advance_on_save_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'work.gradedesk.json'
+            case=review_case(path);pane=ReviewHarness(path,case);row=pane.selected
+            row['position_pending']=True
+            queue=IssueQueue(batch_issues(case,pane.run))
+            pane.save_edits=Mock(return_value=False)
+            before=copy.deepcopy(row)
+            self.assertFalse(queue.apply('correct',pane.review_card))
+            self.assertEqual(row,before)
+            self.assertEqual(queue.current[0]['submission'],0)
+            pane.save_edits=lambda *rows:ReviewPane.save_edits(pane,*rows)
+            self.assertTrue(queue.apply('correct',pane.review_card))
+            self.assertEqual(queue.remaining,2)
+            self.assertEqual(queue.current[0]['submission'],1)
+            self.assertTrue(load_project(path)['runs'][0]['results'][0]['position_pending'])
 
     def test_review_crop_keeps_original_wide_window_and_off_box_answer(self):
         row=dict(page=1,read_box=[.1,.2,.7,.28],review_read_box=[.34,.22,.55,.28],

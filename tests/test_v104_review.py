@@ -12,6 +12,7 @@ from core.ownership import focused_window,neighbor_owns,choice_location,isolate_
 from core.pipeline import grade_template
 from core.pdf_reference import apply_native_pages
 from core.spelling import spelling_spec,spelling_verdict
+from core.viewer import PageViewer,scanned_sheets
 
 
 PAPER=[195,270]
@@ -29,6 +30,13 @@ class ReviewFixTests(unittest.TestCase):
         self.assertGreater(out['choice_slot_box'][0],.46)
         self.assertFalse(out.get('native_multi_review'))
 
+    def test_preview_moves_between_sheets_with_reverse_back_pairing(self):
+        sheets=scanned_sheets(['f1','f2'],['b2','b1'],True)
+        pane=SimpleNamespace(sheets=sheets,sheet_index=0,index=1,can=Mock(),draw=Mock())
+        PageViewer.move_sheet(pane,1)
+        self.assertEqual((pane.pages,pane.index),(['f2','b2'],1))
+        PageViewer.move_sheet(pane,1)
+        self.assertEqual(pane.sheet_index,1)
 
     def test_uncertain_wrong_word_but_not_plausible_target(self):
         q=dict(id='a',confirmed=True,type='单词拼写',answer='pushed')

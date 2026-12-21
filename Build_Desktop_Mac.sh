@@ -4,15 +4,9 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 VENV_PY="$PROJECT_DIR/.venv/bin/python"
 DESKTOP_DIR="$PROJECT_DIR/desktop"
-PYI_WORK="$PROJECT_DIR/build/pyi-web"
-PYI_DIST="$PROJECT_DIR/dist"
-APP_BUNDLE="$PYI_DIST/GradeDesk.app"
-LOGO_PNG="$PROJECT_DIR/assets/logo.png"
-
-BUNDLE_OCR="${GRADEDESK_BUNDLE_OCR:-0}"
-USE_SLIM_OPENCV="${GRADEDESK_SLIM_OPENCV:-1}"
-MAKE_DMG=1
-
+RES_BACKEND_DIR="$DESKTOP_DIR/src-tauri/resources/backend"
+PYI_WORK="$PROJECT_DIR/build/pyi-backend"
+PYI_DIST="$PROJECT_DIR/build/pyi-dist"
 TMP_CLEANUP=()
 cleanup_tmp() {
   for p in "${TMP_CLEANUP[@]:-}"; do
@@ -21,50 +15,35 @@ cleanup_tmp() {
 }
 trap cleanup_tmp EXIT
 
+BUNDLE_OCR="${GRADEDESK_BUNDLE_OCR:-0}"
+USE_SLIM_OPENCV="${GRADEDESK_SLIM_OPENCV:-1}"
+FAST_MODE=0
+
 for arg in "$@"; do
   case "$arg" in
+    --fast) FAST_MODE=1 ;;
     --bundle-ocr) BUNDLE_OCR=1 ;;
     --stock-opencv) USE_SLIM_OPENCV=0 ;;
-    --app-only) MAKE_DMG=0 ;;
     *)
-      echo "未知参数：$arg（支持 --bundle-ocr / --stock-opencv / --app-only）" >&2
+      echo "未知参数：$arg（支持 --fast / --bundle-ocr / --stock-opencv）" >&2
       exit 1
       ;;
   esac
 done
+
+if [ "$FAST_MODE" = "1" ]; then
+  echo ">>> 快速模式：构建轻量本地 Tauri .app（复用本机 .venv）..."
+  (cd "$DESKTOP_DIR" && pnpm tauri build --bundles app)
+  echo "完成：$DESKTOP_DIR/src-tauri/target/release/bundle/macos/GradeDesk.app"
+  exit 0
+fi
 
 if [ ! -x "$VENV_PY" ]; then
   echo "错误：未找到 $VENV_PY，请先创建 Python 3.12 虚拟环境并安装 requirements.txt。" >&2
   exit 1
 fi
 
-build_icns() {
-  local out_icns="$1"
-  local tmp_dir
-  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/gradedesk_icon.XXXXXX")"
-  TMP_CLEANUP+=("$tmp_dir")
-  local iconset="$tmp_dir/AppIcon.iconset"
-  mkdir -p "$iconset"
-  if [ -f "$LOGO_PNG" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
-    for sz in 16 32 128 256 512; do
-      sips -z "$sz" "$sz" "$LOGO_PNG" --out "$iconset/icon_${sz}x${sz}.png" >/dev/null
-      local sz2=$((sz * 2))
-      sips -z "$sz2" "$sz2" "$LOGO_PNG" --out "$iconset/icon_${sz}x${sz}@2x.png" >/dev/null
-    done
-    iconutil -c icns "$iconset" -o "$out_icns"
-  fi
-}
-
-echo ">>> [1/5] 构建 Web 面板静态资源 (desktop/dist)..."
-(
-  cd "$DESKTOP_DIR"
-  if [ ! -d node_modules ]; then
-    pnpm install --frozen-lockfile
-  fi
-  pnpm build
-)
-
-echo ">>> [2/5] 检查 PyInstaller 与精简 OpenCV 打包环境..."
+echo ">>> [1/5] 检查 PyInstaller 与打包 Python 环境..."
 if ! "$VENV_PY" -c "import PyInstaller" >/dev/null 2>&1; then
   if command -v uv >/dev/null 2>&1; then
     uv pip install --python "$VENV_PY" pyinstaller==6.16.0
@@ -104,25 +83,15 @@ else
   echo ">>> 默认不内置 30 MB OCR 模型（首次使用离线 OCR 时自动下载到用户缓存目录）。"
 fi
 
-echo ">>> [3/5] 使用 PyInstaller 构建纯 Python + Web 独立 macOS 应用 (dist/GradeDesk.app)..."
-rm -rf "$PYI_WORK" "$APP_BUNDLE" "$PYI_DIST/GradeDesk"
-mkdir -p "$PYI_DIST"
-
-ICON_TMP="$(mktemp -d "${TMPDIR:-/tmp}/gradedesk_icns.XXXXXX")/AppIcon.icns"
-TMP_CLEANUP+=("$(dirname "$ICON_TMP")")
-build_icns "$ICON_TMP"
-ICON_ARG=()
-if [ -f "$ICON_TMP" ]; then
-  ICON_ARG=(--icon "$ICON_TMP")
-fi
+echo ">>> [2/5] 打包精简 Python 后端 sidecar (gradedesk-backend)..."
+rm -rf "$PYI_WORK" "$PYI_DIST" "$RES_BACKEND_DIR"
+mkdir -p "$DESKTOP_DIR/src-tauri/resources"
 
 (
   cd "$PROJECT_DIR"
   "$PACK_PY" -m PyInstaller \
-    --noconfirm --clean --onedir --windowed \
-    --name GradeDesk \
-    --osx-bundle-identifier com.gradedesk.app \
-    "${ICON_ARG[@]}" \
+    --noconfirm --clean --onedir --console \
+    --name gradedesk-backend \
     --workpath "$PYI_WORK" \
     --distpath "$PYI_DIST" \
     --specpath "$PYI_WORK" \
@@ -146,13 +115,16 @@ fi
     --exclude-module torch \
     --exclude-module paddle \
     --exclude-module openvino \
+    --exclude-module core.app_shell \
+    --exclude-module core.classroom_ui \
+    --exclude-module core.curriculum_ui \
+    --exclude-module core.reference_dialog \
     --hidden-import uvicorn.logging \
     --hidden-import uvicorn.loops.auto \
     --hidden-import uvicorn.protocols.http.auto \
     --hidden-import uvicorn.protocols.websockets.auto \
     --hidden-import uvicorn.lifespan.on \
     --hidden-import server.app \
-    --hidden-import server.main \
     --hidden-import server.session \
     --hidden-import server.tasks \
     --hidden-import server.workflow_ops \
@@ -162,7 +134,6 @@ fi
     --hidden-import core.app_log \
     --hidden-import core.native_dialog \
     --hidden-import core.scan_capture \
-    --add-data "$PROJECT_DIR/desktop/dist:desktop/dist" \
     --add-data "$PROJECT_DIR/LICENSE:." \
     --add-data "$PROJECT_DIR/subjects:subjects" \
     --add-data "$PROJECT_DIR/assets:assets" \
@@ -170,81 +141,129 @@ fi
     --collect-all rapidocr \
     --collect-all onnxruntime \
     --collect-all websockets \
-    web_launcher.py
+    server/main.py
 )
 
-# PyInstaller --windowed --onedir also creates a non-bundle dist/GradeDesk directory; remove it.
-rm -rf "$PYI_DIST/GradeDesk"
+mv "$PYI_DIST/gradedesk-backend" "$RES_BACKEND_DIR"
 
-# Stage, prune, strip, sign, self-test, and package DMG in TMPDIR so iCloud Desktop
-# FileProvider never injects extended attributes during codesign.
-STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/gradedesk_stage.XXXXXX")"
-TMP_CLEANUP+=("$STAGE_ROOT")
-STAGE_APP="$STAGE_ROOT/GradeDesk.app"
-ditto --norsrc "$APP_BUNDLE" "$STAGE_APP"
+echo ">>> [3/5] 裁剪后端冗余文件、剥离调试符号并重签名..."
+INTERNAL_DIR="$RES_BACKEND_DIR/_internal"
 
-echo ">>> [4/5] 裁剪冗余文件、剥离符号、签名并执行自检..."
-for BASE_DIR in "$STAGE_APP/Contents/Frameworks" "$STAGE_APP/Contents/Resources"; do
-  [ -d "$BASE_DIR" ] || continue
-  if [ "$BUNDLE_OCR" != "1" ]; then
-    rm -rf "$BASE_DIR/rapidocr/models"
-  fi
-  rm -rf \
-    "$BASE_DIR/onnxruntime/transformers" \
-    "$BASE_DIR/onnxruntime/quantization" \
-    "$BASE_DIR/onnxruntime/tools" \
-    "$BASE_DIR/onnxruntime/datasets" \
-    "$BASE_DIR/onnxruntime/backend" \
-    "$BASE_DIR/onnxruntime/ThirdPartyNotices.txt" \
-    "$BASE_DIR/onnxruntime/Privacy.md"
+# 1. Remove bundled OCR models unless explicitly requested (--bundle-ocr)
+if [ "$BUNDLE_OCR" != "1" ]; then
+  rm -rf "$INTERNAL_DIR/rapidocr/models"
+fi
 
-  ORT_PYBIND="$BASE_DIR/onnxruntime/capi/onnxruntime_pybind11_state.so"
-  if [ -f "$ORT_PYBIND" ] && ! otool -L "$ORT_PYBIND" | grep -q "libonnxruntime"; then
-    rm -f "$BASE_DIR"/onnxruntime/capi/libonnxruntime*.dylib
-    rm -f "$BASE_DIR"/libonnxruntime*.dylib
-  fi
-  if ! ls "$BASE_DIR"/PIL/_avif*.so >/dev/null 2>&1; then
-    rm -f "$BASE_DIR"/PIL/.dylibs/libavif*.dylib
-    rm -f "$BASE_DIR"/libavif*.dylib
-  fi
-  find "$BASE_DIR" -name '*.pyi' -delete 2>/dev/null || true
-done
+# 2. Remove unused onnxruntime tooling/training helpers & dead libonnxruntime dylib
+rm -rf \
+  "$INTERNAL_DIR/onnxruntime/transformers" \
+  "$INTERNAL_DIR/onnxruntime/quantization" \
+  "$INTERNAL_DIR/onnxruntime/tools" \
+  "$INTERNAL_DIR/onnxruntime/datasets" \
+  "$INTERNAL_DIR/onnxruntime/backend" \
+  "$INTERNAL_DIR/onnxruntime/ThirdPartyNotices.txt" \
+  "$INTERNAL_DIR/onnxruntime/Privacy.md"
 
-# Remove any dangling symlinks left after pruning
-find "$STAGE_APP" -type l ! -exec test -e {} \; -delete 2>/dev/null || true
+ORT_PYBIND="$INTERNAL_DIR/onnxruntime/capi/onnxruntime_pybind11_state.so"
+if [ -f "$ORT_PYBIND" ] && ! otool -L "$ORT_PYBIND" | grep -q "libonnxruntime"; then
+  rm -f "$INTERNAL_DIR"/onnxruntime/capi/libonnxruntime*.dylib
+  rm -f "$INTERNAL_DIR"/libonnxruntime*.dylib
+fi
 
-# Strip local symbols from Mach-O shared libraries before signing
+# 3. Remove unused PIL AVIF native library if _avif extension was excluded
+if ! ls "$INTERNAL_DIR"/PIL/_avif*.so >/dev/null 2>&1; then
+  rm -f "$INTERNAL_DIR"/PIL/.dylibs/libavif*.dylib
+  rm -f "$INTERNAL_DIR"/libavif*.dylib
+fi
+
+# 4. Remove typing stubs and any dangling symlinks left after pruning
+find "$INTERNAL_DIR" -name '*.pyi' -delete 2>/dev/null || true
+find "$INTERNAL_DIR" -type l ! -exec test -e {} \; -delete 2>/dev/null || true
+
+# 5. Strip local symbols from native shared libraries, then re-sign for Apple Silicon execution
 while IFS= read -r binfile; do
   chmod u+w "$binfile" 2>/dev/null || true
   strip -x "$binfile" 2>/dev/null || true
-done < <(find "$STAGE_APP/Contents/Frameworks" -type f \( -name '*.so' -o -name '*.dylib' \) 2>/dev/null || true)
+  codesign --force --sign - "$binfile" >/dev/null 2>&1 || true
+done < <(find "$INTERNAL_DIR" -type f \( -name '*.so' -o -name '*.dylib' \))
+codesign --force --sign - "$RES_BACKEND_DIR/gradedesk-backend" >/dev/null 2>&1 || true
 
-find "$STAGE_APP" -name '.DS_Store' -delete 2>/dev/null || true
-xattr -cr "$STAGE_APP" 2>/dev/null || true
-codesign --force --deep --sign - "$STAGE_APP"
-codesign --verify --deep --strict "$STAGE_APP"
+echo ">>> 瘦身后后端体积：$(du -sh "$RES_BACKEND_DIR" | awk '{print $1}')"
 
-echo ">>> 瘦身后 .app 体积：$(du -sh "$STAGE_APP" | awk '{print $1}')"
-"$STAGE_APP/Contents/MacOS/GradeDesk" --startup-check
+echo ">>> [4/5] 验证独立后端 sidecar 握手与 /api/health..."
+"$VENV_PY" - "$RES_BACKEND_DIR/gradedesk-backend" <<'PY'
+import json, subprocess, sys, time
+from urllib import request
 
-rm -rf "$APP_BUNDLE"
-ditto --norsrc "$STAGE_APP" "$APP_BUNDLE"
+exe = sys.argv[1]
+proc = subprocess.Popen(
+    [exe, "--host", "127.0.0.1", "--port", "0", "--token", "build-smoke-token"],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+)
+try:
+    line = proc.stdout.readline().strip()
+    if not line:
+        raise RuntimeError("sidecar exited early: " + proc.stderr.read())
+    info = json.loads(line)
+    assert info.get("ready") and info.get("port", 0) > 0, f"bad handshake: {info}"
+    base = f"http://{info['host']}:{info['port']}"
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        try:
+            with request.urlopen(base + "/api/health", timeout=2) as r:
+                if r.status == 200:
+                    break
+        except OSError:
+            time.sleep(0.1)
+    else:
+        raise RuntimeError("sidecar /api/health timeout")
+    req = request.Request(base + "/api/system/info", headers={"Authorization": "Bearer build-smoke-token"})
+    with request.urlopen(req, timeout=3) as r:
+        data = json.loads(r.read().decode("utf-8"))
+        assert len(data.get("steps", [])) == 5, "unexpected system info"
+    print(f"Sidecar 自检通过：{base} (platform={data.get('platform')})")
+finally:
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+PY
 
-if [ "$MAKE_DMG" = "1" ]; then
-  echo ">>> [5/5] 压制 ULMO (LZMA) DMG 安装镜像..."
+echo ">>> [5/5] 构建独立版 macOS Tauri .app 与 .dmg..."
+BUNDLES="${GRADEDESK_MAC_BUNDLES:-app,dmg}"
+MACOS_BUNDLE_DIR="$DESKTOP_DIR/src-tauri/target/release/bundle/macos"
+DMG_BUNDLE_DIR="$DESKTOP_DIR/src-tauri/target/release/bundle/dmg"
+rm -f "$MACOS_BUNDLE_DIR"/rw.*.GradeDesk_*.dmg 2>/dev/null || true
+
+(
+  cd "$DESKTOP_DIR"
+  pnpm tauri build --bundles app
+)
+# Always copy backend via ditto (preserving PyInstaller symlinks instead of Tauri dereferencing them).
+rm -rf "$MACOS_BUNDLE_DIR/GradeDesk.app/Contents/Resources/backend"
+ditto --norsrc "$RES_BACKEND_DIR" "$MACOS_BUNDLE_DIR/GradeDesk.app/Contents/Resources/backend"
+find "$MACOS_BUNDLE_DIR/GradeDesk.app" -name '.DS_Store' -delete 2>/dev/null || true
+xattr -cr "$MACOS_BUNDLE_DIR/GradeDesk.app" 2>/dev/null || true
+codesign --force --deep --sign - "$MACOS_BUNDLE_DIR/GradeDesk.app"
+codesign --verify --deep --strict "$MACOS_BUNDLE_DIR/GradeDesk.app"
+
+if [[ "$BUNDLES" == *"dmg"* ]]; then
   ARCH_TAG="$(uname -m)"
   [ "$ARCH_TAG" = "arm64" ] && ARCH_TAG="aarch64"
   APP_VERSION="$("$VENV_PY" -c "from core.version import APP_VERSION; print(APP_VERSION)")"
-  DMG_OUT="$PYI_DIST/GradeDesk_${APP_VERSION}_${ARCH_TAG}.dmg"
-  STAGE_DMG="$STAGE_ROOT/dmg"
-  mkdir -p "$STAGE_DMG"
-  ditto --norsrc "$STAGE_APP" "$STAGE_DMG/GradeDesk.app"
+  DMG_OUT="$DMG_BUNDLE_DIR/GradeDesk_${APP_VERSION}_${ARCH_TAG}.dmg"
+  mkdir -p "$DMG_BUNDLE_DIR"
+  STAGE_DMG="$(mktemp -d "${TMPDIR:-/tmp}/gradedesk_dmg.XXXXXX")"
+  TMP_CLEANUP+=("$STAGE_DMG")
+  ditto --norsrc "$MACOS_BUNDLE_DIR/GradeDesk.app" "$STAGE_DMG/GradeDesk.app"
   ln -s /Applications "$STAGE_DMG/Applications"
   rm -f "$DMG_OUT"
+  # ULMO (LZMA) requires macOS 10.15+, matching LSMinimumSystemVersion 12.0, and shrinks DMG ~25-35% vs UDZO.
   hdiutil create -volname "GradeDesk" -srcfolder "$STAGE_DMG" -ov -format ULMO "$DMG_OUT"
-  hdiutil verify "$DMG_OUT"
+  rm -rf "$STAGE_DMG"
 fi
 
-echo ">>> 构建完成："
-du -sh "$APP_BUNDLE" 2>/dev/null || true
-ls -lh "$PYI_DIST"/*.dmg 2>/dev/null || true
+echo ">>> 独立版 macOS 分发包构建完成："
+du -sh "$MACOS_BUNDLE_DIR/GradeDesk.app" 2>/dev/null || true
+ls -lh "$DMG_BUNDLE_DIR/" 2>/dev/null || true

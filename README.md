@@ -98,22 +98,14 @@ Windows 版尚未签署发布者证书，Mac 版未经 Apple 公证。请核实�
 
 ## 开发者专区（从源码运行）
 
-仅从源码运行时需要安装 Python 3.12 与 Node.js（pnpm）。前端位于 `desktop/`（React + TypeScript + Vite），后端与启动器为纯 Python（`web_launcher.py` + `server/` + `core/`）。构建一次 Web 静态资源后即可直接运行：
+仅从源码运行时需要安装 Python。Windows 下推荐 Python 3.12，安装时保留 Python Launcher 和 Tcl/Tk。下载并解压源码，双击 `Start.bat`，首次启动需联网安装依赖。
 
-```bash
-cd desktop && pnpm install && pnpm build && cd ..
-python web_launcher.py
+在项目根目录运行以下命令。
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests
 ```
 
-Windows 下也可以直接双击 `Start.bat`，首次启动会自动安装依赖并打开独立浏览器应用窗口。
-
-在项目根目录运行自动化测试：
-
-```bash
-python -m unittest discover -s tests
-cd desktop && pnpm test
-```
-
-部分回归测试依赖教师本机的私有样卷，缺少样卷时自动跳过。打包入口为 `Build_Desktop_Mac.sh`（macOS）和 `Build_Desktop_Win.bat`（Windows）。
+部分回归测试依赖教师本机的私有样卷，缺少样卷时自动跳过。Windows 构建入口为 `Build_EXE.bat`（经典版）或 `Build_Desktop_Win.bat`（Tauri 桌面版），macOS 为 `Build_Desktop_Mac.sh`。如需直接以纯 Python + Web 浏览器窗口模式运行，可在构建 `desktop/dist` 后执行 `python web_launcher.py`。
 
 项目源码按 [GNU AGPL-3.0-only](LICENSE) 发布。第三方组件遵循各自的授权条款。

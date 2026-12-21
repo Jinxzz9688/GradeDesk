@@ -11,6 +11,9 @@ from core.local_preferences import LocalPreferences
 from core.marks import cross_lines,mark_options
 from core.engine import overlay_pdf
 from core.print_output import print_artifact
+from core.review import ReviewPane
+from core.spot_check import trial_remaining,ungraded,audit_rows
+from core.workflow import Workflow
 
 
 def mark(verdict='incorrect'):
@@ -65,6 +68,21 @@ class MarkTests(TestCase):
             plan[0]['marks']['hide_correct']=True
             self.assertFalse(render()[1])
 
+    def test_canvas_cross_resize_updates_existing_lines(self):
+        from core.marks import base_mark_box,mark_options as norm_opts
+        row=mark()
+        pane=SimpleNamespace(app=SimpleNamespace(mark_options=dict(wrong='cross')),w=800,h=1000,can=Mock(),selected=None)
+        ReviewPane.draw_mark(pane,row,0,0)
+        self.assertEqual(pane.can.create_line.call_count,2)
+        pane.can.create_oval.assert_not_called()
+        before=row['mark_box']
+        row['mark_box']=[.2,.2,.4,.25]
+        ReviewPane.resize_mark(pane,row,before,0,0)
+        self.assertEqual(pane.can.create_line.call_count,2)
+        nb=base_mark_box(row['mark_box'],'incorrect',norm_opts({'wrong':'cross'}),(195,270))
+        px_box=[nb[0]*800,nb[1]*1000,nb[2]*800,nb[3]*1000]
+        for i,(a,b) in enumerate(cross_lines(px_box)):
+            pane.can.coords.assert_any_call(f'mark_{id(row)}_cross{i}',*a,*b)
 
     def test_block_unapproved_hidden_ticks(self):
         self.assertTrue(overlay_pdf([dict(mark('correct'),reviewed=False)],[1],210,297,marks={'hide_correct':True}).startswith(b'%PDF'))
@@ -72,4 +90,54 @@ class MarkTests(TestCase):
             overlay_pdf([dict(mark('needs_review'),reviewed=False)],[1],210,297,marks={'hide_correct':True})
 
 
+class ReplayTests(TestCase):
+    def test_real_hanvon_trial_and_rewrite(self):
+        import os
+        from collections import OrderedDict
+        from core.project_store import load_project
+        from core.review_fast import read_crop
+        src=os.environ.get('GRADEDESK_HW_REPLAY')
+        if not src:self.skipTest('需要本机 72 题汉王试扫项目')
+        p=load_project(Path(src))
+        checks=audit_rows(p,p['runs'][0])
+        self.assertIn((0,'P1:P1-Q2-1'),[(run['submission'],row['id']) for run,row,_ in checks])
+        self.assertEqual(sum(row['id'].startswith('P2:P2-Q4-') for _,row,_ in checks),15)
+        cache=OrderedDict()
+        questions={q['id']:q for q in p['questions']}
+        samples=[item for run in p['runs'] for item in audit_rows(p,run,sheet=True)]
+        self.assertEqual(len(samples),72)
+        for run,row,_ in samples:
+            self.assertIsNotNone(read_crop(p,cache,run,row,questions[row['id']]))
 
+class PilotTests(TestCase):
+    def setUp(self):
+        self.run=dict(revision=2,submission=1,results=[mark('correct')])
+        self.project=dict(revision=2,submissions=[dict(batch_id='other'),dict(batch_id='b'),
+                          dict(batch_id='b',excluded=True),dict(batch_id='b')],runs=[self.run],questions=[])
+
+    def test_only_remaining_and_current_version(self):
+        self.assertEqual(ungraded(self.project,'b'),[3])
+        self.assertEqual(trial_remaining(self.project,self.run),[3])
+        self.project['revision']=3
+        self.assertEqual(trial_remaining(self.project,self.run),[])
+
+    def test_resume_does_not_schedule_teacher_results(self):
+        app=SimpleNamespace(project=self.project,locked=lambda:False,tabs=Mock(),stree=Mock(),run_batch=Mock())
+        Workflow.continue_trial(app,self.run)
+        app.stree.selection_set.assert_called_once_with('3')
+        app.run_batch.assert_called_once_with(missing_only=True)
+
+    def test_confirmed_teacher_stack_can_trial_only_first_ungraded(self):
+        from app import App
+        app=SimpleNamespace(project=dict(self.project,teacher_stack_batch='b'),tabs=Mock(),stree=Mock(),run_batch=Mock())
+        App.grade_confirmed_stack(app,trial=True)
+        app.stree.selection_set.assert_called_once_with('3')
+        app.run_batch.assert_called_once_with(True)
+
+    def test_read_only_audit_includes_resolved_rewrites_and_tf(self):
+        self.run['results']+=[dict(mark('correct'),id='r',revision_state='replaced',final_answer_bbox=[.1,.1,.2,.2]),
+                              dict(mark('incorrect'),id='s',tf_reading={'letter':'F'})]
+        old=copy.deepcopy(self.project)
+        self.assertEqual([row['id'] for _,row,_ in audit_rows(self.project,self.run)],['r','s'])
+        self.assertEqual(len(audit_rows(self.project,self.run,sheet=True)),3)
+        self.assertEqual(self.project,old)

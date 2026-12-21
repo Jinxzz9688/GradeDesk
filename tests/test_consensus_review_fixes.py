@@ -15,11 +15,49 @@ from core.layout import review_issue
 from core.pipeline import grade_template
 from core.review_cleanup import normalize_question, repair_saved_review
 from core.revision_agent import _page_inputs
+from core.template_ui import TemplateEditor
 
 PAPER = [195, 270]
 
 
 class ConsensusReviewFixTests(unittest.TestCase):
+    def test_template_editor_clears_stale_auto_layout_note_on_move_resize_and_confirm(self):
+        for kind in ('move', 'resize'):
+            q = {
+                'id': 'q1',
+                'write_box': [0.2, 0.2, 0.4, 0.25],
+                'auto_layout_note': '未确定答题空间，沿用AI候选区域，需检查',
+            }
+            editor = SimpleNamespace(
+                drag_state=(kind, (0.25, 0.22), q['write_box'][:]),
+                mode=SimpleNamespace(get=lambda: '书写区'),
+                q=q,
+                w=1000,
+                h=1000,
+                point=lambda e: (0.30, 0.26),
+                draw=Mock(),
+                can=SimpleNamespace(delete=Mock(), create_rectangle=Mock()),
+            )
+            TemplateEditor.drag(editor, SimpleNamespace())
+            self.assertEqual(q['layout_source'], 'manual')
+            self.assertNotIn('auto_layout_note', q)
+
+        q_confirm = {
+            'id': 'q2',
+            'write_box': [0.2, 0.2, 0.4, 0.25],
+            'anchor': [0.3, 0.225],
+            'auto_layout_note': '未唯一匹配印刷题干，沿用AI候选区域，需检查',
+        }
+        editor = SimpleNamespace(
+            q=q_confirm,
+            index=0,
+            qs=[q_confirm, {'id': 'q3'}],
+            pick=SimpleNamespace(current=Mock()),
+            choose=Mock(),
+        )
+        TemplateEditor.next(editor)
+        self.assertTrue(q_confirm['layout_confirmed'])
+        self.assertNotIn('auto_layout_note', q_confirm)
 
     def test_student_consensus_supplies_ink_reference_for_pipeline_and_revision_agent(self):
         img = np.full((300, 220, 3), 255, np.uint8)
@@ -262,6 +300,48 @@ class ConsensusReviewFixTests(unittest.TestCase):
         self.assertEqual(r['transcription'], 'B')
         self.assertEqual(r['verdict'], 'correct')
 
+    def test_fast_review_click_to_place_and_blank_on_position_pending(self):
+        from core.review import ReviewPane
+        from core.review_fast import FastReviewWindow, IssueQueue
+        q = dict(id='q1', page=1, label='1', write_box=[0.2, 0.3, 0.3, 0.34])
+        row = dict(id='q1', page=1, label='1', verdict='correct', transcription='B',
+                   position_pending=True, geometry_review=True, mark_box=None, reviewed=False)
+        run = dict(submission=0, revision=1, results=[row])
+        pane = SimpleNamespace(
+            app=SimpleNamespace(project={'questions': [q]}, paper_size=lambda: PAPER,
+                                checkpoint=Mock(), status=Mock()),
+            selected=row,
+            run=run,
+            history=[],
+            _is_choice=lambda _: False,
+        )
+        pane.save_edits = lambda *a: True
+        pane.save_edits = lambda *a: True
+        pane.save_run_edits = lambda *a: True
+        pane.update_review_tools = Mock()
+        pane.place_card_position = lambda r0, r1, x, y: ReviewPane.place_card_position(pane, r0, r1, x, y)
+
+        queue = IssueQueue([(run, row)])
+        popup = SimpleNamespace(
+            queue=queue,
+            pane=pane,
+            crop_rect=(10.0, 20.0, 200.0, 100.0, 2.0, 100, 200, 1000, 1000),
+            render=Mock(),
+        )
+        FastReviewWindow.click_crop(popup, SimpleNamespace(x=110, y=70))
+        self.assertFalse(row['position_pending'])
+        self.assertFalse(row['geometry_review'])
+        self.assertTrue(row['reviewed'])
+        self.assertIsNone(queue.current)
+
+        # Marking blank on a position_pending item auto-places on write_box in one click.
+        row_blank = dict(id='q1', page=1, label='1', verdict='needs_review', transcription='',
+                         position_pending=True, geometry_review=True, mark_box=None, reviewed=False)
+        pending = ReviewPane._apply_verdict(pane, row_blank, 'incorrect', '', True)
+        self.assertFalse(pending)
+        self.assertFalse(row_blank['position_pending'])
+        self.assertTrue(row_blank['reviewed'])
+        self.assertIsNotNone(row_blank['mark_box'])
 
     def test_sharp_consensus_preserves_thin_lines_under_subpixel_local_jitter(self):
         from core.teacher_layout import synthesize_virtual_blank
@@ -331,6 +411,59 @@ class ConsensusReviewFixTests(unittest.TestCase):
         self.assertEqual(qs[0]['layout_source'], 'qwen4_direct')
         self.assertIn('原框 1', summary)
 
+    def test_continuous_numbering_roster_fuzzy_fast_review_position_and_parallel_lock(self):
+        from core.worksheet_rows import locate_rows
+        from core.roster_matcher import match_roster, _similarity, _name
+        from core.review import ReviewPane
+        from app import App
+
+        # 1) Continuous numbering (6, 7, 8) in Section 二
+        img = np.full((1000, 800, 3), 255, np.uint8)
+        for num, y in [(6, 220), (7, 320), (8, 420)]:
+            cv2.putText(img, f'{num}.', (180, y), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (20, 20, 20), 2)
+            cv2.line(img, (215, y + 3), (360, y + 3), (30, 30, 30), 2)
+        page = dict(encode(img))
+        rows = [
+            {'text': '二、填空题', 'score': 0.99, 'box': [0.10, 0.14, 0.40, 0.17]},
+            {'text': '6.', 'score': 0.99, 'box': [0.22, 0.20, 0.26, 0.225]},
+            {'text': '7.', 'score': 0.99, 'box': [0.22, 0.30, 0.26, 0.325]},
+            {'text': '8.', 'score': 0.99, 'box': [0.22, 0.40, 0.26, 0.425]},
+        ]
+        qs = [dict(id=f'q{n}', page=1, group='二、填空题', label=str(n)) for n in (6, 7, 8)]
+        locate_rows(qs, page, rows)
+        for q in qs:
+            self.assertEqual(q['layout_source'], 'ocr_print_anchor_v095')
+            self.assertIsNotNone(q.get('number_bbox'))
+
+        # 2) Roster label stripping, 1-char OCR typo tolerance, and distinct-name number-collision resolution
+        self.assertEqual(_name('姓名:陈小明15号'), '陈小明')
+        self.assertGreaterEqual(_similarity('陈子车', '陈梓轩'), 76)
+        self.assertEqual(_similarity('林金', '宁晶'), 0)
+        students = [dict(id='s1', number='5', name='林梓轩'), dict(id='s2', number='15', name='徐明洋')]
+        res = match_roster({0: dict(raw_student_no='5', raw_name='徐明洋'), 1: dict(raw_student_no='5', raw_name='林梓轩')}, students)
+        self.assertEqual((res[0]['student_id'], res[0]['status']), ('s2', 'matched'))
+
+        # 3) FastReview confirms position_pending cards with 1 keypress (Enter or 1/2)
+        q = dict(id='q1', page=1, label='1', type='选择题', answer='A', write_box=[0.2, 0.2, 0.28, 0.24])
+        row = dict(id='q1', page=1, label='1', verdict='correct', transcription='A',
+                   position_pending=True, geometry_review=True, mark_box=None, reviewed=False)
+        run = dict(submission=0, revision=1, results=[row])
+        pane = SimpleNamespace(
+            app=SimpleNamespace(project={'questions': [q]}, paper_size=lambda: PAPER, checkpoint=Mock(), status=Mock()),
+            selected=row, run=run, history=[], _is_choice=lambda _: True,
+        )
+        pane.save_edits = lambda *a: True
+        pane.save_run_edits = lambda *a: True
+        pane.update_review_tools = Mock()
+        self.assertTrue(ReviewPane.confirm_card_position(pane, run, row))
+        self.assertFalse(row['position_pending'])
+        self.assertFalse(row['geometry_review'])
+        self.assertTrue(row['reviewed'])
+        self.assertIsNotNone(row['mark_box'])
+
+        # 4) App.locked permits allow_grading=True during background grading
+        fake_app = SimpleNamespace(busy=True, scan_busy=False, answer_task=False, grading_task=True)
+        self.assertFalse(App.locked(fake_app, allow_grading=True))
 
 
 if __name__ == '__main__':

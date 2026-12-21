@@ -12,6 +12,7 @@ import numpy as np
 from core.answers import backfill_curriculum, generate_answers
 from core.classrooms import ClassRegister
 from core.curriculum import GRADE_BANDS, LEVELS, normalize_atoms, normalize_tags
+from core.curriculum_ui import commit_metadata
 from core.geometry import encode
 from core.image_store import asset_directory, image_bytes
 from core.learning import analyze_spelling_error, assignment_snapshot
@@ -62,7 +63,39 @@ class CurriculumTests(unittest.TestCase):
         self.assertEqual(normalize_tags({'skill_domain':'随意类型'}),{})
         self.assertEqual(normalize_atoms([{'atom_type':{}}]),[])
 
+    def test_backfill_v2_changes_only_annotations_and_never_rewrites_assets(self):
+        with TemporaryDirectory() as directory:
+            path=Path(directory)/'project.gradedesk.json'
+            original=project_fixture()
+            write_project(path,original)
+            before=copy.deepcopy(load_project(path))
+            state=load_project(path)
+            asset_stats={f.name:(f.stat().st_mtime_ns,f.read_bytes()) for f in asset_directory(path).iterdir()}
+            response={'items':[dict(id='q1',curriculum_tags=TAGS,knowledge_atoms=[WORD],
+                                    answer='WRONG',write_box=[0,0,1,1],verdict='correct')]}
+            with patch('core.engine.call_model',return_value=(json.dumps(response),{})) as model:
+                updates=backfill_curriculum({},state['questions'],lambda _:None,GRADE_BANDS[1])
+            self.assertEqual(model.call_args.args[2],[])
+            app=SimpleNamespace(project=state,checkpoint=lambda:write_project(path,state),answer_selected=Mock())
+            with patch('core.image_store._write_once',side_effect=AssertionError('asset write')):
+                commit_metadata(app,updates)
+            reloaded=load_project(path)
+            self.assertEqual(reloaded['questions'][0].pop('curriculum_tags'),TAGS)
+            self.assertEqual(reloaded['questions'][0].pop('knowledge_atoms')[0]['atom_key'],'word:bridge')
+            self.assertEqual(reloaded,before)
+            self.assertEqual({f.name:(f.stat().st_mtime_ns,f.read_bytes()) for f in asset_directory(path).iterdir()},asset_stats)
 
+    def test_legacy_backfill_waits_for_normal_save(self):
+        with TemporaryDirectory() as directory:
+            path=Path(directory)/'legacy.gradedesk.json'
+            data=project_fixture();data['version']=1
+            write_json_atomic(path,data)
+            app=SimpleNamespace(project=load_project(path),checkpoint=Mock(),answer_selected=Mock())
+            commit_metadata(app,{'q1':{'curriculum_tags':TAGS,'knowledge_atoms':[WORD]}})
+            app.checkpoint.assert_not_called()
+            self.assertEqual(load_project(path)['version'],1)
+            self.assertEqual(app.project['questions'][0]['curriculum_tags'],TAGS)
+            self.assertFalse(asset_directory(path).exists())
 
     def test_spelling_all_categories(self):
         for expected,actual,error in (

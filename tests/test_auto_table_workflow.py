@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from core.table_slots import split_comparison_rows
+from core.workflow import Workflow
 
 
 class AutomaticTableTests(unittest.TestCase):
@@ -27,6 +28,22 @@ class AutomaticTableTests(unittest.TestCase):
         self.assertTrue(all(q['needs_context'] for q in out[2:]))
         self.assertLess(out[0]['write_box'][2],out[1]['write_box'][0])
 
+    def test_batch_button_normalizes_saved_answers_before_any_grading(self):
+        app=SimpleNamespace(locked=lambda:False,stree=SimpleNamespace(selection=lambda:['0']),
+                            project={'submissions':[{'batch_id':'b'}],
+                                     'blank':[{}],'questions':[{'id':'row'}],'calibrations':{'old':1}},
+                            worker=lambda fn,done:done(fn()),events=Mock(),invalidate=Mock(),
+                            refresh=Mock(),checkpoint=Mock(),start_prepared_batch=Mock())
+        children=[dict(id='left',page=1,confirmed=True,layout_source='table_cell_v090',
+                       write_box=[.1,.2,.4,.3],anchor=[.25,.25]),
+                  dict(id='right',page=1,confirmed=True,layout_source='table_cell_v090',
+                       write_box=[.5,.2,.8,.3],anchor=[.65,.25])]
+        with patch('core.table_slots.split_comparison_rows',return_value=(children,1)):
+            Workflow.run_batch(app,only_selected=True)
+        self.assertEqual(app.project['questions'],children)
+        self.assertEqual(app.project['calibrations'],{})
+        app.invalidate.assert_called_once()
+        app.start_prepared_batch.assert_called_once_with('b',0,children,1)
 
 
 if __name__=='__main__':unittest.main()

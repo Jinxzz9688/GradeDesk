@@ -93,6 +93,42 @@ class RosterMatcherTest(unittest.TestCase):
         self.assertEqual(result,dict(raw_name='林梓轩',raw_student_no='02',confidence='high'))
 
 
+    def test_old_batch_button_reads_both_mode_values(self):
+        from types import SimpleNamespace
+        import tkinter as tk
+        from tkinter import ttk
+        from unittest.mock import Mock
+        from core.learning_ui import pairing_dialog
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        batch = {'id':'batch'}
+        classroom = {'name':'离线测试班','students':self.students}
+        submit = {'name':'001','batch_id':'batch','mapping':[],'pages':[]}
+        app = SimpleNamespace(root=root,project={'submissions':[submit]},
+                              start_roster_matching=Mock())
+        def tree(parent,columns,headers,widths):
+            return ttk.Treeview(parent,columns=columns)
+        app.tree = tree
+        pairing_dialog(app,batch,classroom,auto_open=True)
+
+        def widgets(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from widgets(child)
+        dialog = next(w for w in root.winfo_children() if isinstance(w,tk.Toplevel))
+        mode = next(w for w in widgets(dialog) if isinstance(w,ttk.Combobox) and int(w.cget('width'))==22)
+        start = next(w for w in widgets(dialog) if isinstance(w,ttk.Button) and w.cget('text')=='自动补配名单')
+        start.invoke()
+        mode.current(1)
+        start.invoke()
+        self.assertEqual([event.kwargs['refresh_unlocked'] for event in app.start_roster_matching.call_args_list],
+                         [False,True])
+        self.assertTrue(all(call.kwargs['online'] for call in app.start_roster_matching.call_args_list))
 
 
     def test_number_normalization_direct_binding_and_conflict(self):
@@ -154,3 +190,34 @@ class RosterMatcherTest(unittest.TestCase):
         local.assert_not_called()
 
 
+    def test_workflow_default_routes_a_completed_batch_to_online_ocr(self):
+        from queue import Queue
+        from unittest.mock import Mock
+        from core.workflow import Workflow
+        pixels=encode(np.full((100,200,3),255,np.uint8))
+        batch=dict(id='batch',classroom={'id':'class1'})
+        classroom=dict(id='class1',students=self.students)
+        run=dict(submission=0,revision=1,results=[dict(reviewed=True,verdict='correct',
+                                                      manual_mark=True,mark_box=[.1,.2,.3,.4])])
+        project=dict(batches=[batch],revision=1,questions=[],blank=[],
+                     records=[],runs=[run],settings={'roster_online_hosts':['vision.invalid']},
+                     submissions=[dict(batch_id='batch',mapping=[1],pages=[pixels])])
+        app=Workflow()
+        app.project=project
+        app.events=Queue()
+        app.status=Mock()
+        app.refresh=Mock()
+        app.checkpoint=Mock()
+        app.class_register=Mock()
+        app.class_register.list.return_value=[classroom]
+        app.config=Mock(return_value=dict(url='https://vision.invalid/v1',model='vision',key='test'))
+        original=copy.deepcopy(run)
+        response=json.dumps({'raw_name':'','raw_student_no':'No.01'})
+        with patch('core.engine.call_model',return_value=(response,{})) as remote:
+            self.assertTrue(app.start_roster_matching(batch,classroom))
+            event,finish,*args=app.events.get(timeout=5)
+            self.assertEqual(event,'roster_done')
+            finish(*args)
+            remote.assert_called_once()
+        self.assertEqual(project['submissions'][0]['student_id'],'one')
+        self.assertEqual(project['runs'],[original])

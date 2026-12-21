@@ -18,6 +18,7 @@ from core.layout import approve_clear,place_mark
 from core.pipeline import grade_template
 from core.print_output import write_face_pdf
 from core.reposition import rebuild_printed_layout,relocate_pending
+from core.workflow import Workflow
 
 Q=dict(id='q',page=1,label='1',type='词义选择',prompt='Select the best option.',
        answer='D',rubric='选D',confirmed=True,write_box=[.2,.2,.24,.24])
@@ -78,6 +79,48 @@ class PrintTests(unittest.TestCase):
         p['runs'][0]['results'][0]['geometry_review']=True
         with self.assertRaisesRegex(ValueError,'位置待确认'):print_plan(p,'b',1)
 
+    def test_direct_button_background_renders_and_spools_without_picker(self):
+        p=print_project()
+        p['runs'][0]['results'][0]['reviewed']=True
+        p['submissions'].append({**p['submissions'][0],'name':'002'})
+        p['runs'].append({**copy.deepcopy(p['runs'][0]),'submission':1})
+        with tempfile.TemporaryDirectory() as d:
+            f=Path(d);exe=f/'print.exe';exe.touch()
+            from core.local_preferences import LocalPreferences
+            local=LocalPreferences(f/'local_preferences.json')
+            local.save_devices(dict(print_exe=str(exe),printer_name='Test'))
+            class Harness(Workflow):
+                def locked(self):return False
+                def selected_batch(self):return 'b'
+                def paper_size(self):return PAPER
+                def checkpoint(self):pass
+                def worker(self,work,done,fail=None):done(work())
+            w=Harness();w.project=p;w.local_preferences=LocalPreferences(local.path)
+            w.back_reverse=SimpleNamespace(get=lambda:False)
+            w.front_reverse=Mock()
+            w.front_reverse.get.return_value=False
+            w.front_reverse.set.side_effect=lambda value:setattr(w.front_reverse.get,'return_value',value)
+            with patch('core.workflow.default_print_dir',return_value=f), \
+                 patch('core.print_output.print_position_path',return_value=f/'confirmed.json'), \
+                 patch.object(w,'confirm_print_setup',return_value=True) as confirm, \
+                 patch('core.workflow.messagebox.showinfo'), \
+                 patch('core.workflow.messagebox.showerror') as error, \
+                 patch('core.workflow.filedialog.askdirectory') as picker, \
+                 patch('core.workflow.print_pdf') as spool:
+                w.direct_print(1)
+                error.assert_not_called();picker.assert_not_called();spool.assert_called_once()
+                side,plan,printer,paper,removed,needs_first=confirm.call_args.args
+                self.assertEqual((side,printer,paper,removed),(1,'Test',PAPER,[]))
+                self.assertTrue(needs_first)
+            self.assertIn('1',p['calibrations']['b'])
+            self.assertEqual(p['calibrations']['b']['1']['submission'],1)
+            self.assertTrue(p['settings']['print_reverse']['1'])
+            job,=p['print_jobs']
+            self.assertEqual([x['纸张编号'] for x in job['order']],['002','001'])
+            self.assertEqual(job['status'],'已发送，待教师确认出纸')
+            with fitz.open(job['path']) as doc:
+                self.assertEqual(len(doc),2);self.assertFalse(doc[0].get_images());self.assertTrue(doc[0].get_drawings())
+                self.assertAlmostEqual(doc[0].rect.width*25.4/72,195,places=3)
 
 
 @unittest.skipUnless(os.getenv('GRADEDESK_PROJECT10_UPDATED'),'本地项目副本不随包分发')

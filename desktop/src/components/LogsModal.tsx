@@ -176,7 +176,7 @@ export function LogsModal({ open, onClose, onNotify }: LogsModalProps) {
                     : 'border-transparent text-slate-500 hover:text-slate-700'
                 }`}
               >
-                历史启动日志 (launcher.log)
+                桌面启动日志 (launcher.log)
               </button>
             )}
           </div>

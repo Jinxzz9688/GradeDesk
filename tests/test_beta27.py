@@ -27,3 +27,12 @@ class ReviewTests(TestCase):
             try:self.assertEqual(con.execute('select count(*),count(distinct sample) from events').fetchone(),(2,1))
             finally:con.close()
 
+    def test_providers(self):
+        from core.stage_models import apply
+        from unittest.mock import patch
+        app=SimpleNamespace(grading_mode=SimpleNamespace(get=lambda:'precise'),grade_routes={'stage0':'qwen3.8-flash','stage1':'other','stage2':'qwen4-max'})
+        c={'_tie_breaker':{}}
+        with patch('core.stage_models.profiles',return_value={'other':dict(provider='Other',model='vision',key='independent',url='https://example.org/v1')}):
+            c,r=apply(app,c,{},'local')
+        self.assertEqual((c['key'],r['key'],c['_tie_breaker']['key']),('local','independent','local'))
+        self.assertEqual(c['_tie_breaker']['model'],'qwen4-max')

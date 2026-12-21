@@ -1044,14 +1044,15 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(sc, 409)
         self.assertEqual(json.loads(target.read_text(encoding='utf-8')).get('external_marker'), 'keep-me')
 
-        # App logo asset and unified version metadata
+        # Windows icon.ico and unified version metadata
         repo = Path(__file__).resolve().parent.parent
-        logo = repo / 'assets' / 'logo.png'
-        self.assertTrue(logo.is_file())
-        with Image.open(logo) as im:
-            self.assertGreaterEqual(min(im.size), 256)
-        pkg = json.loads((repo / 'desktop' / 'package.json').read_text(encoding='utf-8'))
-        self.assertEqual(pkg['version'], APP_VERSION)
+        ico = repo / 'desktop' / 'src-tauri' / 'icons' / 'icon.ico'
+        self.assertTrue(ico.is_file())
+        with Image.open(ico) as im:
+            self.assertGreaterEqual(len(im.info.get('sizes', ())), 4)
+        tauri_conf = json.loads((repo / 'desktop' / 'src-tauri' / 'tauri.conf.json').read_text(encoding='utf-8'))
+        self.assertIn('icons/icon.ico', tauri_conf['bundle']['icon'])
+        self.assertEqual(tauri_conf['version'], APP_VERSION)
         _, info = _http_json(self.base_url, '/api/system/info', token=self.token)
         self.assertEqual(info['version'], APP_VERSION)
 

@@ -70,3 +70,11 @@ class TestPaperOrder(unittest.TestCase):
                 self.assertEqual(spool_plan(chosen,'duplexlong',True),original)
                 self.assertEqual(chosen,original)
 
+    def test_template_adjustment(self):
+        from core.template_ui import geometry_only
+        q=dict(id="Q1",answer="E",page=1,write_box=[.12,.3,.4,.32])
+        self.assertTrue(geometry_only([q],[dict(q,write_box=[.1,.3,.2,.32],layout_source="manual",layout_confirmed=False)]))
+        for change in [dict(id="Q2"),dict(answer="F"),dict(page=2),dict(write_box=None)]:
+            self.assertFalse(geometry_only([q],[dict(q,**change)]))
+        self.assertFalse(geometry_only([q],[]))
+

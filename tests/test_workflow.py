@@ -10,6 +10,14 @@ class BatchTests(unittest.TestCase):
   fs=[{'name':str(i)} for i in range(3)];bs=[{'name':'b'+str(i)} for i in range(3)]
   self.assertEqual(pair_pages(fs,bs,True)[0]['pages'][1]['name'],'b2')
   with self.assertRaises(ValueError):pair_pages(fs,bs[:2])
+ def test_interrupted_back_scan_reserves_space_for_remaining_pages(self):
+  from core.viewer import scanned_sheets
+  fronts=['f1','f2','f3'];backs=['b3']
+  self.assertEqual(pairing_columns(fronts,backs,True)[1],[None,None,'b3'])
+  self.assertEqual(pairing_columns(fronts,backs,False)[1],['b3',None,None])
+  self.assertEqual(scanned_sheets(fronts,backs,True)[-1],('003',[('正面','f3'),('背面','b3')]))
+  append_scan_pages(backs,['b2','b1'])
+  self.assertEqual([s['pages'] for s in pair_pages(fronts,backs,True)],[['f1','b1'],['f2','b2'],['f3','b3']])
  def test_drag_and_remove_only_change_selected_side(self):
   pending=dict(fronts=['f1','f2','f3'],backs=['b3','b1','b2'],reverse=True)
   edit_pairing_page(pending,'backs',0,target=1)

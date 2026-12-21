@@ -6,6 +6,7 @@ from unittest.mock import Mock
 from core.auto_review import merge_auto_review, review_plan
 from core.layout import output_issue
 from core.ownership import focused_window
+from core.review import ReviewPane
 from core.dual_review import _merge
 from core.spelling import spelling_spec,spelling_verdict
 
@@ -22,7 +23,41 @@ class SafeguardTests(unittest.TestCase):
         tight=focused_window(q,[.18,.38,.58,.49],[q,peer],evidence)
         self.assertLess(tight[2],crop[2])
 
+    def test_score_confirmation_confirms_visible_mark_in_one_click_but_blocks_missing_mark(self):
+        for pending in (False,True):
+            r=dict(id='q',label='1',verdict='correct',transcription='word',
+                   geometry_review=pending,mark_box=[.2,.4,.3,.44])
+            pane=SimpleNamespace(selected=r,allowed=lambda:True,blank=Mock(),
+                                 trans=Mock(),_is_choice=lambda _:False,select=Mock(),
+                                 app=SimpleNamespace(checkpoint=Mock(),status=Mock()),
+                                 advance_if_needed=Mock())
+            pane.save_edits=lambda *rows:ReviewPane.save_edits(pane,*rows)
+            pane.trans.get.return_value='word'
+            ReviewPane.quick_verdict(pane,'correct')
+            self.assertTrue(r['teacher_verdict'])
+            self.assertIsNone(output_issue(r))
+            self.assertEqual(pane.advance_if_needed.call_count,1)
+        # An unplaced non-blank mark still cannot be approved without a location.
+        unplaced=dict(id='q',label='1',verdict='needs_review',transcription='word',
+                      position_pending=True,geometry_review=True,mark_box=None)
+        pane=SimpleNamespace(selected=unplaced,allowed=lambda:True,blank=Mock(),
+                             trans=Mock(),_is_choice=lambda _:False,select=Mock(),
+                             app=SimpleNamespace(checkpoint=Mock(),status=Mock(),project={'questions':[]}),
+                             advance_if_needed=Mock())
+        self.assertTrue(ReviewPane._apply_verdict(pane,unplaced,'correct','word',False))
+        self.assertTrue(unplaced['geometry_review'])
+        self.assertFalse(unplaced['reviewed'])
 
+    def test_teacher_drag_then_score_confirms_the_adjusted_location(self):
+        row=dict(id='q',label='1',verdict='correct',geometry_review=True,mark_box=[.2,.4,.3,.44])
+        pane=SimpleNamespace(selected=row,adjusted_position=row,allowed=lambda:True,blank=Mock(),
+                             trans=Mock(),_is_choice=lambda _:False,select=Mock(),
+                             app=SimpleNamespace(checkpoint=Mock(),status=Mock()),advance_if_needed=Mock())
+        pane.save_edits=lambda *rows:ReviewPane.save_edits(pane,*rows)
+        pane.trans.get.return_value='word'
+        ReviewPane.quick_verdict(pane,'correct')
+        self.assertIsNone(output_issue(row))
+        pane.advance_if_needed.assert_called_once()
 
     def test_cancelled_answer_and_location_disagreement_get_wider_read(self):
         qs=[dict(id=k,confirmed=True,type='单词拼写',answer='word',write_box=[.2,.4,.5,.44])

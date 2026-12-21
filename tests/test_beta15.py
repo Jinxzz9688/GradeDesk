@@ -1,6 +1,7 @@
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock,patch
+from core.workflow import Workflow
 from core.layout_approval import approve,approved
 from core.roster_matcher import match_roster,read_headers
 from core.pipeline import full_word_window
@@ -10,6 +11,20 @@ class LayoutTests(unittest.TestCase):
         self.q=dict(id='a',page=1,write_box=[.2,.3,.4,.35])
         self.p=dict(blank=[dict(image='abc')],questions=[self.q])
 
+    def test_stale_or_closed(self):
+        app=SimpleNamespace(project=self.p,template_editor=Mock(),status=Mock(),grade_connections=Mock())
+        for _ in range(2):
+            Workflow.start_prepared_batch(app,'b',None,[self.q],0)
+        self.assertEqual(app.template_editor.call_count,2)
+        app.grade_connections.assert_not_called()
+        approve(self.p)
+        self.q['confirmed']=True
+        self.assertTrue(approved(self.p))
+        self.q['write_box'][2]=.55
+        self.assertFalse(approved(self.p))
+        approve(self.p)
+        self.p['blank'][0]['image']='xyz'
+        self.assertFalse(approved(self.p))
 
     def test_word_tail_and_next_slot(self):
         b=full_word_window(self.q,[self.q,dict(id='b',page=1,write_box=[.5,.3,.6,.35])],[.21,.31,.39,.33])

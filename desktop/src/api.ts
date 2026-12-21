@@ -1,3 +1,5 @@
+import { invoke } from '@tauri-apps/api/core';
+import { open as dialogOpen, save as dialogSave } from '@tauri-apps/plugin-dialog';
 import type {
   BackendConfig,
   BatchesState,
@@ -31,8 +33,20 @@ import type {
 const TOKEN_STORAGE_KEY = 'gradedesk_local_token';
 let cachedConfig: BackendConfig | null = null;
 
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export function isStandaloneWebRuntime(): boolean {
+  return !isTauriRuntime() && !(typeof window !== 'undefined' && Boolean((window as any).pywebview?.api));
+}
+
 export async function getBackendConfig(): Promise<BackendConfig> {
   if (cachedConfig) return cachedConfig;
+  if (isTauriRuntime()) {
+    cachedConfig = await invoke<BackendConfig>('get_backend_config');
+    return cachedConfig;
+  }
   if (typeof window !== 'undefined') {
     if (window.location.hash.startsWith('#local=')) {
       const token = window.location.hash.slice(7);
@@ -493,6 +507,13 @@ export const api = {
 };
 
 export async function pickFolder(title: string): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const selected = await dialogOpen({ title, directory: true, multiple: false });
+    return typeof selected === 'string' ? selected : null;
+  }
+  if ((window as any).pywebview?.api) {
+    return (window as any).pywebview.api.choose('folder', '');
+  }
   const res = await request<{ path: string | null }>('/api/system/pick-path', {
     method: 'POST',
     body: JSON.stringify({ kind: 'folder', title }),
@@ -501,6 +522,17 @@ export async function pickFolder(title: string): Promise<string | null> {
 }
 
 export async function pickOpenFile(title: string, extensions: string[]): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const selected = await dialogOpen({
+      title,
+      multiple: false,
+      filters: [{ name: title, extensions }],
+    });
+    return typeof selected === 'string' ? selected : null;
+  }
+  if ((window as any).pywebview?.api) {
+    return (window as any).pywebview.api.choose('file', '');
+  }
   const res = await request<{ path: string | null }>('/api/system/pick-path', {
     method: 'POST',
     body: JSON.stringify({ kind: 'file', title, extensions }),
@@ -509,6 +541,18 @@ export async function pickOpenFile(title: string, extensions: string[]): Promise
 }
 
 export async function pickOpenFiles(title: string, extensions: string[]): Promise<string[]> {
+  if (isTauriRuntime()) {
+    const selected = await dialogOpen({
+      title,
+      multiple: true,
+      filters: [{ name: title, extensions }],
+    });
+    if (Array.isArray(selected)) return selected;
+    return typeof selected === 'string' ? [selected] : [];
+  }
+  if ((window as any).pywebview?.api) {
+    return (window as any).pywebview.api.choose('multiple', '');
+  }
   const res = await request<{ paths: string[] }>('/api/system/pick-path', {
     method: 'POST',
     body: JSON.stringify({ kind: 'multiple', title, extensions }),
@@ -517,6 +561,17 @@ export async function pickOpenFiles(title: string, extensions: string[]): Promis
 }
 
 export async function pickSaveFile(title: string, defaultPath: string, extensions: string[]): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const selected = await dialogSave({
+      title,
+      defaultPath,
+      filters: [{ name: title, extensions }],
+    });
+    return typeof selected === 'string' ? selected : null;
+  }
+  if ((window as any).pywebview?.api) {
+    return (window as any).pywebview.api.choose('save', defaultPath);
+  }
   const res = await request<{ path: string | null }>('/api/system/pick-path', {
     method: 'POST',
     body: JSON.stringify({ kind: 'save', title, default_name: defaultPath, extensions }),

@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock,patch
 
+from core.device_help import AI_REQUEST, GUIDE
 from core.equipment import OPTIONS,can_print,can_scan,input_actions,preferences,update_actions
 from core.local_preferences import LocalPreferences
 from core.hanvon_stack import scan_stack
@@ -54,3 +55,8 @@ class PublicDeviceTests(unittest.TestCase):
                     self.assertEqual(args[args.index('--device')+1],'Office ADF')
                     self.assertEqual(bridge.call_count,1)
 
+    def test_support_template_only_has_placeholders(self):
+        for text in ('PDF','TWAIN','WIA','SDK','打印队列'):self.assertIn(text,GUIDE)
+        self.assertIn('[品牌和完整型号]',AI_REQUEST)
+        self.assertNotIn('sk-',AI_REQUEST)
+        self.assertNotIn('Users',AI_REQUEST)

@@ -29,3 +29,16 @@ class DuplexPDFTest(unittest.TestCase):
         append_duplex_pdf(p,list(range(1,89)))
         self.assertEqual([x['pages'] for x in pair_pages(**p)],[[i,i+1] for i in range(1,89,2)])
 
+    def test_scanner_requests_both_sides(self):
+        from unittest.mock import Mock
+        from core.workflow import Workflow
+        app=Mock()
+        app.locked.return_value=False
+        app.scan_worker.side_effect=lambda job,callback:callback(job())
+        app.scan_pages.return_value=[1,2]
+        done=Mock()
+        Workflow.acquire(app,done,True,batch_scan=True,duplex_scan=True)
+        self.assertEqual(app.scan_pages.call_args.kwargs,{'duplex':True})
+        done.assert_called_once_with([1,2])
+        Workflow.acquire(app,done,True,batch_scan=True)
+        self.assertFalse(app.scan_pages.call_args.kwargs.get('duplex'))

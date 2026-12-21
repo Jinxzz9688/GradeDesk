@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import Mock
 import numpy as np
 from core.evidence17 import clear_edges,both_exclude,anchored_read
+from core.review import commit_review_edit
 
 class Fixes(unittest.TestCase):
     def test_edges(self):
@@ -20,6 +21,11 @@ class Fixes(unittest.TestCase):
         self.assertTrue(both_exclude(row('basic'),row('basir'),q))
         self.assertFalse(both_exclude(row('simple'),row('simpl'),q))
         self.assertFalse(both_exclude(row('basic'),dict(row('basir'),crop_suspect=True),q))
+    def test_log(self):
+        pane=Mock()
+        row=dict(verdict='correct',teacher_verdict=True)
+        commit_review_edit(pane,None,row,(dict(verdict='incorrect'),False))
+        self.assertEqual(row['correction_log'][0]['before']['verdict'],'incorrect')
     def test_neighbor(self):
         q=dict(id='a',write_box=[.2,.3,.5,.4])
         peer=dict(id='b',write_box=[.2,.45,.5,.55])

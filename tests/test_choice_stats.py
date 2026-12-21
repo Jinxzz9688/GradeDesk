@@ -54,3 +54,13 @@ class Distribution(unittest.TestCase):
             rows.append(rows[0])
             self.assertFalse(locate_options({},[item]))
 
+    def test_model_report(self):
+        from core.option_locator import match
+        boxes=[dict(label=k,bbox_2d=[x,200,x+20,245]) for k,x in zip('ABC',[80,370,720])]
+        regions=[(self.q,.3,.5)]
+        def read():
+            return match({'questions':boxes},(0,.3,1,.5),regions,[dict(text='A. Test',score=.99,box=[.079,.34,.2,.35])])
+        self.assertEqual(read()['q']['A'][0],.079)
+        self.assertAlmostEqual(read()['q']['B'][1],.34)
+        boxes.append(boxes[0])
+        self.assertFalse(read())

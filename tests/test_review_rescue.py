@@ -12,6 +12,7 @@ from core.project_store import load_project
 from core.geometry import decode,encode
 from core.layout import place_mark
 from core.pipeline import grade_template
+from core.review import ReviewPane
 from core.review_cleanup import MULTI_NOTE,repair_saved_review
 from core.revisions import rewrite_search_window
 
@@ -25,6 +26,22 @@ def question(uid,slot):
 
 
 class ReviewRescueTests(unittest.TestCase):
+    def test_manual_click_on_legacy_unplaced_check_with_no_style(self):
+        r=dict(id='q',verdict='correct',position_pending=True,mark_box=None)
+        del r['position_pending']
+        app=SimpleNamespace(paper_size=lambda:PAPER,checkpoint=Mock())
+        pane=SimpleNamespace(app=app,selected=r,allowed=lambda:True,offset=lambda:(0,0),select=Mock(),
+                             can=SimpleNamespace(focus_set=Mock(),gettags=lambda _:(),canvasx=lambda x:x,canvasy=lambda y:y),
+                             w=390,h=540)
+        pane.save_edits=lambda *rows:ReviewPane.save_edits(pane,*rows)
+        ReviewPane.press(pane,SimpleNamespace(x=117,y=420))
+        self.assertTrue(r['check_style'])
+        self.assertFalse(r['position_pending'])
+        self.assertTrue(r['manual_mark'])
+        self.assertAlmostEqual(sum(r['mark_box'][::2])/2,.3)
+        app.checkpoint.assert_called_once()
+        q=question('q',[.1,.2,.14,.23])
+        self.assertTrue(place_mark(dict(id='q',verdict='correct',revision_state='replaced'),q,PAPER)['check_style'])
 
     def test_warning_clears_only_for_verified_single_slot(self):
         q=question('q',[.215,.20,.25,.23])

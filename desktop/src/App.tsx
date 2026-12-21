@@ -19,6 +19,7 @@ import {
   ApiError,
   api,
   getBackendConfig,
+  isStandaloneWebRuntime,
   pickOpenFile,
   pickSaveFile,
   waitForBackend,
@@ -387,15 +388,17 @@ export default function App() {
             <FileText className="h-4 w-4 text-[#9AB2B8]" />
             运行日志与诊断
           </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void handleShutdown()}
-            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#D8E6E9] transition hover:bg-[#18333B] hover:text-white disabled:opacity-50"
-          >
-            <Power className="h-4 w-4 text-[#9AB2B8]" />
-            安全退出服务
-          </button>
+          {isStandaloneWebRuntime() && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleShutdown()}
+              className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#D8E6E9] transition hover:bg-[#18333B] hover:text-white disabled:opacity-50"
+            >
+              <Power className="h-4 w-4 text-[#9AB2B8]" />
+              安全退出服务
+            </button>
+          )}
         </div>
       </aside>
 

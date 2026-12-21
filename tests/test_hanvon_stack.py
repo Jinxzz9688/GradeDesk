@@ -44,6 +44,14 @@ class EquipmentTests(unittest.TestCase):
             with patch('core.hanvon_stack.subprocess.run',return_value=Mock(returncode=0)):
                 with self.assertRaisesRegex(ValueError,'第 1 面图像尺寸'):scan_stack(exe,folder,[210,297],False,Mock())
 
+    def test_guided_batch_confirm_uses_its_own_first_active_paper(self):
+        from app import App
+        app=Mock()
+        app.project={'teacher_stack_batch':'new','submissions':[{'batch_id':'old'},
+                     {'batch_id':'new','excluded':True},{'batch_id':'new'}]}
+        App.grade_confirmed_stack(app)
+        app.stree.selection_set.assert_called_once_with('2')
+        app.run_batch.assert_not_called()
 
     def test_partial_driver_failure_does_not_commit_a_truncated_batch(self):
         with tempfile.TemporaryDirectory() as d:
