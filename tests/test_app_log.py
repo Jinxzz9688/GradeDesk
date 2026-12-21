@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 import gc
 import json
+import logging
 import os
 import socket
 import tempfile
@@ -40,7 +41,7 @@ def _live_server(app):
     sock.listen(32)
     port = sock.getsockname()[1]
     base_url = f'http://127.0.0.1:{port}'
-    server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, log_level='error', access_log=False))
+    server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, log_config=None, log_level='error', access_log=False))
     thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
     gc.collect()
     thread.start()
@@ -105,6 +106,38 @@ class AppLogTests(unittest.TestCase):
         self.assertNotIn('secret_token_xyz99', summary)
         self.assertNotIn(str(Path(__file__).parent), summary)
 
+    def test_private_input_never_enters_an_exception_report(self):
+        private = '示例班级/示例作答_测试卷.pdf'
+        try:
+            try:
+                raise FileNotFoundError(private)
+            except FileNotFoundError as cause:
+                raise ValueError('无法导入 ' + private) from cause
+        except ValueError as exc:
+            summary = app_log.format_exception_safe(exc)
+        self.assertIn('ValueError', summary)
+        self.assertIn('FileNotFoundError', summary)
+        self.assertIn('test_app_log.py:', summary)
+        self.assertNotIn('示例作答', summary)
+
+    def test_redaction_handles_quoted_fields_and_launch_fragment(self):
+        sample = """{"api_key": "sample-key", 'access_token': 'sample-token'} /#local=sample-session"""
+        self.assertNotIn('sample-', app_log.redact_text(sample))
+
+    def test_service_and_app_rotate_the_same_log(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.addCleanup(app_log.close_logging)
+        with patch.dict(os.environ, {'GRADEDESK_LOG_DIR': tmp}), patch.object(app_log, 'MAX_LOG_BYTES', 480):
+            logger = app_log.configure_logging()
+            service_log = logging.getLogger('uvicorn.error')
+            self.assertIn(logger.handlers[0], service_log.handlers)
+            for i in range(12):
+                logger.warning('模拟任务 %d', i)
+                service_log.error('模拟服务 %d', i)
+            self.assertTrue((Path(tmp) / 'backend.log.1').is_file())
+            tail = (Path(tmp) / 'backend.log').read_text('utf-8')
+            self.assertIn('模拟服务 11', tail)
+
     def test_configure_logging_and_diagnostic_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             log_root = Path(tmp) / 'logs'
@@ -165,6 +198,8 @@ class AppLogTests(unittest.TestCase):
             with patch.dict(os.environ, {'GRADEDESK_LOG_DIR': str(log_root)}):
                 app = create_app(data_dir=data_root, token=token)
                 with _live_server(app) as base_url:
+                    code, _ = _http_json(base_url, '/api/private-test-name')
+                    self.assertEqual(code, 401)
                     # Unauthorized call is logged as 401 without leaking token
                     code401, _ = _http_json(
                         base_url,
@@ -180,6 +215,7 @@ class AppLogTests(unittest.TestCase):
                     joined = '\n'.join(payload['entries']['backend'])
                     self.assertIn('/api/system/logs -> 401', joined)
                     self.assertNotIn('wrong_secret_99999', joined)
+                    self.assertNotIn('private-test-name', joined)
                     self.assertNotIn(token, joined)
 
                     code_rep, rep_payload = _http_json(base_url, '/api/system/logs/report?lines=40', headers=auth)

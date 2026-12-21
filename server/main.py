@@ -43,18 +43,18 @@ def main(argv: list[str] | None = None):
         raise
 
     log.info(
-        '后端启动就绪 version=%s listen=%s:%s frozen=%s data_dir=%s',
+        '后端启动就绪 version=%s listen=%s:%s frozen=%s custom_data_dir=%s',
         APP_VERSION,
         actual_host,
         actual_port,
         bool(getattr(sys, 'frozen', False)),
-        args.data_dir or '(default)',
+        bool(args.data_dir),
     )
 
     # Emit one machine-readable readiness line for the Tauri parent process.
     print(json.dumps({'ready': True, 'host': actual_host, 'port': actual_port}), flush=True)
 
-    config = uvicorn.Config(app, host=actual_host, port=actual_port, log_level='warning', access_log=False)
+    config = uvicorn.Config(app, host=actual_host, port=actual_port, log_config=None, log_level='warning', access_log=False)
     server = uvicorn.Server(config)
     try:
         server.run(sockets=[sock])

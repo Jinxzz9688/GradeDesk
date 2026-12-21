@@ -307,7 +307,8 @@ def create_app(
             query_token = request.query_params.get('token', '') if query_allowed else ''
             supplied = bearer or query_token
             if not supplied or not secrets.compare_digest(supplied, token):
-                req_log.warning('%s %s -> 401 (unauthorized)', request.method, request.url.path)
+                path = request.url.path if request.url.path in known_paths else '<unknown>'
+                req_log.warning('%s %s -> 401 (unauthorized)', request.method, path)
                 return JSONResponse(status_code=401, content={'detail': '未授权的本地请求'})
         try:
             response = await call_next(request)
@@ -316,17 +317,16 @@ def create_app(
             req_log.error(
                 '%s %s -> 500 (%.0fms) %s',
                 request.method,
-                request.url.path,
+                getattr(request.scope.get('route'), 'path', '<unknown>'),
                 elapsed_ms,
                 format_exception_safe(exc),
             )
             raise
-        if response.status_code >= 500:
+        if response.status_code >= 400 and request.url.path != '/api/health':
+            path = getattr(request.scope.get('route'), 'path', '<unknown>')
             elapsed_ms = (time.monotonic() - started) * 1000.0
-            req_log.error('%s %s -> %d (%.0fms)', request.method, request.url.path, response.status_code, elapsed_ms)
-        elif response.status_code >= 400 and request.url.path != '/api/health':
-            elapsed_ms = (time.monotonic() - started) * 1000.0
-            req_log.warning('%s %s -> %d (%.0fms)', request.method, request.url.path, response.status_code, elapsed_ms)
+            log = req_log.error if response.status_code >= 500 else req_log.warning
+            log('%s %s -> %d (%.0fms)', request.method, path, response.status_code, elapsed_ms)
         return response
 
     @app.exception_handler(ProjectConflictError)
@@ -820,4 +820,6 @@ def create_app(
         if (dist_path / 'index.html').is_file():
             app.mount('/', StaticFiles(directory=str(dist_path), html=True), name='web-ui')
 
+    # Authentication runs before routing. Only log literal registered paths at that point.
+    known_paths = {route.path for route in app.routes}
     return app

@@ -21,14 +21,16 @@ MAX_LOG_BYTES = 2 * 1024 * 1024
 BACKUP_COUNT = 4
 
 _LOCK = threading.Lock()
+_SECRET_LOCK = threading.Lock()
 _CONFIGURED_LOGGERS: dict[str, Path] = {}
 _RUNTIME_SECRETS: set[str] = set()
 _HOOKS_INSTALLED = False
 
 _BEARER_RE = re.compile(r'(?i)(bearer\s+)([A-Za-z0-9._~+/=-]{8,})')
-_QUERY_SECRET_RE = re.compile(r'(?i)([?&](?:token|api[_-]?key|access[_-]?token|key|secret)=)([^&\s"\']+)')
+_QUERY_SECRET_RE = re.compile(r'(?i)((?:[?&](?:token|api[_-]?key|access[_-]?token|key|secret)|#local)=)([^&\s"\']+)')
 _HEADER_SECRET_RE = re.compile(
-    r'(?i)((?:authorization|x-api-key|api[_-]?key|access[_-]?token|secret)\s*[:=]\s*["\']?)([^\s"\',;}{]{8,})'
+    r'(?i)(\b(?:authorization|x-api-key|api[_-]?key|access[_-]?token|token|secret)["\']?'
+    r'\s*[:=]\s*["\']?(?:bearer\s+)?)([^\s"\',;}{&]+)'
 )
 _KNOWN_KEY_RE = re.compile(
     r'\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|gh[opusr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})\b'
@@ -48,7 +50,7 @@ def register_secret(value: str | None) -> None:
     """Register a runtime secret (e.g. session token) so it is always redacted."""
     if not value or len(value) < 6:
         return
-    with _LOCK:
+    with _SECRET_LOCK:
         _RUNTIME_SECRETS.add(value)
 
 
@@ -79,7 +81,7 @@ def redact_text(text: Any, extra_secrets: Iterable[str] = ()) -> str:
     out = str(text if text is not None else '')
     if not out:
         return ''
-    with _LOCK:
+    with _SECRET_LOCK:
         secrets_snapshot = tuple(_RUNTIME_SECRETS)
     for secret in (*secrets_snapshot, *extra_secrets):
         if secret and len(secret) >= 6 and secret in out:
@@ -93,23 +95,17 @@ def redact_text(text: Any, extra_secrets: Iterable[str] = ()) -> str:
 
 
 def format_exception_safe(exc: BaseException, *, max_frames: int = 12) -> str:
-    """Format an exception chain using basenames and redacted summaries only."""
+    """Keep types and code locations. Exception messages may include student work."""
     parts: list[str] = []
     chain = traceback.TracebackException.from_exception(exc)
     depth = 0
     while chain is not None and depth < 4:
         exc_name = chain.exc_type.__name__ if chain.exc_type else 'Exception'
-        msg = redact_text(''.join(chain.format_exception_only()).strip())
-        if len(msg) > 260:
-            msg = msg[:257] + '...'
         frames = [
             f'{Path(frame.filename).name}:{frame.lineno} {frame.name}'
             for frame in chain.stack[-max_frames:]
         ]
-        if frames:
-            parts.append(f'{msg} @ {" -> ".join(frames)}')
-        else:
-            parts.append(msg or exc_name)
+        parts.append(f'{exc_name} @ {" -> ".join(frames)}' if frames else exc_name)
         chain = chain.__cause__ or chain.__context__
         depth += 1
     return ' | caused by: '.join(parts)
@@ -189,16 +185,20 @@ def configure_logging(
 
     with _LOCK:
         root_logger = logging.getLogger('gradedesk')
+        uv_logger = logging.getLogger('uvicorn.error')
         root_logger.setLevel(resolved_level)
         root_logger.propagate = False
 
-        if _CONFIGURED_LOGGERS.get(component) == target_file:
-            return root_logger
-
-        # Remove stale rotating handlers for this component when log_dir changes (e.g. in tests)
+        # Both loggers must share a single open file and rotation lock, especially on Windows.
         for handler in list(root_logger.handlers):
             if getattr(handler, '_gradedesk_component', None) == component:
+                if _CONFIGURED_LOGGERS.get(component) == target_file:
+                    handler.setLevel(resolved_level)
+                    if component == 'backend':
+                        uv_logger.addHandler(handler)
+                    return root_logger
                 root_logger.removeHandler(handler)
+                uv_logger.removeHandler(handler)
                 try:
                     handler.close()
                 except OSError:
@@ -219,25 +219,7 @@ def configure_logging(
             _CONFIGURED_LOGGERS[component] = target_file
 
             if component == 'backend':
-                uv_logger = logging.getLogger('uvicorn.error')
-                for existing in list(uv_logger.handlers):
-                    if getattr(existing, '_gradedesk_component', None) == 'uvicorn':
-                        uv_logger.removeHandler(existing)
-                        try:
-                            existing.close()
-                        except OSError:
-                            pass
-                uv_handler = RotatingFileHandler(
-                    target_file,
-                    maxBytes=MAX_LOG_BYTES,
-                    backupCount=BACKUP_COUNT,
-                    encoding='utf-8',
-                    delay=True,
-                )
-                uv_handler.setLevel(logging.WARNING)
-                uv_handler.setFormatter(RedactingFormatter())
-                uv_handler._gradedesk_component = 'uvicorn'  # type: ignore[attr-defined]
-                uv_logger.addHandler(uv_handler)
+                uv_logger.addHandler(handler)
         except OSError:
             # Never prevent app startup if log directory is temporarily unwritable.
             pass
@@ -249,15 +231,18 @@ def configure_logging(
 def close_logging() -> None:
     """Close and detach GradeDesk file handlers (safe for shutdown and Windows tests)."""
     with _LOCK:
+        handlers = set()
         for logger_name in ('gradedesk', 'uvicorn.error'):
             lg = logging.getLogger(logger_name)
             for handler in list(lg.handlers):
                 if hasattr(handler, '_gradedesk_component'):
                     lg.removeHandler(handler)
-                    try:
-                        handler.close()
-                    except OSError:
-                        pass
+                    handlers.add(handler)
+        for handler in handlers:
+            try:
+                handler.close()
+            except OSError:
+                pass
         _CONFIGURED_LOGGERS.clear()
 
 
@@ -287,7 +272,7 @@ def read_recent_logs(max_lines: int = 200) -> dict[str, Any]:
     files: list[dict[str, Any]] = []
     if folder.is_dir():
         for path in sorted(folder.glob('*.log*'), key=lambda p: p.name):
-            if not path.is_file():
+            if not re.fullmatch(r'(backend|launcher)\.log(?:\.\d+)?', path.name) or not path.is_file():
                 continue
             try:
                 st = path.stat()

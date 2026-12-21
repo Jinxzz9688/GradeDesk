@@ -132,7 +132,7 @@ export function LogsModal({ open, onClose, onNotify }: LogsModalProps) {
         <div className="flex items-start gap-2.5 rounded-xl border border-teal-200 bg-teal-50/70 px-3.5 py-2.5 text-xs leading-relaxed text-teal-900">
           <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-teal-600" />
           <div>
-            日志写入与导出前会自动脱敏：隐藏 API 密钥、本地会话令牌与用户主目录路径，不记录学生姓名、试卷图片或答题文本，可直接导出发给开发者排查问题。
+            日志会隐藏常见密钥、会话令牌和用户主目录。新记录只保留异常类型与代码位置。分享前请检查报告，尤其是旧版日志，删除可能包含的学生信息。
           </div>
         </div>
 

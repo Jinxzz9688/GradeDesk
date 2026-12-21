@@ -150,7 +150,7 @@ def run_startup_check(dist_dir: Path) -> int:
         sock = _bind_socket('127.0.0.1', 0)
         host, port = sock.getsockname()[:2]
         app = create_app(data_dir=tmp, token=token, static_dir=dist_dir)
-        config = uvicorn.Config(app, host=host, port=port, log_level='warning', access_log=False)
+        config = uvicorn.Config(app, host=host, port=port, log_config=None, log_level='warning', access_log=False)
         server = uvicorn.Server(config)
         thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
         thread.start()
@@ -224,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         static_dir=dist_dir,
         on_shutdown_request=request_shutdown,
     )
-    config = uvicorn.Config(app, host=actual_host, port=actual_port, log_level='warning', access_log=False)
+    config = uvicorn.Config(app, host=actual_host, port=actual_port, log_config=None, log_level='warning', access_log=False)
     server = uvicorn.Server(config)
     server_ref['server'] = server
 
