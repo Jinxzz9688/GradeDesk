@@ -6,7 +6,16 @@ from core.image_store import image_bytes
 
 
 def _features(page):
-    gray=cv2.imdecode(np.frombuffer(image_bytes(page),np.uint8),cv2.IMREAD_GRAYSCALE)
+    raw=image_bytes(page)
+    gray=cv2.imdecode(np.frombuffer(raw,np.uint8),cv2.IMREAD_GRAYSCALE)
+    if gray is None:
+        from io import BytesIO
+        from PIL import Image, UnidentifiedImageError
+        try:
+            with Image.open(BytesIO(raw)) as im:
+                gray=np.array(im.convert('L'))
+        except (OSError, UnidentifiedImageError):
+            gray=None
     if gray is None:raise ValueError('无法读取扫描页，请检查进纸。')
     preview=cv2.resize(gray,(690,950),interpolation=cv2.INTER_AREA)
     points,desc=cv2.ORB_create(nfeatures=2200).detectAndCompute(preview,None)

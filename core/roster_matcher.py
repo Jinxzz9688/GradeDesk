@@ -49,6 +49,11 @@ def _name(value):
 @lru_cache(maxsize=1024)
 def _sounds(char):
     try:
+        from core.pinyin_lite import single_pinyin
+        return single_pinyin(char)
+    except ImportError:
+        pass
+    try:
         from pypinyin import lazy_pinyin
     except ImportError:
         return next((group for group in _SOUND_GROUPS if char in group),char)
