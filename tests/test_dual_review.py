@@ -8,13 +8,11 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from app import App
 from core.auto_review import grade_with_review
 from core.batching import latest_runs, print_plan
 from core.dual_review import comparison_text, endpoint_identity, pending_plan, verify
 from core.geometry import encode
 from core.spending import guarded_call
-from core.workflow import Workflow
 
 PAPER=[195,270]
 Q=dict(id='q',page=1,label='1',type='词汇匹配',answer='C',prompt='Pick a letter',
@@ -121,42 +119,4 @@ class DualReviewTests(unittest.TestCase):
     def test_same_endpoint_with_optional_path_suffix_detects_same_model(self):
         self.assertEqual(endpoint_identity(A),endpoint_identity({**A,'url':A['url']+'/chat/completions/','key':'other'}))
 
-    def test_old_review_and_new_trial_do_not_change_formal_print_and_comparison_is_paired(self):
-        first=item('C','correct',reviewed=True,teacher_verdict=True)
-        formal={'submission':0,'model':A['model'],'revision':1,'coordinate_space':'template','results':[first]}
-        diff=item('Z','incorrect')
-        trial={**formal,'results':[diff],'comparison_only':True,'comparison_group':'test','time':'today',
-               'dual_review':{'scope':'all','reviewer':{'model':B['model']},'items':{'q':{'state':'conflict','first':diff,'second':first}}}}
-        p={'submissions':[dict(id='s',batch_id='x',mapping=[1],pages=[{}],name='test sheet')],
-           'runs':[formal,trial],'revision':1}
-        self.assertIs(latest_runs(p,'x')[0],formal)
-        self.assertEqual(print_plan(p,'x',1,require_calibration=False)[0]['rows'],[first])
-        self.assertEqual(App.get_run(SimpleNamespace(review_run_indices=[0],project=p,runbox=SimpleNamespace(current=lambda:0))),formal)
-        report='\n'.join(comparison_text(p))
-        self.assertIn('初判 0/1；复判 1/1',report)
-        self.assertIn('「Z」→ 错误 ｜复判 「C」→ 正确',report)
 
-    def test_multi_sheet_trial_is_saved_separately_from_formal_results(self):
-        formal={'submission':0,'revision':8,'results':[item(reviewed=True)]}
-        class Harness(Workflow):
-            def locked(self):return False
-            def grade_connections(self,comparison):return {**A},B,'all'
-            def paper_size(self):return PAPER
-            def record(self,r):pass
-            def show_comparison(self):self.comparison_opened=True
-            def worker(self,job,done):done(job())
-        w=Harness();w.project={'revision':8,'questions':[Q],'blank':[],
-                                'submissions':[dict(name='001'),dict(name='002')],'runs':[formal]}
-        w.path='saved.json';w.events=queue.Queue();w.stree=SimpleNamespace(selection=lambda:['0','1'])
-        w.progress_text=SimpleNamespace(set=lambda x:None)
-        with patch('core.workflow.messagebox.askyesno',return_value=True), \
-             patch('core.auto_review.grade_with_review',side_effect=lambda *a,**k:
-                   {'results':[item()],'review_pages':{'1':{'image':'student'}},'auto_review_summary':{}}) as grade:
-            w.test_model_pair()
-        rows=[e[1] for e in w.events.queue if e[0]=='partial_run']
-        self.assertTrue(w.comparison_opened)
-        self.assertEqual(grade.call_count,2)
-        self.assertEqual([x['submission'] for x in rows],[0,1])
-        self.assertEqual(w.project['runs'],[formal])
-        self.assertEqual(len({x['comparison_group'] for x in rows}),1)
-        self.assertTrue(all(r['comparison_only'] and 'review_pages' not in r for r in rows))

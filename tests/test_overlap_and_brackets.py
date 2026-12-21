@@ -124,22 +124,3 @@ class PrintedRowTests(unittest.TestCase):
         self.assertEqual((x['ink_state'],y['ink_state']),('ink','ink'))
         self.assertLessEqual(x['ink_bbox'][3],y['ink_bbox'][1])
 
-    def test_canvas_draws_candidate_and_displays_unlocated_notice(self):
-        from types import SimpleNamespace
-        from unittest.mock import MagicMock
-        from core.review import ReviewPane
-        page=encode(np.full((60,50,3),255,np.uint8))
-        r1={'id':'1','label':'1','verdict':'incorrect'}
-        r2={'id':'2','label':'2','verdict':'correct'}
-        place_mark(r1,q('1',(200,300,400,345)),PAPER);place_mark(r2,{},PAPER)
-        obj=SimpleNamespace(can=MagicMock(),btn_position=MagicMock(),btn_ok=MagicMock(),btn_err=MagicMock(),
-                            nav_buttons=[],info=MagicMock(),details=MagicMock(),
-                            view_note=MagicMock(),page_label=MagicMock(),pick=MagicMock(),selected=None,
-                            run={'registrations':{},'submission':0},page_index=0,sub=lambda:{'pages':[page],'mapping':[1]},
-                            rows=lambda:[r1,r2],offset=lambda:(0,0))
-        obj.draw_mark=lambda *args:ReviewPane.draw_mark(obj,*args)
-        obj.can.winfo_width.return_value=640
-        obj.can.winfo_height.return_value=650
-        with patch('core.review.ImageTk.PhotoImage'):ReviewPane.draw(obj)
-        self.assertEqual(obj.can.create_oval.call_args.kwargs['outline'],'#dd8500')
-        self.assertIn('1 题没有位置',obj.can.create_text.call_args.kwargs['text'])

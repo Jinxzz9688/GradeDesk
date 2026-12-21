@@ -18,26 +18,11 @@ jobs:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: |
-          @'
-          import gc, unittest
+          python -m unittest discover -s tests -v
 
-          # Collect Tk cycles on the main thread before the next module starts workers.
-          class MainThreadSuite(unittest.TestSuite):
-              def run(self, result, debug=False):
-                  try:
-                      return super().run(result, debug)
-                  finally:
-                      gc.collect()
-
-          modules = unittest.defaultTestLoader.discover("tests")
-          suite = unittest.TestSuite(MainThreadSuite([module]) for module in modules)
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          raise SystemExit(not result.wasSuccessful() or not result.testsRun)
-          '@ | python -
-
-  desktop:
+  web:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: desktop
@@ -51,16 +36,9 @@ jobs:
           node-version: '22'
           cache: 'pnpm'
           cache-dependency-path: desktop/pnpm-lock.yaml
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-      - name: Install frontend dependencies
+      - name: Install Web panel dependencies
         run: pnpm install --frozen-lockfile
-      - name: Run desktop unit tests
+      - name: Run Web unit tests
         run: pnpm test
-      - name: Type-check and build frontend
+      - name: Type-check and build Web panel
         run: pnpm build
-      - name: Check Tauri Rust crate and Windows resources
-        run: cargo check --manifest-path src-tauri/Cargo.toml
-

@@ -10,7 +10,6 @@ from unittest.mock import Mock, patch
 import fitz
 import numpy as np
 
-from app import App
 from core.classrooms import ClassRegister, pair_in_order
 from core.dual_review import validate_connection
 from core.engine import call_model
@@ -21,42 +20,9 @@ from core.learning import (CONTEXT, ERROR_TAGS, FORMAT, GRAMMAR, PAPER_SIZES, SP
 from core.pipeline import grade_template
 from core.privacy import diagnostics, name_pattern
 from core.project_store import load_project, new_project, write_project
-from core.workflow import Workflow
 
 
 class ReleaseTests(unittest.TestCase):
-    def test_checkpoint_recover_and_save_overwrite(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root=Path(folder)
-            app=SimpleNamespace(path=None,project=new_project(),sync_settings=Mock(),locked=lambda:False,
-                                autosave_path=root/'autosave.gradedesk.json',status=Mock(),load_into_app=Mock())
-            app.project['notes']='未保存'
-            Workflow.checkpoint(app)
-            self.assertEqual(load_project(app.autosave_path)['notes'],'未保存')
-            with patch('app.messagebox.showerror'):
-                self.assertFalse(App.save_to(app,app.autosave_path))
-            self.assertTrue(app.autosave_path.exists())
-            draft=SimpleNamespace(path=None,project=new_project(),autosave_path=app.autosave_path,
-                                  status=Mock(),load_into_app=Mock())
-            with patch('app.messagebox.askyesno',return_value=True):
-                App.recover_draft(draft)
-            self.assertEqual(draft.load_into_app.call_args.args[0]['notes'],'未保存')
-            target=root/'lesson.gradedesk.json'
-            self.assertTrue(App.save_to(app,target))
-            self.assertFalse(app.autosave_path.exists())
-            app.project['notes']='覆盖'
-            app.save_to=lambda path:App.save_to(app,path)
-            app.save_as=Mock()
-            self.assertTrue(App.save(app))
-            app.save_as.assert_not_called()
-            self.assertEqual(load_project(target)['notes'],'覆盖')
-            with patch('core.project_store.os.replace',side_effect=OSError('写入失败')):
-                with self.assertRaises(OSError):write_project(target,{'notes':'不完整'})
-            self.assertEqual(load_project(target)['notes'],'覆盖')
-            self.assertEqual(list(root.iterdir()),[target])
-            old=root/'old.json'
-            old.write_text('{"version":1,"blank":[],"questions":[]}',encoding='utf-8-sig')
-            self.assertEqual(load_project(old)['drafts'],[])
 
     def test_official_one_key_modes(self):
         for mode in ('fast','precise'):

@@ -5,15 +5,14 @@ cd /d "%~dp0"
 set "PROJECT_DIR=%~dp0"
 set "VENV_PY=%PROJECT_DIR%.venv\Scripts\python.exe"
 set "DESKTOP_DIR=%PROJECT_DIR%desktop"
-set "RES_BACKEND_DIR=%DESKTOP_DIR%\src-tauri\resources\backend"
-set "PYI_WORK=%PROJECT_DIR%build\pyi-backend"
-set "PYI_DIST=%PROJECT_DIR%build\pyi-dist"
+set "PYI_WORK=%PROJECT_DIR%build\pyi-web"
+set "PYI_DIST=%PROJECT_DIR%dist"
+set "APP_DIR=%PYI_DIST%\GradeDesk"
 set "PACK_VENV="
 set "SLIM_WHL="
 
 if not defined GRADEDESK_BUNDLE_OCR set "GRADEDESK_BUNDLE_OCR=0"
 if not defined GRADEDESK_SLIM_OPENCV set "GRADEDESK_SLIM_OPENCV=1"
-if not defined GRADEDESK_WIN_BUNDLES set "GRADEDESK_WIN_BUNDLES=nsis"
 
 :parse_args
 if "%~1"=="" goto args_done
@@ -27,12 +26,7 @@ if /i "%~1"=="--stock-opencv" (
   shift
   goto parse_args
 )
-if /i "%~1"=="--all-bundles" (
-  set "GRADEDESK_WIN_BUNDLES=all"
-  shift
-  goto parse_args
-)
-echo [ERROR] Unknown option: %~1 ^(supported: --bundle-ocr / --stock-opencv / --all-bundles^)
+echo [ERROR] Unknown option: %~1 ^(supported: --bundle-ocr / --stock-opencv^)
 exit /b 1
 
 :args_done
@@ -40,12 +34,16 @@ if not exist "%VENV_PY%" (
   echo [ERROR] .venv not found. Create Python 3.12 venv and install requirements.txt first.
   exit /b 1
 )
-if not exist "%DESKTOP_DIR%\src-tauri\icons\icon.ico" (
-  echo [ERROR] Missing desktop\src-tauri\icons\icon.ico required for Windows Tauri bundling.
-  exit /b 1
-)
 
-echo ^>^>^> [1/5] Checking PyInstaller and packaging Python environment...
+echo ^>^>^> [1/5] Building Web panel static bundle ^(desktop\dist^)...
+pushd "%DESKTOP_DIR%"
+call pnpm install --frozen-lockfile
+if errorlevel 1 (popd & goto fail)
+call pnpm build
+if errorlevel 1 (popd & goto fail)
+popd
+
+echo ^>^>^> [2/5] Checking PyInstaller and slim OpenCV packaging environment...
 "%VENV_PY%" -c "import PyInstaller" >nul 2>&1
 if errorlevel 1 (
   "%VENV_PY%" -m pip install -q pyinstaller==6.16.0
@@ -94,22 +92,21 @@ if errorlevel 1 goto fail
 
 :after_slim_opencv
 if "%GRADEDESK_BUNDLE_OCR%"=="1" (
-  echo Bundling local OCR models into installer ^(GRADEDESK_BUNDLE_OCR=1^)...
+  echo Bundling local OCR models ^(GRADEDESK_BUNDLE_OCR=1^)...
   "%PACK_PY%" -m core.ocr_setup --bundled
   if errorlevel 1 goto fail
 ) else (
-  echo Skipping bundled 30 MB OCR models ^(downloaded on demand to %%LOCALAPPDATA%%\GradeDesk\ocr-models on first offline OCR use^).
+  echo Skipping bundled 30 MB OCR models ^(downloaded on demand to %%LOCALAPPDATA%%\GradeDesk\ocr-models^).
 )
 
-echo ^>^>^> [2/5] Building standalone Python backend sidecar (gradedesk-backend.exe)...
+echo ^>^>^> [3/5] Building standalone Windows Python + Web package ^(dist\GradeDesk\GradeDesk.exe^)...
 if exist "%PYI_WORK%" rmdir /s /q "%PYI_WORK%"
-if exist "%PYI_DIST%" rmdir /s /q "%PYI_DIST%"
-if exist "%RES_BACKEND_DIR%" rmdir /s /q "%RES_BACKEND_DIR%"
-if not exist "%DESKTOP_DIR%\src-tauri\resources" mkdir "%DESKTOP_DIR%\src-tauri\resources"
+if exist "%APP_DIR%" rmdir /s /q "%APP_DIR%"
 
 "%PACK_PY%" -m PyInstaller ^
-  --noconfirm --clean --onedir --console ^
-  --name gradedesk-backend ^
+  --noconfirm --clean --onedir --windowed ^
+  --name GradeDesk ^
+  --icon "%PROJECT_DIR%assets\logo.png" ^
   --workpath "%PYI_WORK%" ^
   --distpath "%PYI_DIST%" ^
   --specpath "%PYI_WORK%" ^
@@ -133,22 +130,23 @@ if not exist "%DESKTOP_DIR%\src-tauri\resources" mkdir "%DESKTOP_DIR%\src-tauri\
   --exclude-module torch ^
   --exclude-module paddle ^
   --exclude-module openvino ^
-  --exclude-module core.app_shell ^
-  --exclude-module core.classroom_ui ^
-  --exclude-module core.curriculum_ui ^
-  --exclude-module core.reference_dialog ^
   --hidden-import uvicorn.logging ^
   --hidden-import uvicorn.loops.auto ^
   --hidden-import uvicorn.protocols.http.auto ^
   --hidden-import uvicorn.protocols.websockets.auto ^
   --hidden-import uvicorn.lifespan.on ^
   --hidden-import server.app ^
+  --hidden-import server.main ^
   --hidden-import server.session ^
   --hidden-import server.tasks ^
   --hidden-import server.workflow_ops ^
   --hidden-import server.review_print_ops ^
   --hidden-import core.pinyin_lite ^
   --hidden-import core.ocr_setup ^
+  --hidden-import core.app_log ^
+  --hidden-import core.native_dialog ^
+  --hidden-import core.scan_capture ^
+  --add-data "%PROJECT_DIR%desktop\dist;desktop\dist" ^
   --add-data "%PROJECT_DIR%LICENSE;." ^
   --add-data "%PROJECT_DIR%subjects;subjects" ^
   --add-data "%PROJECT_DIR%assets;assets" ^
@@ -156,30 +154,21 @@ if not exist "%DESKTOP_DIR%\src-tauri\resources" mkdir "%DESKTOP_DIR%\src-tauri\
   --collect-all rapidocr ^
   --collect-all onnxruntime ^
   --collect-all websockets ^
-  server\main.py
+  web_launcher.py
 if errorlevel 1 goto fail
 
-move "%PYI_DIST%\gradedesk-backend" "%RES_BACKEND_DIR%"
+echo ^>^>^> [4/5] Pruning verified-unused files and running live startup check...
+set "PRUNE_FLAGS=--startup-check"
+if "%GRADEDESK_BUNDLE_OCR%"=="1" set "PRUNE_FLAGS=--bundle-ocr --startup-check"
+"%VENV_PY%" "%PROJECT_DIR%scripts\prune_win_backend.py" "%APP_DIR%" %PRUNE_FLAGS%
 if errorlevel 1 goto fail
 
-echo ^>^>^> [3/5] Pruning verified-unused backend files and running sidecar smoke test...
-set "PRUNE_FLAGS=--smoke-test"
-if "%GRADEDESK_BUNDLE_OCR%"=="1" set "PRUNE_FLAGS=--bundle-ocr --smoke-test"
-"%VENV_PY%" "%PROJECT_DIR%scripts\prune_win_backend.py" "%RES_BACKEND_DIR%" %PRUNE_FLAGS%
+echo ^>^>^> [5/5] Creating portable Windows distribution archive...
+"%VENV_PY%" -c "import pathlib, zipfile; from core.version import APP_VERSION; src=pathlib.Path('dist/GradeDesk'); out=pathlib.Path(f'dist/GradeDesk_{APP_VERSION}_x64.zip'); zf=zipfile.ZipFile(out,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=9); [zf.write(p, pathlib.Path('GradeDesk')/p.relative_to(src)) for p in sorted(src.rglob('*')) if p.is_file()]; zf.close(); print(f'Created {out} ({out.stat().st_size/1024/1024:.2f} MB)')"
 if errorlevel 1 goto fail
 
-echo ^>^>^> [4/5] Building standalone Windows Tauri installer ^(bundles=%GRADEDESK_WIN_BUNDLES%^)...
-pushd "%DESKTOP_DIR%"
-call pnpm install --frozen-lockfile
-if errorlevel 1 (popd & goto fail)
-call pnpm tauri build --config src-tauri\tauri.standalone.conf.json --bundles %GRADEDESK_WIN_BUNDLES%
-if errorlevel 1 (popd & goto fail)
-popd
-
-echo ^>^>^> [5/5] Cleaning temporary packaging environment...
 if defined PACK_VENV if exist "%PACK_VENV%" rmdir /s /q "%PACK_VENV%"
-
-echo Build complete! Find installers under desktop\src-tauri\target\release\bundle\
+echo Build complete! Output under dist\
 exit /b 0
 
 :fail

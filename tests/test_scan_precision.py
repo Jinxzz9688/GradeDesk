@@ -18,7 +18,6 @@ from core.hanvon_stack import TWAIN_DEVICE
 from core.ink import _supported
 from core.local_alignment import refine_print_near_answers, _field
 from core.teacher_layout import repair_printed_lines
-from core.workflow import Workflow
 
 
 class ScanPrecision(unittest.TestCase):
@@ -174,9 +173,3 @@ class WebScanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'路径'):
             self.receive('@HWPathInfo@'+str(self.folder.parent/'GradeDesk.png'))
 
-    def test_no_fallback_second_feed(self):
-        with patch('core.hanvon_webscan.scan_web',side_effect=ValueError('停止')), \
-             patch('core.hanvon_stack.scan_stack') as twain:
-            with self.assertRaisesRegex(ValueError,'停止'):
-                Workflow.scan_pages(Mock(),{'scanner_profile':PROFILE},self.paper,Mock(),duplex=True)
-            twain.assert_not_called()

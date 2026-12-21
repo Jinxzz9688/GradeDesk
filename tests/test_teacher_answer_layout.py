@@ -6,13 +6,11 @@ from unittest.mock import Mock, patch
 import cv2
 import numpy as np
 
-from app import App
 from core.auto_layout import auto_layout
 from core.geometry import decode, encode
 from core.teacher_layout import (SOURCE, black_ink, colour_ink, handwritten_boxes,
                                  prepare_page, synthesize_virtual_blank,
                                  validate_template_layout_before_batch)
-from core.workflow import Workflow
 
 
 def fixture():
@@ -94,43 +92,7 @@ class TeacherAnswerLayoutTests(unittest.TestCase):
         self.assertEqual(len(handwritten_boxes(mask)),1)
         self.assertFalse(black_ink(teacher,decode(clean))[147].any())
 
-    def test_gate_blocks_three_failure_types_before_request_and_allows_clean_batch(self):
-        im,rows,questions=fixture()
-        out,pages,_=layout(im,rows,questions)
-        bad=copy.deepcopy(out)
-        bad[0]['layout_source']=None
-        bad[1]['write_box']=bad[1]['number_bbox'][:]
-        bad[2]['write_box']=[.52,.43,.62,.46]
-        bad[4]['write_box']=[.16,.63,.173,.66]
-        project=dict(teacher_answer_source=True,blank=pages,questions=bad,submissions=[{'batch_id':'b'}])
-        reasons=str(validate_template_layout_before_batch(project,pages,bad))
-        for item in ('尚未可靠定位','覆盖题号','未找到足够教师答案墨迹','过窄'):
-            self.assertIn(item,reasons)
-        app=SimpleNamespace(project=project,locked=lambda:False,
-             stree=SimpleNamespace(selection=lambda:['0']), events=Mock(),
-             worker=lambda job,done:done(job()),start_prepared_batch=Mock(),
-             show_layout_block=Mock())
-        Workflow.run_batch(app)
-        app.show_layout_block.assert_called_once()
-        app.start_prepared_batch.assert_not_called()
-        project['questions']=out
-        app.show_layout_block.reset_mock()
-        Workflow.run_batch(app)
-        app.show_layout_block.assert_not_called()
-        app.start_prepared_batch.assert_called_once_with('b',None,out,0)
 
-    def test_stack_separates_teacher_first_page_from_student_batch(self):
-        im,_,_=fixture()
-        pages=[encode(im,'Teacher')]+[encode(im,'Student') for _ in range(2)]
-        app=SimpleNamespace(locked=lambda:False, project={'blank':[],'submissions':[]},root=None,
-             active_classes=lambda:[], local_preferences=SimpleNamespace(working_class_id=lambda:None),
-             teacher_answers=Mock(),invalidate=Mock(),refresh=Mock(),checkpoint=Mock(),status=Mock())
-        app.acquire=lambda done,scan:done(pages)
-        App.import_teacher_stack(app,scan=True)
-        self.assertEqual(app.project['blank'],pages[:1])
-        self.assertEqual(len(app.project['submissions']),2)
-        self.assertEqual(app.project['batches'][0]['count'],2)
-        app.teacher_answers.set.assert_called_once_with(True)
 
 
     def test_existing_tf_checkpoint_does_not_trigger_unrelated_model_retry(self):
@@ -138,3 +100,16 @@ class TeacherAnswerLayoutTests(unittest.TestCase):
         result=dict(id='tf', verdict='needs_review', tf_status='pending',tf_reader_version=118)
         run=dict(registrations={'1':{}},coordinate_space='template',pipeline_version=118,results=[result])
         self.assertEqual(pending_upgrade_rows(run),[])
+
+    def test_detects_coloured_answers_ignores_cis_scanner_fringing_but_keeps_real_pen(self):
+        from core.teacher_layout import detects_coloured_answers
+        # Blank 300-DPI-like black printed worksheet with 1px pale blue/red CIS scanner fringing along text edges.
+        blank=np.full((1600,1200,3),255,np.uint8)
+        for y in (300,500,700,900,1100):
+            cv2.line(blank,(120,y),(600,y),(20,20,20),3)
+            blank[y-1,120:600]=(150,152,198)  # pale bluish CIS top fringe (b - max(r,g) = 46)
+            blank[y+3,120:600]=(196,154,150)  # pale reddish CIS bottom fringe (r - max(g,b) = 42)
+        self.assertFalse(detects_coloured_answers([encode(blank)]))
+        # Real red/blue teacher handwriting must still be detected.
+        im,_,_=fixture()
+        self.assertTrue(detects_coloured_answers([encode(im)]))

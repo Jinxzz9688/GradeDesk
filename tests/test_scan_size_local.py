@@ -11,7 +11,6 @@ from core.hanvon_stack import scan_stack,split_stack
 from core.hanvon_webscan import _page
 from core.scan_size import measurement,scan_problem,replace_scan,change_stack_paper
 from core.scan_alignment import prepare_submission
-from core.spot_check import ungraded
 
 
 PAPER=[195,270]
@@ -38,24 +37,6 @@ class FeederTests(unittest.TestCase):
         self.assertFalse(scan_problem(project['blank'],teacher=True))
         self.assertEqual(project['submissions'][0]['pages'][0]['pdf_mm'],[210,297])
 
-    def test_duplex_bad_student_does_not_abort_stack_or_shift_order(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root=Path(folder)
-            exe=root/'console.exe';exe.touch()
-            for i in range(1,7):
-                size=(2302,3250) if i!=4 else (800,1000)
-                Image.new('RGB',size,'white').save(root/f'page-{i:04d}.png')
-            with patch('core.hanvon_stack.subprocess.run',return_value=Mock(returncode=0)):
-                pages=scan_stack(exe,root,PAPER,True,Mock())
-            self.assertEqual(pages[0]['image'],base64.b64encode((root/'page-0001.png').read_bytes()).decode())
-            self.assertEqual(_page((root/'page-0001.png').read_bytes(),PAPER,1)['scan_policy'],'fit')
-            template,subs=split_stack(pages,True)
-            for sub in subs:sub['batch_id']='b'
-            self.assertEqual(subs[1]['pages'],pages[4:])
-            self.assertFalse(scan_problem(subs[1]['pages']))
-            with self.assertRaisesRegex(ValueError,'第 2 面'):
-                prepare_submission(template,subs[0],[])
-            self.assertEqual(ungraded(dict(runs=[],submissions=subs),'b'),[1])
 
     def test_rescan_only_changes_one_sheet(self):
         _,subs=split_stack([dict(n=i) for i in range(6)],True)
@@ -77,22 +58,6 @@ class FeederTests(unittest.TestCase):
         with self.assertRaises(ValueError):replace_scan(project,1,pages)
         self.assertEqual(second['pages'],[dict(n=4),dict(n=5)])
 
-    def test_rescan_checks_content_before_replacing(self):
-        from core.workflow import Workflow
-        app=Mock()
-        app.locked.return_value=False
-        app.stree.selection.return_value=['0']
-        original=[dict(n=1)]
-        app.project=dict(blank=[dict(n=0)],submissions=[dict(name='001',pages=original,
-                          batch_id='b',mapping=[1])],runs=[],revision=1)
-        app.scan_pages.return_value=[dict(n=2)]
-        app.worker.side_effect=lambda job,done:done(job())
-        with patch('core.workflow.messagebox.askokcancel',return_value=True), \
-             patch('core.scan_alignment.prepare_submission',side_effect=ValueError('错页')):
-            with self.assertRaisesRegex(ValueError,'原扫描未变'):
-                Workflow.rescan_sheet(app)
-        self.assertIs(app.project['submissions'][0]['pages'],original)
-        app.checkpoint.assert_not_called()
 
     def test_custom_size_remembered(self):
         size=paper_mm('185.5 × 260.25')

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from core import devices, discovery, platform_utils, theme
+from core import devices, discovery, platform_utils
 from core.local_preferences import LocalPreferences, MODEL_FIELDS, apply_models, capture_models
 from core.view_zoom import bind_navigation
 
@@ -135,26 +135,6 @@ class MacOSCompatTests(unittest.TestCase):
             self.assertEqual(restored.mode_connection.get(), 'official')
             self.assertEqual(restored.connections['previous'], app.connections['previous'])
 
-    @unittest.skipUnless(sys.platform == 'darwin', 'macOS Tk runtime')
-    def test_macos_theme_fonts_and_sidebar_nav_buttons(self):
-        import tkinter as tk
-        import tkinter.font as tkfont
-        import app as app_mod
-
-        self.assertEqual(theme.FAMILY, 'PingFang SC')
-        self.assertEqual(theme.MONO, 'Menlo')
-        root = tk.Tk()
-        root.withdraw()
-        try:
-            application = app_mod.App(root)
-            root.update_idletasks()
-            self.assertEqual(tkfont.nametofont('TkFixedFont', root=root).actual('family'), 'Menlo')
-            for _row, _dot, label, _badge in application.shell.steps:
-                self.assertIsInstance(label, tk.Label)
-            if getattr(application, 'poll_id', None):
-                root.after_cancel(application.poll_id)
-        finally:
-            root.destroy()
 
 
 if __name__ == '__main__':

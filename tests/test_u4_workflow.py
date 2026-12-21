@@ -11,7 +11,6 @@ import cv2
 import fitz
 import numpy as np
 
-from app import App
 from core.answers import fill_missing_answers
 from core.auto_layout import auto_layout
 from core.ink import analyze_ink
@@ -118,73 +117,5 @@ class AnswerSupplementTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '现有答案保持原样'):
                     fill_missing_answers({}, pages, [q], Mock())
 
-    def test_supplement_preserves_scan_pages_and_other_questions(self):
-        selected = dict(id='Q1-1', needs_context=True, write_box=[.1, .1, .2, .2])
-        other = dict(id='Q1-2', confirmed=True, answer='keep')
-        project = dict(questions=[selected, other], context=[{}], blank=[{}], submissions=[dict(name='scan')])
-        before = copy.deepcopy(project)
-        app = SimpleNamespace(project=project, locked=lambda:False, qtree=Mock(), refresh=Mock(),
-                              answer_selected=Mock(), checkpoint=Mock(), invalidate=Mock(), config=lambda:{},
-                              answer_pages=lambda p:p, record=Mock(), instructions=Mock(), root=Mock())
-        app.qtree.selection.return_value=(selected['id'],other['id'])
-        app.instructions.get.return_value=''
-        app.worker=lambda fn,done,**options:done(fn())
-        with patch('app.messagebox.askyesno', return_value=True), patch('app.messagebox.showinfo'):
-            with patch('core.answers.fill_missing_answers', return_value={selected['id']:
-                       dict(answer='take', rubric='verb', needs_context=False, confirmed=False)}) as fill:
-                App.supplement_answers(app)
-        self.assertEqual(fill.call_args.args[2], [before['questions'][0]])
-        self.assertEqual(selected['write_box'], before['questions'][0]['write_box'])
-        self.assertEqual(selected['answer'], 'take')
-        for key in ('submissions', 'blank', 'context'):
-            self.assertEqual(project[key], before[key])
-        self.assertEqual(other, before['questions'][1])
 
 
-class ConcurrentScanTests(unittest.TestCase):
-    def test_close_waits_until_scan_result_is_saved(self):
-        app = SimpleNamespace(scan_busy=True, scan_progress=Mock(), status=Mock(),
-                              root=Mock(), events=queue.Queue(), poll=Mock(), close=Mock())
-        saved=Mock(side_effect=lambda pages:app.root.after_idle.assert_not_called())
-        with patch('app.messagebox.askyesno', return_value=True):
-            App.close(app)
-        self.assertTrue(app.close_after_scan)
-        app.events.put(('scan_done',saved,['returned page']))
-        App.poll(app)
-        saved.assert_called_once_with(['returned page'])
-        app.root.after_idle.assert_called_once_with(app.close)
-        self.assertFalse(app.close_after_scan)
-
-    def test_close_request_survives_scan_completing_during_confirmation(self):
-        app = SimpleNamespace(scan_busy=True, status=Mock(), root=Mock(), close=Mock())
-        def confirmation(*args, **kwargs):
-            app.scan_busy=False
-            return True
-        with patch('app.messagebox.askyesno', side_effect=confirmation):
-            App.close(app)
-        app.root.after_idle.assert_called_once_with(app.close)
-
-    def test_scan_completes_in_its_own_lane_while_answers_are_in_flight(self):
-        app = SimpleNamespace(busy=True, answer_task=True, scan_busy=False, scan_progress=Mock(),
-                              root=Mock(), events=queue.Queue(), status=Mock(), finish_progress=Mock())
-        app.locked=lambda **args:App.locked(app,**args)
-        app.poll=lambda:App.poll(app)
-        with patch('app.messagebox.showinfo'):
-            self.assertTrue(app.locked())
-            self.assertFalse(app.locked(batch_scan=True))
-            scanned=Mock()
-            App.scan_worker(app,lambda:['student page'],scanned)
-            event=app.events.get(timeout=3)
-            app.events.put(event)
-            self.assertTrue(app.locked(batch_scan=True))
-            App.poll(app)
-            scanned.assert_called_once_with(['student page'])
-            self.assertFalse(app.scan_busy)
-            self.assertTrue(app.busy and app.answer_task)
-            answers=Mock()
-            app.events.put(('done',answers,['teacher answer']))
-            with patch('app.messagebox.showerror') as error:
-                App.poll(app)
-                error.assert_not_called()
-            answers.assert_called_once_with(['teacher answer'])
-            self.assertFalse(app.busy or app.answer_task)

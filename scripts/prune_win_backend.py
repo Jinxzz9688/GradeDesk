@@ -237,11 +237,12 @@ def find_slim_wheel(wheels_dir: Path, *, py_tag: str | None = None, plat_tag: st
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='Prune and verify GradeDesk Windows backend.')
-    parser.add_argument('backend_dir', type=Path, nargs='?', help='Path to PyInstaller backend output dir.')
+    parser = argparse.ArgumentParser(description='Prune and verify GradeDesk Windows package.')
+    parser.add_argument('backend_dir', type=Path, nargs='?', help='Path to PyInstaller output dir.')
     parser.add_argument('--find-wheel', type=Path, default=None, help='Print newest matching slim OpenCV wheel path.')
     parser.add_argument('--bundle-ocr', action='store_true', help='Keep bundled rapidocr/models.')
-    parser.add_argument('--smoke-test', action='store_true', help='Run live sidecar handshake check.')
+    parser.add_argument('--smoke-test', action='store_true', help='Run legacy sidecar handshake check.')
+    parser.add_argument('--startup-check', action='store_true', help='Run GradeDesk.exe --startup-check self-test.')
     args = parser.parse_args(argv)
 
     if args.find_wheel is not None:
@@ -261,7 +262,13 @@ def main(argv: list[str] | None = None) -> int:
     for k, v in sorted(saved.items(), key=lambda kv: -kv[1]):
         print(f'  - {k}: {v / 1024 / 1024:.2f} MB')
 
-    if args.smoke_test:
+    if args.startup_check:
+        exe = args.backend_dir / ('GradeDesk.exe' if sys.platform == 'win32' else 'GradeDesk')
+        res = subprocess.run([str(exe), '--startup-check'], capture_output=True, text=True, timeout=30)
+        if res.returncode != 0:
+            raise RuntimeError(f'startup-check failed ({res.returncode}): {res.stdout}\n{res.stderr}')
+        print(res.stdout.strip())
+    elif args.smoke_test:
         exe = args.backend_dir / ('gradedesk-backend.exe' if sys.platform == 'win32' else 'gradedesk-backend')
         res = smoke_test_sidecar(exe)
         print(f"Sidecar smoke test passed: {res['url']} (platform={res['platform']})")
