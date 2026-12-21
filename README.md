@@ -14,26 +14,33 @@
 
 **① 导入试卷 → ② 核对答案与题框 → ③ 选模式批改、配名单 → ④ 快刷疑点 → ⑤ 打印与讲评**
 
-## 教师下载与使用（Windows 64 位）
+## 教师下载与使用 · 3.0 第八次预览版
 
-**完整解压，双击运行，无需安装 Python。** [下载 3.0 第七次预览版（Windows 64 位）](https://github.com/edyeen/GradeDesk/releases/download/v3.0.0-alpha.7/GradeDesk-3.0.0-alpha.7-Windows-x64.zip) · [下载 Windows Beta 27 ZIP](https://github.com/edyeen/GradeDesk/releases/download/v2.0.0-beta.27/GradeDesk-2.0.0-beta.27-Windows-x64.zip) · [全部版本与更新说明](https://github.com/edyeen/GradeDesk/releases) · [教师操作指南](先读这里.md)
+两版都已内置运行环境，无需安装 Python。
 
-GitHub 的「Code → Download ZIP」和「Source code」提供开发源码。普通使用请下载文件名带 Windows-x64 的压缩包。升级前请先保存项目，备份项目文件和同名的 `.assets` 文件夹。新版解压到新目录。
+| 电脑 | 下载与启动 |
+| --- | --- |
+| Windows 64 位 | [下载单文件 EXE](https://github.com/edyeen/GradeDesk/releases/download/v3.0.0-alpha.8/GradeDesk-3.0.0-alpha.8-Windows-x64.exe)，双击启动，首次加载请稍候。无需解压或复制旧版文件夹。 |
+| Mac 苹果芯片（M 系列） | [下载 DMG](https://github.com/edyeen/GradeDesk/releases/download/v3.0.0-alpha.8/GradeDesk-3.0.0-alpha.8-macOS-arm64.dmg)，打开后将 GradeDesk 拖入「应用程序」。请用「图像捕捉」或厂商软件扫描后导入，打印可先导出 PDF。 |
+
+Windows 版尚未签署发布者证书，Mac 版未经 Apple 公证。请核实下载来源，学校电脑遵循管理员要求。升级前先保存项目，备份项目文件及同名的 `.assets` 文件夹。GitHub 的 Source code 压缩包仅供开发。
+
+[全部版本与更新说明](https://github.com/edyeen/GradeDesk/releases) · [Windows 教师操作指南](先读这里.md) · [下载 Windows Beta 27 ZIP](https://github.com/edyeen/GradeDesk/releases/download/v2.0.0-beta.27/GradeDesk-2.0.0-beta.27-Windows-x64.zip)
 
 ### 先用手头的设备试一次
 
 | 你手头有什么 | 怎么用 |
 | --- | --- |
-| 一台 Windows 电脑 | 直接导入 PDF 或按文件名排序的照片。第 5 步导出带原卷的批改 PDF，适合电子查看和白纸重印。 |
+| 一台 Windows 电脑或苹果芯片 Mac | 直接导入 PDF 或按文件名排序的照片。第 5 步导出带原卷的批改 PDF，适合电子查看和白纸重印。 |
 | 还有手机 | 勾选「手机」后扫码连续上传，或拍全纸张四角，把照片传到电脑。扫码要在同一可信局域网，临时地址使用 HTTP 明文传输，请勿分享二维码。 |
-| 还有扫描仪或一体机 | 用厂商软件扫描后导入文件，或通过 NAPS2 直连。自动进纸、双面扫描取决于设备。 |
-| 还有打印机 | 在学生原纸上套印时选**仅含批注的 PDF**，或通过 SumatraPDF 直接打印。请先用复印件按 100% 实际大小试印，核对正反面、顺序和位置。 |
+| 还有扫描仪或一体机 | 用厂商软件扫描后导入文件，Windows 可通过 NAPS2 直连。自动进纸、双面扫描取决于设备。 |
+| 还有打印机 | 在学生原纸上套印时选**仅含批注的 PDF**，Windows 可通过 SumatraPDF 直接打印。请先用复印件按 100% 实际大小试印，核对正反面、顺序和位置。 |
 
-纸羽目前在 Windows 电脑上运行，手机用于采集作业。扫描仪和打印机都可选，**不必为了试用先买设备**。
+手机用于采集作业。扫描仪和打印机都可选，**不必为了试用先买设备**。
 
 ### 第一次使用
 
-1. 右键选择「全部解压」，打开 GradeDesk 文件夹，双击 **GradeDesk.exe**。保留旁边的 `_internal` 文件夹。
+1. 按上表选择对应版本，打开纸羽。
 2. 勾选已有设备，选择常用纸型或填写宽×高（毫米）。以后可从首页「设备与纸张」修改。
 3. 在「设置与高级维护」→「批改连接」使用自己的 API Key 测试连接。联网识别会发送相关图像或文字，可能产生费用。关联班级并开启联网名单配对还可能发送卷头。请遵守学校的数据要求。
 4. 首次选「不选班级」，用一张教师答案卷和两三份无个人信息的学生卷试批。点「开始新作业」，教师卷排最前，双面按每张正、背交替排列，保留空白背面。
