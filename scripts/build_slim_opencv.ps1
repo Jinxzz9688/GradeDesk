@@ -18,7 +18,13 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 Set-StrictMode -Version Latest
+
+function To-CMakePath([string]$PathValue) {
+    if ([string]::IsNullOrWhiteSpace($PathValue)) { return "" }
+    return $PathValue.Replace('\', '/')
+}
 
 $ProjectDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($PythonExe)) {
@@ -50,7 +56,7 @@ $PyTag = $PyInfo.py_tag
 $PlatTag = "win_amd64"
 
 $WorkDir = Join-Path $ProjectDir "build\opencv-slim-win"
-$SrcZip = Join-Path $WorkDir "opencv-$OpenCVVersion.zip"
+$SrcArchive = Join-Path $WorkDir "opencv-$OpenCVVersion.tar.gz"
 $SrcDir = Join-Path $WorkDir "opencv-$OpenCVVersion"
 $BuildDir = Join-Path $WorkDir "cmake-build"
 $StageDir = Join-Path $WorkDir "stage"
@@ -65,16 +71,28 @@ if (-not $ForceRebuild -and (Test-Path $WheelPath)) {
 
 New-Item -ItemType Directory -Force -Path $WorkDir, $WheelDir | Out-Null
 
-if (-not (Test-Path $SrcZip)) {
+if (-not (Test-Path $SrcArchive)) {
     Write-Host ">>> [1/4] Downloading OpenCV $OpenCVVersion source archive..."
-    $TmpZip = "$SrcZip.part"
-    Invoke-WebRequest -Uri "https://github.com/opencv/opencv/archive/refs/tags/$OpenCVVersion.zip" -OutFile $TmpZip -UseBasicParsing
-    Move-Item -Force $TmpZip $SrcZip
+    $TmpArchive = "$SrcArchive.part"
+    $Url = "https://github.com/opencv/opencv/archive/refs/tags/$OpenCVVersion.tar.gz"
+    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+        & curl.exe -fL --retry 3 --silent --show-error $Url -o $TmpArchive
+        if ($LASTEXITCODE -ne 0) { throw "curl.exe download failed ($LASTEXITCODE)" }
+    } else {
+        Invoke-WebRequest -Uri $Url -OutFile $TmpArchive -UseBasicParsing
+    }
+    Move-Item -Force $TmpArchive $SrcArchive
 }
 
 if (-not (Test-Path $SrcDir)) {
     Write-Host ">>> [2/4] Extracting OpenCV source..."
-    Expand-Archive -Path $SrcZip -DestinationPath $WorkDir -Force
+    if (Get-Command tar.exe -ErrorAction SilentlyContinue) {
+        & tar.exe -xzf $SrcArchive -C $WorkDir
+        if ($LASTEXITCODE -ne 0) { throw "tar.exe extract failed ($LASTEXITCODE)" }
+    } else {
+        & $PythonExe -c "import tarfile, sys; tarfile.open(sys.argv[1], 'r:gz').extractall(sys.argv[2])" $SrcArchive $WorkDir
+        if ($LASTEXITCODE -ne 0) { throw "Python tarfile extract failed ($LASTEXITCODE)" }
+    }
 }
 
 if ($CleanBuild -and (Test-Path $BuildDir)) {
@@ -97,11 +115,11 @@ if ($UseNinja) {
 }
 
 $CmakeArgs = @(
-    "-S", $SrcDir,
-    "-B", $BuildDir,
+    "-S", (To-CMakePath $SrcDir),
+    "-B", (To-CMakePath $BuildDir),
     "-DCMAKE_BUILD_TYPE=Release",
-    "-DCMAKE_C_FLAGS_RELEASE=/O1 /Ob2 /DNDEBUG /MD /Gy",
-    "-DCMAKE_CXX_FLAGS_RELEASE=/O1 /Ob2 /DNDEBUG /MD /Gy /EHsc",
+    "-DCMAKE_C_FLAGS_RELEASE=/O1 /Ob2 /DNDEBUG /MD /Gy /MP",
+    "-DCMAKE_CXX_FLAGS_RELEASE=/O1 /Ob2 /DNDEBUG /MD /Gy /EHsc /MP",
     "-DCMAKE_MODULE_LINKER_FLAGS_RELEASE=/OPT:REF /OPT:ICF",
     "-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=/OPT:REF /OPT:ICF",
     "-DBUILD_SHARED_LIBS=OFF",
@@ -152,13 +170,13 @@ $CmakeArgs = @(
     "-DOPENCV_GENERATE_PKGCONFIG=OFF",
     "-DCV_TRACE=OFF",
     "-DPYTHON3_LIMITED_API=OFF",
-    "-DPYTHON3_EXECUTABLE=$PythonExe",
-    "-DPYTHON3_INCLUDE_DIR=$($PyInfo.include)",
-    "-DPYTHON3_NUMPY_INCLUDE_DIRS=$($PyInfo.numpy_include)",
-    "-DOPENCV_PYTHON3_INSTALL_PATH=$StageDir"
+    "-DPYTHON3_EXECUTABLE=$(To-CMakePath $PythonExe)",
+    "-DPYTHON3_INCLUDE_DIR=$(To-CMakePath $PyInfo.include)",
+    "-DPYTHON3_NUMPY_INCLUDE_DIRS=$(To-CMakePath $PyInfo.numpy_include)",
+    "-DOPENCV_PYTHON3_INSTALL_PATH=$(To-CMakePath $StageDir)"
 )
 if (-not [string]::IsNullOrWhiteSpace($PyInfo.library)) {
-    $CmakeArgs += "-DPYTHON3_LIBRARY=$($PyInfo.library)"
+    $CmakeArgs += "-DPYTHON3_LIBRARY=$(To-CMakePath $PyInfo.library)"
 }
 
 & cmake @GeneratorArgs @CmakeArgs

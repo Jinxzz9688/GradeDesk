@@ -26,6 +26,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri
+      - uses: actions/cache@v4
+        with:
+          path: build/wheels
+          key: win-slim-opencv-cp312-${{ hashFiles('scripts/build_slim_opencv.ps1') }}
       - name: 安装依赖并验证桌面端
         shell: pwsh
         run: |
