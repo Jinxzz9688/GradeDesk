@@ -811,6 +811,9 @@ def save_template(session,path):
     return {'ok':True}
 
 def capture(session,paper,duplex):
+    import sys
+    if sys.platform == 'darwin':
+        raise ValueError('Mac 请先用「图像捕捉」或扫描仪软件扫描，再导入 PDF 或图片。')
     import threading
     from core.workflow import Workflow
     from core.hanvon_webscan import PROFILE
