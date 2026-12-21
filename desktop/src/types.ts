@@ -212,6 +212,8 @@ export interface RosterSheetPreview {
   name: string;
   count: number;
   samples: string[];
+  source_columns: string[];
+  duplicates_removed: number;
   conflicts: RosterConflict[];
   error: string | null;
 }

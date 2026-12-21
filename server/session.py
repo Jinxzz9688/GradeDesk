@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 import uuid
+import unicodedata
 
 from core.app_state import (
     STEPS,
@@ -17,8 +18,10 @@ from core.app_state import (
 )
 from core.classrooms import (
     ClassRegister,
-    ordered_students,
     read_roster,
+    roster_rows_with_summary,
+    ordered_roster_students,
+    summarize_roster_rows,
     reconcile_students,
     register_path,
     roster_number_conflicts,
@@ -632,7 +635,7 @@ class WorkspaceSession:
         with self._lock:
             rows = self.class_register.list(include_archived=include_archived)
             for row in rows:
-                row['students'] = ordered_students(row.get('students', []))
+                row['students'] = ordered_roster_students(row.get('students', []))
             return rows
 
     def create_class(self, name: str):
@@ -659,21 +662,24 @@ class WorkspaceSession:
             if classroom is None:
                 raise ValueError('找不到可编辑的班级（或该班级已归档）。')
             normalized = []
-            seen_numbers = set()
             for item in students:
                 name = str(item.get('name', '')).strip()
                 number = str(item.get('number', '')).strip()
                 if not name:
                     continue
+                sid = str(item.get('id') or '').strip() or uuid.uuid4().hex
+                normalized.append({'id': sid, 'number': number, 'name': name})
+            normalized, _ = summarize_roster_rows(normalized)
+            seen_numbers = set()
+            for item in normalized:
+                number = item['number']
                 if number:
-                    key = number.casefold()
+                    key = unicodedata.normalize('NFKC', number).casefold()
                     if key in seen_numbers:
                         raise ValueError(f'学号重复：{number}')
                     seen_numbers.add(key)
-                sid = str(item.get('id') or '').strip() or uuid.uuid4().hex
-                normalized.append({'id': sid, 'number': number, 'name': name})
             self.class_register.replace_students(classroom, normalized)
-            return {'id': class_id, 'students': ordered_students(normalized)}
+            return {'id': class_id, 'students': ordered_roster_students(normalized)}
 
     def preview_class_roster(self, class_id: str, file_path: str):
         target = Path(file_path).expanduser()
@@ -691,12 +697,15 @@ class WorkspaceSession:
             summaries = []
             for name, raw_rows in sheets.items():
                 try:
-                    parsed = roster_rows(raw_rows)
+                    parsed_details = roster_rows_with_summary(raw_rows)
+                    parsed = parsed_details['students']
                     conflicts = roster_number_conflicts(previous, parsed)
                     summaries.append({
                         'name': name,
                         'count': len(parsed),
                         'samples': [s['name'] for s in parsed[:3]],
+                        'source_columns': parsed_details['source_columns'],
+                        'duplicates_removed': parsed_details['duplicates_removed'],
                         'conflicts': conflicts,
                         'error': None,
                     })
@@ -705,6 +714,8 @@ class WorkspaceSession:
                         'name': name,
                         'count': 0,
                         'samples': [],
+                        'source_columns': [],
+                        'duplicates_removed': 0,
                         'conflicts': [],
                         'error': str(exc),
                     })
@@ -726,7 +737,8 @@ class WorkspaceSession:
             chosen_sheet = sheet_names[0]
         else:
             raise ValueError(f'该文件包含多个工作表（{", ".join(sheet_names)}），请先选择与本班对应的工作表后再导入。')
-        incoming = roster_rows(sheets[chosen_sheet])
+        details = roster_rows_with_summary(sheets[chosen_sheet])
+        incoming = details['students']
         with self._lock:
             rows = self.class_register.list(include_archived=False)
             classroom = next((c for c in rows if c['id'] == class_id), None)
@@ -751,8 +763,10 @@ class WorkspaceSession:
                 'sheet': chosen_sheet,
                 'sheets': sheet_names,
                 'count': len(merged),
+                'duplicates_removed': details['duplicates_removed'],
+                'source_columns': details['source_columns'],
                 'conflicts': conflicts,
-                'students': ordered_students(merged),
+                'students': ordered_roster_students(merged),
             }
 
     def get_model_settings(self):

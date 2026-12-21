@@ -199,7 +199,7 @@ export const api = {
       body: JSON.stringify({ path }),
     }),
   importRoster: (classId: string, path: string, sheet_name?: string, allow_conflicts = false) =>
-    request<{ id: string; sheet: string; sheets: string[]; count: number; students: Student[] }>(
+    request<{ id: string; sheet: string; sheets: string[]; count: number; duplicates_removed: number; source_columns: string[]; students: Student[] }>(
       `/api/classes/${classId}/import-roster`,
       { method: 'POST', body: JSON.stringify({ path, sheet_name: sheet_name ?? null, allow_conflicts }) },
     ),
