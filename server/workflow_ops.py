@@ -445,7 +445,8 @@ def start_analyze_task(session, tasks, *, instructions: str | None = None, teach
                 use_teacher = False
             else:
                 report('正在发送试卷给模型识别题目与参考答案…', 0.15)
-                obj = generate(config, layout_key, prompt, source, n, records.append, lambda msg: report(msg, 0.45))
+                analyze_cfg = {**config, '_progress': lambda msg: report(msg, 0.45)}
+                obj = generate(analyze_cfg, layout_key, prompt, source, n, records.append, lambda msg: report(msg, 0.45))
                 if cancel.is_set():
                     return None
                 work_data = obj.pop('_vision_work', None)

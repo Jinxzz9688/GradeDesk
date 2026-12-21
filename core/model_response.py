@@ -5,7 +5,8 @@ import time
 
 def request_options(config):
     value = config.get('max_output_tokens', '自动')
-    stream = bool(config.get('stream', config.get('provider', '').startswith('Qwen')))
+    prov = config.get('provider', '')
+    stream = bool(config.get('stream', prov.startswith('Qwen') or '百炼' in prov or 'Qwen' in prov))
     options = {'stream': stream}
     if value in (None, '', '自动', 'auto'):
         # Keep the known Qwen 3.8-27B capacity for backward compatibility.
@@ -186,7 +187,10 @@ def consume_stream(response, record, progress=lambda text: None):
             record['reasoning_characters'] = record.get('reasoning_characters', 0) + len(delta.get('reasoning_content') or '')
         now = time.monotonic()
         if now - last_progress >= 1:
-            progress(f"模型正在返回：已收到{len(record['output'])}字（不是token用量）")
+            if record['output']:
+                progress(f"模型正在返回：已收到{len(record['output'])}字（不是token用量）")
+            elif record.get('reasoning_characters', 0) > 0:
+                progress(f"模型正在快速推演：已思考{record['reasoning_characters']}字…")
             last_progress = now
         return False
 

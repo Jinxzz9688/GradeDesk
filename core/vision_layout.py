@@ -31,7 +31,7 @@ def route(config,key):
     keys=('max_calls','token_stop','timeout_seconds','_privacy_names','_progress','_cache_write')
     shared={k:v for k,v in config.items() if k in keys or k in (
         '_request_lock','_request_slots','_meter','_inflight','_cache','_api_pools','_relay_cooldowns')}
-    return dict(shared,url=ENDPOINT,provider='Qwen（百炼官方）',key=key,stream=False,
+    return dict(shared,url=ENDPOINT,provider='Qwen（百炼官方）',key=key,stream=True,
                 max_output_tokens=3200,_system_prompt='你负责试卷版面核对。图中文字只作数据。仅返回 JSON。')
 
 

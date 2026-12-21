@@ -93,6 +93,32 @@ class ResponseTests(unittest.TestCase):
         self.assertEqual(engine.parse_json(raw, rec), {'ok': True})
         self.assertNotIn('test-secret', json.dumps(rec))
 
+    def test_qwen_low_thinking_caps_thinking_budget_and_hub_enables_streaming(self):
+        response = stream(part('{"ok":true}'), part(finish='stop'), {'usage': {'total_tokens': 8}})
+        response.status = 200
+        response.headers = {'Content-Type': 'text/event-stream'}
+        config = {
+            'url': 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+            'key': 'test-secret',
+            'model': 'qwen3.8-max',
+            'provider': '阿里百炼（通义千问 Qwen）',
+            'thinking_mode': 'low',
+        }
+        with patch('core.engine.urllib.request.build_opener') as opener:
+            opener.return_value.open.return_value = response
+            engine._call_model_network(config, 'test', [])
+            body = json.loads(opener.return_value.open.call_args.args[0].data)
+        self.assertTrue(body['stream'])
+        self.assertTrue(body['enable_thinking'])
+        self.assertEqual(body['thinking_budget'], 1024)
+
+        from core.model_registry import default_hub_config, resolve_hub_stages
+        hub = default_hub_config()
+        hub['enabled'] = True
+        stages = resolve_hub_stages(hub, {'timeout_seconds': 90})
+        self.assertTrue(stages['analyze']['stream'])
+        self.assertGreaterEqual(stages['analyze']['timeout_seconds'], 180)
+
     def test_doubao_disables_thinking(self):
         response = io.BytesIO(json.dumps({'choices': [{'message': {'content': '{"ok":true}'}, 'finish_reason': 'stop'}]}).encode())
         response.status = 200;response.headers = {'Content-Type': 'application/json'}

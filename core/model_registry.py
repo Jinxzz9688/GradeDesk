@@ -807,6 +807,7 @@ def _make_endpoint_profile(
     *,
     thinking: str = 'off',
     timeout_cap: int | None = None,
+    timeout_floor: int | None = None,
     stage_vision: str = 'auto',
 ) -> dict:
     spec = CATALOG_BY_ID[vendor_id]
@@ -818,7 +819,10 @@ def _make_endpoint_profile(
     timeout = int(base.get('timeout_seconds') or 600)
     if timeout_cap is not None:
         timeout = min(timeout_cap, timeout)
+    if timeout_floor is not None and timeout < timeout_floor:
+        timeout = timeout_floor
     eff_vision = stage_vision if stage_vision in ('yes', 'no') else _normalize_vision_pref(vcfg.get('vision'))
+    use_stream = bool(base.get('stream', True)) if protocol == 'openai' else False
     return {
         **base,
         'vendor_id': vendor_id,
@@ -831,7 +835,7 @@ def _make_endpoint_profile(
         'allow_empty_key': allow_empty_key,
         'thinking_mode': thinking,
         '_vision_override': eff_vision,
-        'stream': False,
+        'stream': use_stream,
         'timeout_seconds': timeout,
     }
 
@@ -857,10 +861,10 @@ def resolve_hub_stages(hub: dict, base: dict) -> dict:
 
     if preset == 'single_direct':
         disable_review = True
-        analyze_p = _make_endpoint_profile(base, hub, active_vid, active_model, thinking='low', timeout_cap=120)
-        primary_p = _make_endpoint_profile(base, hub, active_vid, active_model, thinking='off', timeout_cap=75)
+        analyze_p = _make_endpoint_profile(base, hub, active_vid, active_model, thinking='low', timeout_cap=300, timeout_floor=180)
+        primary_p = _make_endpoint_profile(base, hub, active_vid, active_model, thinking='off', timeout_cap=90)
         review_p = None
-        judge_p = _make_endpoint_profile(base, hub, active_vid, active_model, thinking='low', timeout_cap=120)
+        judge_p = _make_endpoint_profile(base, hub, active_vid, active_model, thinking='low', timeout_cap=180, timeout_floor=120)
     elif preset == 'cross_family':
         fam_primary = infer_model_family(active_vid, fast_m)
         sec_vid = hub.get('secondary_vendor') or ''
@@ -884,8 +888,8 @@ def resolve_hub_stages(hub: dict, base: dict) -> dict:
                 ),
                 '',
             )
-        analyze_p = _make_endpoint_profile(base, hub, active_vid, strong_m, thinking='low', timeout_cap=120)
-        primary_p = _make_endpoint_profile(base, hub, active_vid, fast_m, thinking='off', timeout_cap=60)
+        analyze_p = _make_endpoint_profile(base, hub, active_vid, strong_m, thinking='low', timeout_cap=300, timeout_floor=180)
+        primary_p = _make_endpoint_profile(base, hub, active_vid, fast_m, thinking='off', timeout_cap=75)
         if effective_secondary:
             sec_m = str(hub['vendors'][effective_secondary].get('model') or '').strip()
             if not model_supports_vision(
@@ -896,16 +900,16 @@ def resolve_hub_stages(hub: dict, base: dict) -> dict:
                 sec_vis = [m['id'] for m in CATALOG_BY_ID[effective_secondary].get('models', ()) if m.get('vision')]
                 if sec_vis:
                     sec_m = sec_vis[0]
-            review_p = _make_endpoint_profile(base, hub, effective_secondary, sec_m, thinking='off', timeout_cap=90)
-            judge_p = _make_endpoint_profile(base, hub, effective_secondary, sec_m, thinking='low', timeout_cap=120)
+            review_p = _make_endpoint_profile(base, hub, effective_secondary, sec_m, thinking='off', timeout_cap=120)
+            judge_p = _make_endpoint_profile(base, hub, effective_secondary, sec_m, thinking='low', timeout_cap=180, timeout_floor=120)
         else:
             cross_family_missing = True
             review_p = None
-            judge_p = _make_endpoint_profile(base, hub, active_vid, strong_m, thinking='low', timeout_cap=120)
+            judge_p = _make_endpoint_profile(base, hub, active_vid, strong_m, thinking='low', timeout_cap=180, timeout_floor=120)
     elif preset == 'custom_stages':
         stages_cfg = hub.get('stages') or {}
 
-        def pick_stage(sid: str, fallback_vid: str, fallback_model: str, default_thinking: str, cap: int):
+        def pick_stage(sid: str, fallback_vid: str, fallback_model: str, default_thinking: str, cap: int, floor: int | None = None):
             nonlocal disable_review
             scfg = stages_cfg.get(sid) or {}
             svid = scfg.get('vendor') or 'inherit'
@@ -918,17 +922,17 @@ def resolve_hub_stages(hub: dict, base: dict) -> dict:
                 m = fallback_model if vid == fallback_vid else str(hub['vendors'][vid].get('model') or '').strip()
             th = scfg.get('thinking') if scfg.get('thinking') in ('off', 'low', 'auto') else default_thinking
             svis = _normalize_vision_pref(scfg.get('vision'))
-            return _make_endpoint_profile(base, hub, vid, m, thinking=th, timeout_cap=cap, stage_vision=svis)
+            return _make_endpoint_profile(base, hub, vid, m, thinking=th, timeout_cap=cap, timeout_floor=floor, stage_vision=svis)
 
-        analyze_p = pick_stage('analyze', active_vid, strong_m, 'low', 120)
-        primary_p = pick_stage('primary', active_vid, fast_m, 'off', 65)
-        review_p = pick_stage('review', active_vid, rev_m, 'off', 90)
-        judge_p = pick_stage('judge', active_vid, strong_m, 'low', 120)
+        analyze_p = pick_stage('analyze', active_vid, strong_m, 'low', 300, 180)
+        primary_p = pick_stage('primary', active_vid, fast_m, 'off', 75)
+        review_p = pick_stage('review', active_vid, rev_m, 'off', 120)
+        judge_p = pick_stage('judge', active_vid, strong_m, 'low', 180, 120)
     else:  # smart_tier
-        analyze_p = _make_endpoint_profile(base, hub, active_vid, strong_m, thinking='low', timeout_cap=120)
-        primary_p = _make_endpoint_profile(base, hub, active_vid, fast_m, thinking='off', timeout_cap=60)
-        review_p = _make_endpoint_profile(base, hub, active_vid, rev_m, thinking='off', timeout_cap=90)
-        judge_p = _make_endpoint_profile(base, hub, active_vid, strong_m, thinking='low', timeout_cap=120)
+        analyze_p = _make_endpoint_profile(base, hub, active_vid, strong_m, thinking='low', timeout_cap=300, timeout_floor=180)
+        primary_p = _make_endpoint_profile(base, hub, active_vid, fast_m, thinking='off', timeout_cap=75)
+        review_p = _make_endpoint_profile(base, hub, active_vid, rev_m, thinking='off', timeout_cap=120)
+        judge_p = _make_endpoint_profile(base, hub, active_vid, strong_m, thinking='low', timeout_cap=180, timeout_floor=120)
 
     return {
         'analyze': analyze_p,
@@ -1240,10 +1244,13 @@ def model_http_error(status: int, body: str = '') -> str:
         return 'HTTP 403（Cloudflare 1010），站点拒绝了当前客户端。请核对中转站的 API 地址或联系站点管理员。'
     hint = {
         401: '接口未通过身份验证，请核对 API Key。',
-        403: '网关拒绝访问，请检查接口地址、密钥权限或站点访问限制。',
+        403: '网关拒绝访问，请检查接口地址、模型开通权限或站点访问限制。',
         404: '未找到接口，请核对 Base URL、协议和模型 ID。',
         405: '请求方式不受支持，请核对 Base URL 和接口协议。',
         429: '已触发限流或配额不足，请稍后重试。',
+        502: '上游模型网关暂不可用（Bad Gateway），请稍后重试。',
+        503: '模型服务商当前高峰期繁忙过载（Service Unavailable），请稍后重试或切换其他模型。',
+        504: '上游模型网关响应超时（Gateway Timeout），请稍后重试或切换其他模型。',
     }.get(status, '请检查模型参数、权限、地址或余额。')
     return f'HTTP {status}，{hint}'
 

@@ -263,9 +263,11 @@ def _call_model_network(config,prompt,pages):
   if len(pages)!=1:raise ValueError('手写 OCR 每次只读一张小图。')
   body['messages']=[{'role':'user','content':[content[-1],content[0]]}]
  elif provider.startswith('Qwen') or '百炼' in provider:
-  # 千问兼容接口支持JSON Mode；配合SYSTEM中的“仅输出JSON对象”约束。
+  # 千问兼容接口支持JSON Mode；低思考档位限制thinking_budget防止长卷拆题长时间阻塞。
   body['response_format']={'type':'json_object'}
   body['enable_thinking']=not disable_thinking
+  if thinking_mode=='low':
+   body['thinking_budget']=1024
  elif provider.startswith('Google Gemini') or 'generativelanguage.googleapis.com' in endpoint:
   # Gemini OpenAI兼容接口支持JSON Mode与low思考档位（Gemini 3/4不支持完全关闭思考）。
   body['response_format']={'type':'json_object'}
