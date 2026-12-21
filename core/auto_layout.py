@@ -18,17 +18,15 @@ def ocr_rows(page):
     if cache and cache.get('sha256')==digest:return cache['rows']
     a=decode(page);h,w=a.shape[:2]
     with _OCR_LOCK:
-        if _OCR is None:
-            import rapidocr
-            from pathlib import Path
-            from rapidocr import RapidOCR
-            models=Path(rapidocr.__file__).parent/'models'
-            files={kind:list(models.glob('*'+kind+'*.onnx')) for kind in ('rec','det','cls')}
-            model_paths={kind.capitalize()+'.model_path':str(paths[0])
-                         for kind,paths in files.items() if len(paths)==1}
-            _OCR=RapidOCR(params={**model_paths,'EngineConfig.onnxruntime.intra_op_num_threads':2,
-                                  'EngineConfig.onnxruntime.inter_op_num_threads':1,'Det.limit_side_len':1600})
-        result=_OCR(cv2.cvtColor(a,cv2.COLOR_RGB2BGR))
+        try:
+            if _OCR is None:
+                from core.ocr_setup import create_rapidocr
+                _OCR=create_rapidocr({'Det.limit_side_len':1600})
+            result=_OCR(cv2.cvtColor(a,cv2.COLOR_RGB2BGR))
+        except Exception as exc:
+            _OCR=None
+            from core.ocr_setup import wrap_ocr_error
+            raise wrap_ocr_error(exc) from exc
     rows=[]
     if result.boxes is not None:
         for points,text,score in zip(result.boxes,result.txts,result.scores):

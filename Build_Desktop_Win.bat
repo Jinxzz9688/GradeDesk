@@ -1,13 +1,41 @@
 @echo off
-setlocal
+setlocal EnableExtensions
 cd /d "%~dp0"
 
-set "VENV_PY=%~dp0.venv\Scripts\python.exe"
-set "DESKTOP_DIR=%~dp0desktop"
+set "PROJECT_DIR=%~dp0"
+set "VENV_PY=%PROJECT_DIR%.venv\Scripts\python.exe"
+set "DESKTOP_DIR=%PROJECT_DIR%desktop"
 set "RES_BACKEND_DIR=%DESKTOP_DIR%\src-tauri\resources\backend"
-set "PYI_WORK=%~dp0build\pyi-backend"
-set "PYI_DIST=%~dp0build\pyi-dist"
+set "PYI_WORK=%PROJECT_DIR%build\pyi-backend"
+set "PYI_DIST=%PROJECT_DIR%build\pyi-dist"
+set "PACK_VENV="
+set "SLIM_WHL="
 
+if not defined GRADEDESK_BUNDLE_OCR set "GRADEDESK_BUNDLE_OCR=0"
+if not defined GRADEDESK_SLIM_OPENCV set "GRADEDESK_SLIM_OPENCV=1"
+if not defined GRADEDESK_WIN_BUNDLES set "GRADEDESK_WIN_BUNDLES=nsis"
+
+:parse_args
+if "%~1"=="" goto args_done
+if /i "%~1"=="--bundle-ocr" (
+  set "GRADEDESK_BUNDLE_OCR=1"
+  shift
+  goto parse_args
+)
+if /i "%~1"=="--stock-opencv" (
+  set "GRADEDESK_SLIM_OPENCV=0"
+  shift
+  goto parse_args
+)
+if /i "%~1"=="--all-bundles" (
+  set "GRADEDESK_WIN_BUNDLES=all"
+  shift
+  goto parse_args
+)
+echo [ERROR] Unknown option: %~1 ^(supported: --bundle-ocr / --stock-opencv / --all-bundles^)
+exit /b 1
+
+:args_done
 if not exist "%VENV_PY%" (
   echo [ERROR] .venv not found. Create Python 3.12 venv and install requirements.txt first.
   exit /b 1
@@ -17,30 +45,92 @@ if not exist "%DESKTOP_DIR%\src-tauri\icons\icon.ico" (
   exit /b 1
 )
 
-echo ^>^>^> [1/3] Checking PyInstaller and local OCR models...
-"%VENV_PY%" -m pip install -q pyinstaller==6.16.0
-if errorlevel 1 goto fail
-"%VENV_PY%" -m core.ocr_setup
+echo ^>^>^> [1/5] Checking PyInstaller and packaging Python environment...
+"%VENV_PY%" -c "import PyInstaller" >nul 2>&1
+if errorlevel 1 (
+  "%VENV_PY%" -m pip install -q pyinstaller==6.16.0
+  if errorlevel 1 goto fail
+)
+
+set "PACK_PY=%VENV_PY%"
+if not "%GRADEDESK_SLIM_OPENCV%"=="1" goto after_slim_opencv
+
+for /f "delims=" %%T in ('"%VENV_PY%" -c "import sys; print(f'cp{sys.version_info.major}{sys.version_info.minor}')"') do set "PY_TAG=%%T"
+for /f "delims=" %%W in ('dir /b /o-d "%PROJECT_DIR%build\wheels\opencv_python_headless-*-%PY_TAG%-*-win_amd64.whl" 2^>nul') do (
+  if not defined SLIM_WHL set "SLIM_WHL=%PROJECT_DIR%build\wheels\%%W"
+)
+if defined SLIM_WHL goto install_slim_opencv
+
+where cmake >nul 2>&1
+if errorlevel 1 (
+  echo ^>^>^> Note: CMake not found; using stock OpenCV and pruning unreferenced FFmpeg/Haar files.
+  goto after_slim_opencv
+)
+echo ^>^>^> No cached slim OpenCV wheel found; building FFmpeg-free OpenCV wheel...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%scripts\build_slim_opencv.ps1" -PythonExe "%VENV_PY%"
 if errorlevel 1 goto fail
 
-echo ^>^>^> [2/3] Building standalone Python backend sidecar (gradedesk-backend.exe)...
+for /f "delims=" %%W in ('dir /b /o-d "%PROJECT_DIR%build\wheels\opencv_python_headless-*-%PY_TAG%-*-win_amd64.whl" 2^>nul') do (
+  if not defined SLIM_WHL set "SLIM_WHL=%PROJECT_DIR%build\wheels\%%W"
+)
+if not defined SLIM_WHL goto after_slim_opencv
+
+:install_slim_opencv
+echo ^>^>^> Preparing isolated packaging venv with slim OpenCV: %SLIM_WHL%
+set "PACK_VENV=%TEMP%\gradedesk_pack_venv_%RANDOM%_%RANDOM%"
+robocopy "%PROJECT_DIR%.venv" "%PACK_VENV%" /E /NFL /NDL /NJH /NJS /NC /NS /NP >nul
+if errorlevel 8 goto fail
+set "PACK_PY=%PACK_VENV%\Scripts\python.exe"
+"%PACK_PY%" -m pip install --quiet --no-deps --force-reinstall "%SLIM_WHL%"
+if errorlevel 1 goto fail
+"%PACK_PY%" -c "import cv2; assert hasattr(cv2, 'SIFT_create') and hasattr(cv2, 'QRCodeEncoder_create')"
+if errorlevel 1 goto fail
+
+:after_slim_opencv
+if "%GRADEDESK_BUNDLE_OCR%"=="1" (
+  echo Bundling local OCR models into installer ^(GRADEDESK_BUNDLE_OCR=1^)...
+  "%PACK_PY%" -m core.ocr_setup --bundled
+  if errorlevel 1 goto fail
+) else (
+  echo Skipping bundled 30 MB OCR models ^(downloaded on demand to %%LOCALAPPDATA%%\GradeDesk\ocr-models on first offline OCR use^).
+)
+
+echo ^>^>^> [2/5] Building standalone Python backend sidecar (gradedesk-backend.exe)...
 if exist "%PYI_WORK%" rmdir /s /q "%PYI_WORK%"
 if exist "%PYI_DIST%" rmdir /s /q "%PYI_DIST%"
 if exist "%RES_BACKEND_DIR%" rmdir /s /q "%RES_BACKEND_DIR%"
 if not exist "%DESKTOP_DIR%\src-tauri\resources" mkdir "%DESKTOP_DIR%\src-tauri\resources"
 
-"%VENV_PY%" -m PyInstaller ^
+"%PACK_PY%" -m PyInstaller ^
   --noconfirm --clean --onedir --console ^
   --name gradedesk-backend ^
   --workpath "%PYI_WORK%" ^
   --distpath "%PYI_DIST%" ^
   --specpath "%PYI_WORK%" ^
-  --paths "%~dp0." ^
+  --paths "%PROJECT_DIR%." ^
   --exclude-module tkinter ^
   --exclude-module _tkinter ^
   --exclude-module customtkinter ^
+  --exclude-module darkdetect ^
   --exclude-module matplotlib ^
   --exclude-module scipy ^
+  --exclude-module pypinyin ^
+  --exclude-module PIL._avif ^
+  --exclude-module PIL.AvifImagePlugin ^
+  --exclude-module PIL._imagingtk ^
+  --exclude-module PIL.ImageTk ^
+  --exclude-module setuptools ^
+  --exclude-module pkg_resources ^
+  --exclude-module pip ^
+  --exclude-module pydoc_data ^
+  --exclude-module PyInstaller ^
+  --exclude-module torch ^
+  --exclude-module paddle ^
+  --exclude-module openvino ^
+  --exclude-module core.app_shell ^
+  --exclude-module core.classroom_ui ^
+  --exclude-module core.curriculum_ui ^
+  --exclude-module core.reference_dialog ^
   --hidden-import uvicorn.logging ^
   --hidden-import uvicorn.loops.auto ^
   --hidden-import uvicorn.protocols.http.auto ^
@@ -51,10 +141,14 @@ if not exist "%DESKTOP_DIR%\src-tauri\resources" mkdir "%DESKTOP_DIR%\src-tauri\
   --hidden-import server.tasks ^
   --hidden-import server.workflow_ops ^
   --hidden-import server.review_print_ops ^
+  --hidden-import core.pinyin_lite ^
+  --hidden-import core.ocr_setup ^
+  --add-data "LICENSE;." ^
+  --add-data "subjects;subjects" ^
+  --add-data "assets;assets" ^
   --collect-submodules core ^
   --collect-all rapidocr ^
   --collect-all onnxruntime ^
-  --collect-all pypinyin ^
   --collect-all websockets ^
   server\main.py
 if errorlevel 1 goto fail
@@ -62,17 +156,27 @@ if errorlevel 1 goto fail
 move "%PYI_DIST%\gradedesk-backend" "%RES_BACKEND_DIR%"
 if errorlevel 1 goto fail
 
-echo ^>^>^> [3/3] Building standalone Windows Tauri installer...
+echo ^>^>^> [3/5] Pruning verified-unused backend files and running sidecar smoke test...
+set "PRUNE_FLAGS=--smoke-test"
+if "%GRADEDESK_BUNDLE_OCR%"=="1" set "PRUNE_FLAGS=--bundle-ocr --smoke-test"
+"%VENV_PY%" "%PROJECT_DIR%scripts\prune_win_backend.py" "%RES_BACKEND_DIR%" %PRUNE_FLAGS%
+if errorlevel 1 goto fail
+
+echo ^>^>^> [4/5] Building standalone Windows Tauri installer ^(bundles=%GRADEDESK_WIN_BUNDLES%^)...
 pushd "%DESKTOP_DIR%"
-call pnpm install
+call pnpm install --frozen-lockfile
 if errorlevel 1 (popd & goto fail)
-call pnpm tauri build --config src-tauri\tauri.standalone.conf.json
+call pnpm tauri build --config src-tauri\tauri.standalone.conf.json --bundles %GRADEDESK_WIN_BUNDLES%
 if errorlevel 1 (popd & goto fail)
 popd
+
+echo ^>^>^> [5/5] Cleaning temporary packaging environment...
+if defined PACK_VENV if exist "%PACK_VENV%" rmdir /s /q "%PACK_VENV%"
 
 echo Build complete! Find installers under desktop\src-tauri\target\release\bundle\
 exit /b 0
 
 :fail
+if defined PACK_VENV if exist "%PACK_VENV%" rmdir /s /q "%PACK_VENV%"
 echo Build failed. Please inspect the error output above.
 exit /b 1

@@ -20,17 +20,15 @@ def read_glyph(pixels):
     # Two presentations must give the same single character without a dictionary hint.
     views=[cv2.copyMakeBorder(pixels,p,p,p,p,cv2.BORDER_CONSTANT,value=(255,255,255)) for p in (3,8)]
     with _lock:
-        if _reader is None:
-            import rapidocr
-            from rapidocr import RapidOCR
-            models=Path(rapidocr.__file__).parent/'models'
-            files={kind:list(models.glob('*'+kind+'*.onnx')) for kind in ('rec','det','cls')}
-            if any(len(paths)!=1 for paths in files.values()):
-                raise OSError('本地 OCR 模型文件不可用')
-            paths={kind.capitalize()+'.model_path':str(files[kind][0]) for kind in files}
-            _reader=RapidOCR(params={**paths,'EngineConfig.onnxruntime.intra_op_num_threads':2,
-                                     'EngineConfig.onnxruntime.inter_op_num_threads':1})
-        result=_reader.recognize_txt(views)
+        try:
+            if _reader is None:
+                from core.ocr_setup import create_rapidocr
+                _reader=create_rapidocr()
+            result=_reader.recognize_txt(views)
+        except Exception as exc:
+            _reader=None
+            from core.ocr_setup import wrap_ocr_error
+            raise wrap_ocr_error(exc) from exc
     if result.txts is None or result.scores is None or len(result.txts)!=2 or len(result.scores)!=2:return None
     if not all(score>=.985 for score in result.scores):return None
     words=[v.strip().upper() for v in result.txts]
